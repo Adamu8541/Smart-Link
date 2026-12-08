@@ -234,6 +234,7 @@ export const NinVerificationView: React.FC<NinVerificationViewProps> = ({
       if (res.success && res.result) {
         const enrichedResult: StandardizedVerificationResult = {
           ...res.result,
+          userId: res.result.userId || userId,
           slipType: selectedSlip?.id || "REGULAR",
           formatId: selectedSlip?.formatId || "NIN_REGULAR",
           selectedSlip: selectedSlip,
@@ -247,11 +248,13 @@ export const NinVerificationView: React.FC<NinVerificationViewProps> = ({
         });
 
         // 2. Perform the overlay and auto-download right during the loader!
+        let autoDownloadOk = false;
         try {
           const exportResult = await SlipPrintEngine.autoExportIdentitySlip(enrichedResult);
           if (exportResult.success && exportResult.pdfBytes) {
+            autoDownloadOk = true;
             setCachedPdfBytes(exportResult.pdfBytes);
-            setCachedBlob(exportResult.blob || new Blob([exportResult.pdfBytes], { type: "application/pdf" }));
+            setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
             setCachedFilename(exportResult.filename);
           }
         } catch (overlayErr) {
@@ -261,7 +264,9 @@ export const NinVerificationView: React.FC<NinVerificationViewProps> = ({
         // 3. Advance to 100%: Completed!
         setCurrentStep({
           id: 6,
-          label: "Verification Complete & Digital Slip Auto-Downloaded",
+          label: autoDownloadOk
+            ? "Verification Complete & Digital Slip Auto-Downloaded"
+            : "Verification Complete — Ready to Download or Email",
           progress: 100,
         });
         setResult(enrichedResult);

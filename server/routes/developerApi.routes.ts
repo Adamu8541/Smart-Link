@@ -1288,7 +1288,7 @@ router.get("/api/v1/postman.json", (_req, res) => {
     },
     variable: [
       { key: "baseUrl", value: PRODUCTION_DOMAIN, type: "string" },
-      { key: "apiKey", value: "YOUR_API_KEY_HERE", type: "string" },
+      { key: "apiKey", value: "sk_live_YOUR_API_KEY", type: "string" },
     ],
     auth: {
       type: "bearer",

@@ -1,4 +1,4 @@
-const CACHE_NAME = "smartlink-v3";
+const CACHE_NAME = "smartlink-v4";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",
@@ -35,10 +35,12 @@ self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Bypass API, auth endpoints, Vite dev module URLs, and non-GET requests
+  // Bypass API, auth endpoints, PDF templates, Vite dev module URLs, and non-GET requests
   if (
     request.method !== "GET" ||
     url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/templates/") ||
+    url.pathname.toLowerCase().endsWith(".pdf") ||
     url.pathname.startsWith("/node_modules/") ||
     url.pathname.startsWith("/src/") ||
     url.pathname.startsWith("/@") ||
@@ -49,9 +51,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets: Stale-while-revalidate
+  // Static assets: Stale-while-revalidate (never cache PDFs)
   if (
-    url.pathname.startsWith("/assets/") ||
+    (url.pathname.startsWith("/assets/") && !url.pathname.toLowerCase().endsWith(".pdf")) ||
     url.pathname.endsWith(".webp") ||
     url.pathname.endsWith(".png") ||
     url.pathname.endsWith(".css") ||

@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { VerificationProgressStep, StandardizedVerificationResult } from "../../types/verification";
 import { SmartLinkLogoMark } from "../ui/SmartLinkLogoMark";
-import { SlipPrintEngine } from "../../services/slipPrintEngine";
+import { SlipPrintEngine, isValidPdfBytes } from "../../services/slipPrintEngine";
 import { EmailSlipService } from "../../services/emailSlipService";
 
 export interface VerificationLoaderProps {
@@ -35,11 +35,31 @@ export interface VerificationLoaderProps {
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...chunk);
   }
   return btoa(binary);
+}
+
+function resolveSlipFormat(result?: StandardizedVerificationResult | null): string {
+  if (!result) return "NIN_REGULAR";
+  const r: any = result;
+  const rawFormat = String(r.formatId || r.selectedSlip?.formatId || r.slipType || r.data?.slipType || "").toUpperCase();
+  const svc = String(r.service || "").toUpperCase();
+
+  if (rawFormat === "BVN_SLIP" || rawFormat === "BVN_SLIP_1" || rawFormat.includes("BVN_SLIP") || rawFormat === "BVN_STANDARD") {
+    return "BVN_SLIP_1";
+  }
+  if (rawFormat === "BVN_CARD" || rawFormat === "BVN" || rawFormat === "BVN_PLASTIC" || rawFormat.includes("BVN_CARD") || (svc.includes("BVN") && !rawFormat.includes("NIN"))) {
+    return "BVN_CARD";
+  }
+  if (rawFormat === "REGULAR" || rawFormat === "NIN_REGULAR" || rawFormat.includes("REGULAR")) {
+    return "NIN_REGULAR";
+  }
+  if (rawFormat) return rawFormat;
+  return svc.includes("BVN") ? "BVN_SLIP_1" : "NIN_PREMIUM_WHITE";
 }
 
 export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
@@ -60,10 +80,28 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
 
   // Local state for re-download alert & auto email dispatch
   const [downloadedAgainToast, setDownloadedAgainToast] = useState(false);
+  const [isDownloadingAgain, setIsDownloadingAgain] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [localBlob, setLocalBlob] = useState<Blob | null>(cachedBlob || null);
+  const [localPdfBytes, setLocalPdfBytes] = useState<Uint8Array | null>(cachedPdfBytes || null);
+  const [localFilename, setLocalFilename] = useState<string>(cachedFilename || "");
+
   const [isSendingEmail, setIsSendingEmail] = useState(false);
   const [emailStatus, setEmailStatus] = useState<{ success: boolean; message: string } | null>(
     null
   );
+
+  useEffect(() => {
+    if (cachedBlob) setLocalBlob(cachedBlob);
+  }, [cachedBlob]);
+
+  useEffect(() => {
+    if (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes)) setLocalPdfBytes(cachedPdfBytes);
+  }, [cachedPdfBytes]);
+
+  useEffect(() => {
+    if (cachedFilename) setLocalFilename(cachedFilename);
+  }, [cachedFilename]);
 
   // Helper to reliably resolve user's email without manual entry
   const resolveTargetEmail = (): string => {
@@ -80,7 +118,7 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
         const parsed = JSON.parse(raw);
         if (parsed.email && String(parsed.email).includes("@")) return String(parsed.email).trim();
       }
-    } catch (e) {
+    } catch {
       // ignore JSON parse errors
     }
     return "";
@@ -88,6 +126,7 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
 
   // Handle "Download again" without opening any modal
   const handleDownloadAgain = async () => {
+    setDownloadError(null);
     if (onDownloadAgain) {
       onDownloadAgain();
       setDownloadedAgainToast(true);
@@ -95,18 +134,23 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
       return;
     }
 
-    const filename = cachedFilename || `${serviceTitle.replace(/\s+/g, "_")}_Slip.pdf`;
+    const activeFilename = localFilename || cachedFilename || `${serviceTitle.replace(/\s+/g, "_")}_Slip.pdf`;
+    const activeBlob = cachedBlob || localBlob;
+    const activeBytes = (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes))
+      ? cachedPdfBytes
+      : (localPdfBytes && isValidPdfBytes(localPdfBytes) ? localPdfBytes : null);
 
-    if (cachedBlob) {
-      SlipPrintEngine.triggerBlobDownload(cachedBlob, filename);
+    if (activeBlob) {
+      SlipPrintEngine.triggerBlobDownload(activeBlob, activeFilename);
       setDownloadedAgainToast(true);
       setTimeout(() => setDownloadedAgainToast(false), 4000);
       return;
     }
 
-    if (cachedPdfBytes) {
-      const blob = new Blob([cachedPdfBytes], { type: "application/pdf" });
-      SlipPrintEngine.triggerBlobDownload(blob, filename);
+    if (activeBytes) {
+      const blob = new Blob([new Uint8Array(activeBytes)], { type: "application/pdf" });
+      setLocalBlob(blob);
+      SlipPrintEngine.triggerBlobDownload(blob, activeFilename);
       setDownloadedAgainToast(true);
       setTimeout(() => setDownloadedAgainToast(false), 4000);
       return;
@@ -114,15 +158,29 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
 
     // Fallback if result object is present
     if (result) {
+      setIsDownloadingAgain(true);
       try {
-        const exportResult = await SlipPrintEngine.autoExportIdentitySlip(result, filename);
-        if (exportResult.success) {
+        const exportResult = await SlipPrintEngine.autoExportIdentitySlip(
+          result,
+          localFilename || cachedFilename || undefined
+        );
+        if (exportResult.success && exportResult.pdfBytes && isValidPdfBytes(exportResult.pdfBytes)) {
+          setLocalPdfBytes(exportResult.pdfBytes);
+          setLocalBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
+          setLocalFilename(exportResult.filename);
           setDownloadedAgainToast(true);
           setTimeout(() => setDownloadedAgainToast(false), 4000);
+        } else {
+          setDownloadError(exportResult.error || "Unable to generate PDF slip. Please try again.");
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error("Re-download failed:", err);
+        setDownloadError(err?.message || "Unable to download PDF slip right now.");
+      } finally {
+        setIsDownloadingAgain(false);
       }
+    } else {
+      setDownloadError("Verification slip is not ready to download yet.");
     }
   };
 
@@ -165,14 +223,31 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
     }
 
     try {
+      const effectiveFormat = resolveSlipFormat(result);
       let base64Pdf: string | undefined = undefined;
-      if (cachedPdfBytes) {
-        base64Pdf = bytesToBase64(cachedPdfBytes);
+      const validCached = (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes))
+        ? cachedPdfBytes
+        : (localPdfBytes && isValidPdfBytes(localPdfBytes) ? localPdfBytes : null);
+
+      if (validCached) {
+        base64Pdf = bytesToBase64(validCached);
       } else {
-        const generated = await SlipPrintEngine.generateOverlayPdfBytes(
-          SlipPrintEngine.buildIdentitySlipData(result)
-        );
-        base64Pdf = bytesToBase64(generated);
+        try {
+          const generated = await SlipPrintEngine.generateOverlayPdfBytes(
+            SlipPrintEngine.buildIdentitySlipData(result),
+            effectiveFormat,
+            userId
+          );
+          if (isValidPdfBytes(generated)) {
+            const cleanGenerated = new Uint8Array(generated);
+            setLocalPdfBytes(cleanGenerated);
+            setLocalBlob(new Blob([cleanGenerated], { type: "application/pdf" }));
+            base64Pdf = bytesToBase64(cleanGenerated);
+          }
+        } catch (clientPdfErr) {
+          // Allow server-side PDF generator inside /api/verification/send-email-slip to attach the PDF
+          console.warn("[VerificationLoader] Client PDF build skipped, delegating attachment to server:", clientPdfErr);
+        }
       }
 
       const res = await EmailSlipService.sendSlipToEmail({
@@ -181,9 +256,9 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
         customRecipientEmail: targetEmail,
         sendToRegistered: false,
         verificationResult: result,
-        formatType: (result as any).formatId || (result as any).slipType || "NIN_REGULAR",
+        formatType: effectiveFormat as any,
         pdfBase64: base64Pdf,
-        pdfFilename: cachedFilename || "ID_Slip.pdf",
+        pdfFilename: localFilename || cachedFilename || undefined,
       });
 
       if (res.success) {
@@ -289,7 +364,11 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
           {/* Automatic Download Success Banner */}
           <div className="p-3 bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Official PDF slip automatically downloaded to your device</span>
+            <span>
+              {(cachedBlob || localBlob || (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes)) || (localPdfBytes && isValidPdfBytes(localPdfBytes)))
+                ? "PDF slip automatically downloaded to your device"
+                : "Verification complete — click Download again to save your PDF slip"}
+            </span>
           </div>
 
           {downloadedAgainToast && (
@@ -325,12 +404,29 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
             <button
               type="button"
               onClick={handleDownloadAgain}
-              className="w-full py-3.5 px-4 bg-[#0F2D5C] hover:bg-[#1E3A8A] active:bg-[#0B2144] text-white font-extrabold rounded-xl text-xs sm:text-sm transition-all shadow-md shadow-blue-900/20 cursor-pointer flex items-center justify-center gap-2 active:scale-[0.98]"
+              disabled={isDownloadingAgain}
+              className="w-full py-3.5 px-4 bg-[#0F2D5C] hover:bg-[#1E3A8A] active:bg-[#0B2144] disabled:opacity-75 text-white font-extrabold rounded-xl text-xs sm:text-sm transition-all shadow-md shadow-blue-900/20 cursor-pointer flex items-center justify-center gap-2 active:scale-[0.98]"
             >
-              <Download className="w-4 h-4 text-white shrink-0" />
-              <span>Download again</span>
+              {isDownloadingAgain ? (
+                <>
+                  <RefreshCw className="w-4 h-4 text-white animate-spin shrink-0" />
+                  <span>Preparing PDF...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4 text-white shrink-0" />
+                  <span>Download again</span>
+                </>
+              )}
             </button>
           </div>
+
+          {downloadError && (
+            <div className="p-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 bg-rose-50 text-rose-900 border border-rose-300">
+              <Lock className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{downloadError}</span>
+            </div>
+          )}
 
           {/* Email Dispatch Result Status */}
           {emailStatus && (

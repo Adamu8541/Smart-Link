@@ -241,6 +241,7 @@ export const BvnVerificationView: React.FC<BvnVerificationViewProps> = ({
       if (res.success && res.result) {
         const enrichedResult: StandardizedVerificationResult = {
           ...res.result,
+          userId: res.result.userId || userId,
           slipType: selectedSlip?.id || "BVN_SLIP",
           formatId: selectedSlip?.formatId || "BVN_SLIP_1",
           selectedSlip: selectedSlip,
@@ -254,11 +255,13 @@ export const BvnVerificationView: React.FC<BvnVerificationViewProps> = ({
         });
 
         // 2. Perform the overlay and auto-download right during the loader!
+        let autoDownloadOk = false;
         try {
           const exportResult = await SlipPrintEngine.autoExportIdentitySlip(enrichedResult);
           if (exportResult.success && exportResult.pdfBytes) {
+            autoDownloadOk = true;
             setCachedPdfBytes(exportResult.pdfBytes);
-            setCachedBlob(exportResult.blob || new Blob([exportResult.pdfBytes], { type: "application/pdf" }));
+            setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
             setCachedFilename(exportResult.filename);
           }
         } catch (overlayErr) {
@@ -268,7 +271,9 @@ export const BvnVerificationView: React.FC<BvnVerificationViewProps> = ({
         // 3. Advance to 100%: Completed!
         setCurrentStep({
           id: 6,
-          label: "Verification Complete & Digital Slip Auto-Downloaded",
+          label: autoDownloadOk
+            ? "Verification Complete & Digital Slip Auto-Downloaded"
+            : "Verification Complete — Ready to Download or Email",
           progress: 100,
         });
         setResult(enrichedResult);

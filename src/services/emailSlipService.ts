@@ -7,6 +7,7 @@
  */
 
 import { StandardizedVerificationResult, GeneratedSlipRecord, SlipFormatType } from "../types/verification";
+import { getAuthHeaders } from "./providerService";
 
 export interface SendEmailSlipParams {
   userId: string;
@@ -45,13 +46,21 @@ export class EmailSlipService {
    */
   static async sendSlipToEmail(params: SendEmailSlipParams): Promise<EmailDispatchResponse> {
     try {
+      const headers = await getAuthHeaders(params.userId);
       const res = await fetch("/api/verification/send-email-slip", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(params),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          success: false,
+          message: data?.error || data?.message || `Email dispatch failed (HTTP ${res.status}).`,
+          error: data?.error || `HTTP ${res.status}`,
+        };
+      }
       return data;
     } catch (err: any) {
       console.error("[EmailSlipService] Dispatch error:", err);
@@ -68,8 +77,9 @@ export class EmailSlipService {
    */
   static async getEmailLogs(userId: string) {
     try {
-      const res = await fetch(`/api/verification/slip-email-logs/${userId}`);
-      const data = await res.json();
+      const headers = await getAuthHeaders(userId);
+      const res = await fetch(`/api/verification/slip-email-logs/${userId}`, { headers });
+      const data = await res.json().catch(() => ({}));
       return data.logs || [];
     } catch (err) {
       console.error("[EmailSlipService] Log fetch error:", err);
@@ -82,8 +92,9 @@ export class EmailSlipService {
    */
   static async getUserPreferences(userId: string): Promise<UserEmailPreferences> {
     try {
-      const res = await fetch(`/api/verification/user-email-preferences/${userId}`);
-      const data = await res.json();
+      const headers = await getAuthHeaders(userId);
+      const res = await fetch(`/api/verification/user-email-preferences/${userId}`, { headers });
+      const data = await res.json().catch(() => ({}));
       return data.preferences || { userId, autoEmailSlipsToRegisteredEmail: true };
     } catch (err) {
       return { userId, autoEmailSlipsToRegisteredEmail: true };
@@ -95,13 +106,14 @@ export class EmailSlipService {
    */
   static async saveUserPreferences(preferences: UserEmailPreferences): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders(preferences.userId);
       const res = await fetch("/api/verification/user-email-preferences", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(preferences),
       });
-      const data = await res.json();
-      return data.success;
+      const data = await res.json().catch(() => ({}));
+      return Boolean(res.ok && data.success);
     } catch (err) {
       return false;
     }

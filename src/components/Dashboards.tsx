@@ -1434,7 +1434,7 @@ export default function Dashboards({
         {/* ======================================================== */}
         {showSuggestionModal &&
           createPortal(
-            <div
+            <div 
               id="suggestion-modal"
               className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
               onClick={(e) => {
@@ -1571,7 +1571,7 @@ export default function Dashboards({
         {/* ======================================================== */}
         {showContactInfoModal &&
           createPortal(
-            <div
+            <div 
               id="contact-info-modal"
               className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
               onClick={(e) => {
@@ -1737,7 +1737,7 @@ export default function Dashboards({
         {/* ======================================================== */}
         {showFundModal &&
           createPortal(
-            <div
+            <div 
               id="fund-wallet-modal"
               className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
               onClick={(e) => {
@@ -1922,7 +1922,7 @@ export default function Dashboards({
         {/* ======================================================== */}
         {showMoreServicesModal &&
           createPortal(
-            <div
+            <div 
               id="more-services-modal"
               className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
               onClick={(e) => {

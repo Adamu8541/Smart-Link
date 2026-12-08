@@ -138,6 +138,10 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
     });
 
     if (res.success && res.result) {
+      const enrichedResult: StandardizedVerificationResult = {
+        ...res.result,
+        userId: res.result.userId || userId,
+      };
       // 1. Advance to 90%: Applying authentic security overlay
       setCurrentStep({
         id: 5,
@@ -147,10 +151,10 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
 
       // 2. Perform the overlay and auto-download right during the loader!
       try {
-        const exportResult = await SlipPrintEngine.autoExportIdentitySlip(res.result);
+        const exportResult = await SlipPrintEngine.autoExportIdentitySlip(enrichedResult);
         if (exportResult.success && exportResult.pdfBytes) {
           setCachedPdfBytes(exportResult.pdfBytes);
-          setCachedBlob(exportResult.blob || new Blob([exportResult.pdfBytes], { type: "application/pdf" }));
+          setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
           setCachedFilename(exportResult.filename);
         }
       } catch (overlayErr) {
@@ -163,7 +167,7 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
         label: "Verification Complete & Digital Slip Auto-Downloaded",
         progress: 100,
       });
-      setResult(res.result);
+      setResult(enrichedResult);
 
       // Keep in LOADING mode so VerificationLoader displays the 100% complete state with buttons!
       onSuccess?.(res.result);

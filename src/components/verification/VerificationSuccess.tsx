@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Download, Mail, CheckCircle2, RefreshCw, Send, ShieldCheck, ArrowRight } from "lucide-react";
 import { StandardizedVerificationResult } from "../../types/verification";
-import { SlipPrintEngine } from "../../services/slipPrintEngine";
+import { SlipPrintEngine, isValidPdfBytes } from "../../services/slipPrintEngine";
 import { EmailSlipService } from "../../services/emailSlipService";
 
 interface VerificationSuccessProps {
@@ -15,9 +15,10 @@ interface VerificationSuccessProps {
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...chunk);
   }
   return btoa(binary);
 }
@@ -134,16 +135,15 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
 
         if (!isMounted) return;
 
-        if (exportResult.success && exportResult.pdfBytes) {
+        if (exportResult.success && exportResult.pdfBytes && isValidPdfBytes(exportResult.pdfBytes)) {
           setCachedPdfBytes(exportResult.pdfBytes);
-          setCachedBlob(exportResult.blob || new Blob([exportResult.pdfBytes], { type: "application/pdf" }));
+          setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
           setCachedFilename(exportResult.filename);
+          setDownloadSuccessToast(true);
+          setTimeout(() => {
+            if (isMounted) setDownloadSuccessToast(false);
+          }, 6000);
         }
-
-        setDownloadSuccessToast(true);
-        setTimeout(() => {
-          if (isMounted) setDownloadSuccessToast(false);
-        }, 6000);
       } catch (err) {
         console.error("[VerificationSuccess] Auto-download error:", err);
       } finally {
@@ -167,8 +167,8 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
       return;
     }
 
-    if (cachedPdfBytes) {
-      const blob = new Blob([cachedPdfBytes], { type: "application/pdf" });
+    if (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes)) {
+      const blob = new Blob([new Uint8Array(cachedPdfBytes)], { type: "application/pdf" });
       setCachedBlob(blob);
       SlipPrintEngine.triggerBlobDownload(blob, cachedFilename);
       setDownloadSuccessToast(true);
@@ -179,15 +179,21 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
     // Fallback: re-generate and download
     setIsOverlaying(true);
     try {
+      const effectiveType = isBvnSlip ? "BVN_SLIP" : isRegular ? "REGULAR" : ((result as any).slipType || "PREMIUM");
       const exportResult = await SlipPrintEngine.autoExportIdentitySlip({
         ...result,
-        slipType: isBvnSlip ? "BVN_SLIP" : isRegular ? "REGULAR" : ((result as any).slipType || "PREMIUM"),
+        slipType: effectiveType,
       }, cachedFilename);
-      if (exportResult.success && exportResult.pdfBytes) {
+      if (exportResult.success && exportResult.pdfBytes && isValidPdfBytes(exportResult.pdfBytes)) {
         setCachedPdfBytes(exportResult.pdfBytes);
-        setCachedBlob(exportResult.blob || new Blob([exportResult.pdfBytes], { type: "application/pdf" }));
+        setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
         setDownloadSuccessToast(true);
         setTimeout(() => setDownloadSuccessToast(false), 4000);
+      } else {
+        setEmailStatus({
+          success: false,
+          message: exportResult.error || "Unable to generate PDF slip right now.",
+        });
       }
     } finally {
       setIsOverlaying(false);
@@ -210,14 +216,33 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
     setEmailStatus(null);
 
     try {
+      const effectiveFormat = isBvnSlip
+        ? "BVN_SLIP_1"
+        : ((result.service || "").toUpperCase().includes("BVN") || (result as any).slipType === "BVN_CARD")
+        ? "BVN_CARD"
+        : isRegular
+        ? "NIN_REGULAR"
+        : ((result as any).formatId || "NIN_PREMIUM_WHITE");
+
       let base64Pdf: string | undefined = undefined;
-      if (cachedPdfBytes) {
+      if (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes)) {
         base64Pdf = bytesToBase64(cachedPdfBytes);
       } else {
-        const generated = await SlipPrintEngine.generateOverlayPdfBytes(
-          SlipPrintEngine.buildIdentitySlipData(result)
-        );
-        base64Pdf = bytesToBase64(generated);
+        try {
+          const generated = await SlipPrintEngine.generateOverlayPdfBytes(
+            SlipPrintEngine.buildIdentitySlipData(result),
+            effectiveFormat,
+            userId
+          );
+          if (isValidPdfBytes(generated)) {
+            const cleanGenerated = new Uint8Array(generated);
+            setCachedPdfBytes(cleanGenerated);
+            setCachedBlob(new Blob([cleanGenerated], { type: "application/pdf" }));
+            base64Pdf = bytesToBase64(cleanGenerated);
+          }
+        } catch (clientPdfErr) {
+          console.warn("[VerificationSuccess] Client PDF build skipped, delegating attachment to server:", clientPdfErr);
+        }
       }
 
       const res = await EmailSlipService.sendSlipToEmail({
@@ -226,7 +251,7 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
         customRecipientEmail: targetEmail,
         sendToRegistered: false,
         verificationResult: result,
-        formatType: "NIN_PREMIUM_WHITE",
+        formatType: effectiveFormat as any,
         pdfBase64: base64Pdf,
         pdfFilename: cachedFilename,
       });

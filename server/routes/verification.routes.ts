@@ -2770,7 +2770,13 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
         body.vnin ||
         body.vNin ||
         body.idNumber,
-      idNumber: body.idNumber || body.identificationNumber || body.nin || body.holderData?.nin,
+      bvn:
+        body.bvn ||
+        body.bvnNumber ||
+        body.holderData?.bvn ||
+        body.holderData?.bvnNumber ||
+        (typeof body.slipType === "string" && body.slipType.toUpperCase().includes("BVN") ? (body.idNumber || body.identificationNumber) : undefined),
+      idNumber: body.idNumber || body.identificationNumber || body.bvn || body.nin || body.holderData?.bvn || body.holderData?.nin,
       phoneNumber:
         body.phoneNumber ||
         body.phone ||
@@ -2894,6 +2900,9 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
     }
 
     const templateBytes = fs.readFileSync(templatePath);
+    if (templateBytes.subarray(0, 16).toString("latin1").indexOf("%PDF") === -1) {
+      return res.status(500).json({ error: `Background template (${templateName}) is not a valid PDF.` });
+    }
     const pdfBytes = await generateIdentitySlipPdf(templateBytes, {
       ...slipData,
       trackingId: body.trackingId || body.tracking_id || (body.rawFields as any)?.trackingId || slipData.trackingId || undefined,
@@ -3307,11 +3316,19 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
 
     let emailAttachments: Array<{ filename: string; content?: any; contentType?: string }> | undefined;
     try {
+      let validClientPdfBuffer: Buffer | null = null;
       if (pdfBase64 && typeof pdfBase64 === "string") {
         const cleanB64 = pdfBase64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
         if (cleanB64.length > 14 * 1024 * 1024) {
           return res.status(400).json({ success: false, error: "PDF attachment exceeds 10MB limit." });
         }
+        const decodedBuf = Buffer.from(cleanB64, "base64");
+        if (decodedBuf.subarray(0, 16).toString("latin1").includes("%PDF")) {
+          validClientPdfBuffer = decodedBuf;
+        }
+      }
+
+      if (validClientPdfBuffer) {
         const isNinService = serviceType.toUpperCase().includes("NIN");
         const rawMaskedId = (maskedId !== "VERIFIED" ? maskedId : reference).toString().trim();
         const safeMaskedId = rawMaskedId.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -3326,7 +3343,7 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
         emailAttachments = [
           {
             filename: safeCustomPdfName,
-            content: Buffer.from(cleanB64, "base64"),
+            content: validClientPdfBuffer,
             contentType: "application/pdf",
           },
         ];
@@ -3335,24 +3352,34 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
           serviceType.toUpperCase().includes("BVN") ||
           (typeof formatType === "string" && formatType.toUpperCase().includes("BVN"));
         const isRegularSlip =
-          formatType === "NIN_REGULAR" ||
-          (typeof formatType === "string" && formatType.toUpperCase().includes("REGULAR"));
+          !isBvnService && (
+            formatType === "NIN_REGULAR" ||
+            (typeof formatType === "string" && formatType.toUpperCase().includes("REGULAR"))
+          );
         const isBvnCard =
-          typeof formatType === "string" && formatType.toUpperCase().includes("BVN_CARD");
+          isBvnService && (
+            formatType === "BVN_CARD" ||
+            (typeof formatType === "string" && formatType.toUpperCase().includes("BVN_CARD"))
+          );
 
         const templateName = isBvnService
           ? (isBvnCard ? "BVN Card.pdf" : "BVN Slip.pdf")
           : (isRegularSlip ? "Regular Slip.pdf" : "Premium NIN Slip.pdf");
-        let templatePath = path.resolve(process.cwd(), templateName);
-        if (!fs.existsSync(templatePath) && isRegularSlip && !isBvnService) {
-          templatePath = path.resolve(process.cwd(), "Regular slip.pdf");
-        }
-        if (!fs.existsSync(templatePath)) {
-          templatePath = path.resolve(process.cwd(), "public", templateName);
-        }
-        if (!fs.existsSync(templatePath)) {
-          templatePath = path.resolve(process.cwd(), "public", "templates", templateName);
-        }
+        const altTemplateName = isBvnService
+          ? (isBvnCard ? "BVN Card.pdf" : "BVN SLIP.pdf")
+          : (isRegularSlip ? "Regular slip.pdf" : "Premium NIN Slip.pdf");
+
+        const candidatePaths = [
+          path.resolve(process.cwd(), "public", "templates", templateName),
+          path.resolve(process.cwd(), "public", "templates", altTemplateName),
+          path.resolve(process.cwd(), "public", "assets", templateName),
+          path.resolve(process.cwd(), "public", "assets", altTemplateName),
+          path.resolve(process.cwd(), "public", templateName),
+          path.resolve(process.cwd(), "public", altTemplateName),
+          path.resolve(process.cwd(), templateName),
+          path.resolve(process.cwd(), altTemplateName),
+        ];
+        const templatePath = candidatePaths.find((p) => fs.existsSync(p)) || candidatePaths[0];
 
         const isIdentitySlip =
           isBvnService ||

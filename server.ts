@@ -787,6 +787,9 @@ async function startServer() {
 
     // Dynamic Server-Side HTML Rendering with SEO, Open Graph & Twitter Card Meta Tags
     app.get("*", (req, res) => {
+      if (/\.(pdf|png|jpg|jpeg|webp|svg|ico|woff2?|ttf|map)$/i.test(req.path)) {
+        return res.status(404).send("Asset not found");
+      }
       try {
         const indexPath = path.join(distPath, "index.html");
         if (fs.existsSync(indexPath)) {

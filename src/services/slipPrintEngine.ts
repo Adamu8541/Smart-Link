@@ -10,6 +10,36 @@ import { generateIdentitySlipPdf } from "./identitySlipPdfOverlay";
 import type { StandardizedVerificationResult } from "../types/verification";
 import { getAuthHeaders } from "./providerService";
 
+export function isValidPdfBytes(data: ArrayBuffer | Uint8Array | null | undefined): boolean {
+  if (!data) return false;
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.byteLength < 8) return false;
+  // Check for "%PDF" magic header within first 16 bytes
+  const limit = Math.min(bytes.byteLength - 4, 16);
+  for (let i = 0; i <= limit; i++) {
+    if (bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44 && bytes[i + 3] === 0x46) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveStoredUserId(): string | undefined {
+  try {
+    const raw =
+      localStorage.getItem("smart_link_user") ||
+      localStorage.getItem("smartlink_user") ||
+      sessionStorage.getItem("smart_link_user");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return parsed?.uid || parsed?.id || undefined;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return undefined;
+}
+
 export class SlipPrintEngine {
   /**
    * Helper to extract and normalize provider data into IdentitySlipData,
@@ -211,7 +241,21 @@ export class SlipPrintEngine {
         // Otherwise return first non-empty candidate
         return candidates[0] || "";
       })(),
-      bvn: d.bvn,
+      bvn: (() => {
+        const candidates = [
+          d.bvn,
+          d.bvnNumber,
+          d.bvn_number,
+          rawFields.bvn,
+          rawFields.bvnNumber,
+          rawFields.bvn_number,
+          (result as any).bvn,
+          ((result.service || "").toUpperCase().includes("BVN") ? result.verifiedId : undefined),
+        ].filter(Boolean).map((v) => String(v).trim());
+        const clean11 = candidates.find((c) => c.replace(/\D/g, "").length === 11);
+        if (clean11) return clean11.replace(/\D/g, "");
+        return candidates[0] || undefined;
+      })(),
       idNumber: (() => {
         const rawNin =
           d.nin ||
@@ -397,7 +441,11 @@ export class SlipPrintEngine {
   /**
    * Generates official overlaid PDF bytes (using authentic background template)
    */
-  static async generateOverlayPdfBytes(data: IdentitySlipData, requestedType?: string): Promise<Uint8Array> {
+  static async generateOverlayPdfBytes(
+    data: IdentitySlipData,
+    requestedType?: string,
+    userId?: string
+  ): Promise<Uint8Array> {
     const isBvnSlip =
       requestedType === "BVN_SLIP" ||
       requestedType === "BVN_SLIP_1" ||
@@ -428,49 +476,45 @@ export class SlipPrintEngine {
     let templateBuffer: ArrayBuffer | null = null;
     const templateUrls = isBvnSlip
       ? [
-          "/assets/BVN%20Slip.pdf",
-          "/assets/BVN Slip.pdf",
-          "/assets/BVN%20SLIP.pdf",
-          "/assets/BVN SLIP.pdf",
-          "/BVN%20Slip.pdf",
-          "/BVN Slip.pdf",
-          "/BVN%20SLIP.pdf",
-          "/BVN SLIP.pdf",
           "/templates/BVN%20Slip.pdf",
           "/templates/BVN Slip.pdf",
+          "/templates/BVN%20SLIP.pdf",
+          "/BVN%20Slip.pdf",
+          "/assets/BVN%20Slip.pdf",
+          "/assets/BVN%20SLIP.pdf",
         ]
       : isBvnCard
       ? [
-          "/assets/BVN%20Card.pdf",
-          "/assets/BVN Card.pdf",
-          "/BVN%20Card.pdf",
-          "/BVN Card.pdf",
           "/templates/BVN%20Card.pdf",
           "/templates/BVN Card.pdf",
+          "/BVN%20Card.pdf",
+          "/assets/BVN%20Card.pdf",
         ]
       : isRegular
       ? [
           "/templates/Regular%20Slip.pdf",
           "/templates/Regular Slip.pdf",
-          "/assets/Regular%20Slip.pdf",
-          "/assets/Regular Slip.pdf",
           "/Regular%20Slip.pdf",
-          "/Regular Slip.pdf",
+          "/assets/Regular%20Slip.pdf",
         ]
       : [
           "/templates/Premium%20NIN%20Slip.pdf",
           "/templates/Premium NIN Slip.pdf",
           "/assets/Premium%20NIN%20Slip.pdf",
-          "/assets/Premium NIN Slip.pdf",
           "/Premium%20NIN%20Slip.pdf",
-          "/Premium NIN Slip.pdf",
         ];
 
     for (const url of templateUrls) {
       try {
-        const res = await fetch(url);
-        if (res.ok) {
-          templateBuffer = await res.arrayBuffer();
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) continue;
+        const contentType = (res.headers.get("content-type") || "").toLowerCase();
+        if (contentType.includes("text/html") || contentType.includes("application/json")) {
+          continue;
+        }
+        const ab = await res.arrayBuffer();
+        if (isValidPdfBytes(ab)) {
+          templateBuffer = ab;
           break;
         }
       } catch {
@@ -488,17 +532,23 @@ export class SlipPrintEngine {
         ? "NIN_REGULAR"
         : (data.slipType || "NIN_PREMIUM_WHITE");
 
-      const headers = await getAuthHeaders();
+      const effectiveUserId = userId || resolveStoredUserId();
+      const headers = await getAuthHeaders(effectiveUserId);
       const res = await fetch("/api/slips/generate-overlay-pdf", {
         method: "POST",
         headers,
-        body: JSON.stringify({ ...data, slipType: targetSlipType }),
+        body: JSON.stringify({ ...data, userId: effectiveUserId, slipType: targetSlipType }),
       });
       if (res.ok) {
-        const arrayBuf = await res.arrayBuffer();
-        return new Uint8Array(arrayBuf);
+        const contentType = (res.headers.get("content-type") || "").toLowerCase();
+        if (!contentType.includes("text/html") && !contentType.includes("application/json")) {
+          const arrayBuf = await res.arrayBuffer();
+          if (isValidPdfBytes(arrayBuf)) {
+            return new Uint8Array(arrayBuf);
+          }
+        }
       }
-      throw new Error("Unable to fetch slip template from client or server.");
+      throw new Error("Unable to load valid PDF template from client or server.");
     }
 
     return await generateIdentitySlipPdf(templateBuffer, {
@@ -513,24 +563,56 @@ export class SlipPrintEngine {
   static triggerBlobDownload(pdfBytesOrBlob: Uint8Array | Blob, filename: string): void {
     const blob =
       pdfBytesOrBlob instanceof Blob
-        ? pdfBytesOrBlob
-        : new Blob([pdfBytesOrBlob], { type: "application/pdf" });
-    const downloadUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
+        ? (pdfBytesOrBlob.type === "application/pdf" ? pdfBytesOrBlob : new Blob([pdfBytesOrBlob], { type: "application/pdf" }))
+        : new Blob([new Uint8Array(pdfBytesOrBlob)], { type: "application/pdf" });
     const cleanFilename = filename.endsWith(".pdf") ? filename : `${filename}.pdf`;
-    link.href = downloadUrl;
-    link.download = cleanFilename;
-    link.setAttribute("download", cleanFilename);
-    link.target = "_self";
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    setTimeout(() => {
-      if (document.body.contains(link)) {
-        document.body.removeChild(link);
-      }
-      URL.revokeObjectURL(downloadUrl);
-    }, 20000);
+
+    const nav = navigator as any;
+    if (typeof nav?.msSaveOrOpenBlob === "function") {
+      nav.msSaveOrOpenBlob(blob, cleanFilename);
+      return;
+    }
+
+    const triggerAnchor = (href: string, revokeAfterMs?: number) => {
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = cleanFilename;
+      link.setAttribute("download", cleanFilename);
+      link.rel = "noopener";
+      link.style.position = "fixed";
+      link.style.left = "-9999px";
+      link.style.top = "0";
+      link.style.opacity = "0";
+      link.style.pointerEvents = "none";
+      document.body.appendChild(link);
+      link.click();
+      setTimeout(() => {
+        if (document.body.contains(link)) {
+          document.body.removeChild(link);
+        }
+        if (revokeAfterMs) {
+          URL.revokeObjectURL(href);
+        }
+      }, revokeAfterMs || 60000);
+    };
+
+    // Android WebView's DownloadManager cannot fetch blob: URLs; use data: URL fallback there
+    const isAndroidWebView = typeof navigator !== "undefined" && /;\s*wv\)/i.test(navigator.userAgent || "");
+    if (isAndroidWebView && typeof FileReader !== "undefined") {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string" && reader.result.startsWith("data:")) {
+          triggerAnchor(reader.result);
+        } else {
+          triggerAnchor(URL.createObjectURL(blob), 60000);
+        }
+      };
+      reader.readAsDataURL(blob);
+      return;
+    }
+
+    const downloadUrl = URL.createObjectURL(blob);
+    triggerAnchor(downloadUrl, 60000);
   }
 
   /**
@@ -600,18 +682,24 @@ export class SlipPrintEngine {
 
     const filename = customFilename || defaultFilename;
     const effectiveType = isBvnSlip ? "BVN_SLIP" : isBvnCard ? "BVN_CARD" : isRegular ? "REGULAR" : (slipData.slipType || "PREMIUM");
+    const effectiveUserId = (result as any).userId || resolveStoredUserId();
 
     try {
       const pdfBytes = await this.generateOverlayPdfBytes(
         { ...slipData, slipType: effectiveType },
-        effectiveType
+        effectiveType,
+        effectiveUserId
       );
-      const blob = new Blob([pdfBytes], { type: "application/pdf" });
+      if (!isValidPdfBytes(pdfBytes)) {
+        throw new Error("Generated PDF bytes are missing a valid PDF header.");
+      }
+      const cleanBytes = new Uint8Array(pdfBytes);
+      const blob = new Blob([cleanBytes], { type: "application/pdf" });
       this.triggerBlobDownload(blob, filename);
 
       return {
         success: true,
-        pdfBytes,
+        pdfBytes: cleanBytes,
         blob,
         filename,
         slipData: { ...slipData, slipType: effectiveType },
@@ -620,24 +708,29 @@ export class SlipPrintEngine {
       console.error("[SlipPrintEngine] autoExportIdentitySlip error:", err);
       // Fallback try server POST
       try {
-        const headers = await getAuthHeaders();
+        const headers = await getAuthHeaders(effectiveUserId);
         const res = await fetch("/api/slips/generate-overlay-pdf", {
           method: "POST",
           headers,
-          body: JSON.stringify({ ...slipData, slipType: effectiveType }),
+          body: JSON.stringify({ ...slipData, userId: effectiveUserId, slipType: effectiveType }),
         });
         if (res.ok) {
-          const ab = await res.arrayBuffer();
-          const pdfBytes = new Uint8Array(ab);
-          const blob = new Blob([pdfBytes], { type: "application/pdf" });
-          this.triggerBlobDownload(blob, filename);
-          return {
-            success: true,
-            pdfBytes,
-            blob,
-            filename,
-            slipData: { ...slipData, slipType: effectiveType },
-          };
+          const contentType = (res.headers.get("content-type") || "").toLowerCase();
+          if (!contentType.includes("text/html") && !contentType.includes("application/json")) {
+            const ab = await res.arrayBuffer();
+            if (isValidPdfBytes(ab)) {
+              const pdfBytes = new Uint8Array(ab);
+              const blob = new Blob([pdfBytes], { type: "application/pdf" });
+              this.triggerBlobDownload(blob, filename);
+              return {
+                success: true,
+                pdfBytes,
+                blob,
+                filename,
+                slipData: { ...slipData, slipType: effectiveType },
+              };
+            }
+          }
         }
       } catch (fallbackErr) {
         console.error("[SlipPrintEngine] autoExportIdentitySlip server fallback error:", fallbackErr);
