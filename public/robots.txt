@@ -1,11 +1,13 @@
 # ==============================================================================
-# SmartLink Nigeria Digital Platform - Search Engine & Agentic AI Robots Directives
+# SmartLink Nigeria (Smart Link Computer Business - CAC RC 9347502)
+# Search Engine, OpenAPI & AI Agent Robots Directives
 # Website: https://smartlinkng.com.ng
-# Standard AI Discovery: https://smartlinkng.com.ng/llms.txt
-# Full AI Knowledge Base: https://smartlinkng.com.ng/llms-full.txt
+# AI Index: https://smartlinkng.com.ng/llms.txt
+# Full Knowledge Base: https://smartlinkng.com.ng/llms-full.txt
+# OpenAPI 3.0 Spec: https://smartlinkng.com.ng/openapi.json
 # ==============================================================================
 
-# Standard Search Engines (Google, Bing, DuckDuckGo, Yahoo, Yandex, etc.)
+# Standard Search Engines & Crawlers
 User-agent: *
 Allow: /
 Allow: /explore-services
@@ -18,7 +20,6 @@ Allow: /scuml
 Allow: /bills
 Allow: /electricity
 Allow: /data
-Allow: /airtime
 Allow: /cable-tv
 Allow: /exam-pins
 Allow: /vtu
@@ -44,6 +45,8 @@ Allow: /legal
 Allow: /legal/*
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /.well-known/openapi.json
 Allow: /.well-known/ai-plugin.json
 Allow: /.well-known/agent.json
 Allow: /.well-known/mcp.json
@@ -52,8 +55,19 @@ Allow: /.well-known/ai-catalog.json
 Allow: /ai-catalog.json
 Allow: /.well-known/ard.json
 Allow: /ard.json
+Allow: /.well-known/security.txt
+Allow: /security.txt
+Allow: /humans.txt
+Allow: /api/v1/services
+Allow: /api/v1/providers/status
+Allow: /api/v1/openapi.json
+Allow: /api/v1/postman.json
+Allow: /api/v1/vtu/data/plans
+Allow: /api/v1/bills/cable/plans
+Allow: /api/health
 Allow: /og-image.png
-Allow: /logo.png
+Allow: /og-image.jpg
+Allow: /logo.webp
 Allow: /logo.png
 Allow: /favicon.ico
 Allow: /favicon.svg
@@ -62,7 +76,7 @@ Allow: /favicon.webp
 Allow: /icon-192.png
 Allow: /icon-512.png
 Allow: /assets/
-# Disallow Private Administration, Authentication & Dashboard Endpoints
+# Disallow Private Administration, Authentication, Wallet & Internal API Endpoints
 Disallow: /admin
 Disallow: /admin/
 Disallow: /admin/*
@@ -81,39 +95,98 @@ User-agent: GPTBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: ChatGPT-User
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: OAI-SearchBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: ClaudeBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: anthropic-ai
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: Google-Extended
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: GoogleOther
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: Googlebot
 Allow: /
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: Googlebot-Image
 Allow: /
@@ -122,56 +195,113 @@ User-agent: PerplexityBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: Applebot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: Applebot-Extended
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: DeepSeekBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: GrokBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: Meta-ExternalAgent
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Allow: /api/v1/services
+Allow: /api/v1/openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
+Disallow: /api/admin/
+Disallow: /api/auth/
 
 User-agent: Bytespider
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: Cohere-ai
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: Diffbot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /openapi.json
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: Omgilibot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 User-agent: CCBot
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /wallet/
 
 # Sitemap Reference
 Sitemap: https://smartlinkng.com.ng/sitemap.xml

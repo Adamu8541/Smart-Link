@@ -274,7 +274,8 @@ export async function sendViaBrevoApi(
   options: {
     to: string;
     subject: string;
-    html: string;
+    html?: string;
+    text?: string;
     senderName: string;
     senderEmail: string;
     replyTo?: string;
@@ -307,8 +308,16 @@ export async function sendViaBrevoApi(
       sender: { name: options.senderName || "Smart Link NG", email: verifiedSenderEmail },
       to: [{ email: options.to }],
       subject: options.subject,
-      htmlContent: options.html,
     };
+    if (options.html) {
+      payload.htmlContent = options.html;
+    }
+    if (options.text) {
+      payload.textContent = options.text;
+    }
+    if (!payload.htmlContent && !payload.textContent) {
+      payload.textContent = "";
+    }
 
     const effectiveReplyTo =
       options.replyTo ||
@@ -359,7 +368,8 @@ async function sendViaResendApi(
   options: {
     to: string;
     subject: string;
-    html: string;
+    html?: string;
+    text?: string;
     senderName: string;
     senderEmail: string;
     replyTo?: string;
@@ -380,8 +390,13 @@ async function sendViaResendApi(
       from,
       to: [options.to],
       subject: options.subject,
-      html: options.html,
     };
+    if (options.html) {
+      payload.html = options.html;
+    }
+    if (options.text) {
+      payload.text = options.text;
+    }
 
     if (options.replyTo) {
       payload.reply_to = options.replyTo;
@@ -421,7 +436,7 @@ export async function sendPlatformEmail(
   options: {
     to: string;
     subject: string;
-    html: string;
+    html?: string;
     text?: string;
     replyTo?: string;
     senderName?: string;
@@ -479,6 +494,7 @@ export async function sendPlatformEmail(
       to: options.to,
       subject: options.subject,
       html: options.html,
+      text: options.text,
       senderName: activeSenderName,
       senderEmail: brevoSender,
       replyTo: options.replyTo,
@@ -500,12 +516,12 @@ export async function sendPlatformEmail(
       activeFrom = `"${options.senderName}" <${activeEmail}>`;
     }
 
-    const mailData = {
+    const mailData: any = {
       from: activeFrom,
       to: options.to,
       subject: options.subject,
-      html: options.html,
-      text: options.text,
+      ...(options.html ? { html: options.html } : {}),
+      ...(options.text ? { text: options.text } : {}),
       replyTo: options.replyTo || config.replyToAddress || config.smtpUser,
       attachments: resolvedAttachments,
     };
@@ -528,6 +544,7 @@ export async function sendPlatformEmail(
       to: options.to,
       subject: options.subject,
       html: options.html,
+      text: options.text,
       senderName: activeSenderName,
       senderEmail: brevoSender,
       replyTo: options.replyTo,

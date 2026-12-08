@@ -44,7 +44,6 @@ import {
   PassportOfficialCardLogo,
   CbnOfficialCardLogo,
   ExamPinsOfficialCardLogo,
-  AirtimeOfficialCardLogo,
   DataBundlesOfficialCardLogo
 } from "./common/ScreenshotServiceLogos";
 
@@ -70,7 +69,7 @@ export default function ServicesGrid({ onSelectService }: ServicesGridProps) {
     { id: "IDENTITY", label: "NIN & Identity", icon: Fingerprint },
     { id: "BANKING", label: "BVN & Banking", icon: Landmark },
     { id: "CAC", label: "CAC & Corporate", icon: Building2 },
-    { id: "VTU", label: "Airtime & Utilities", icon: Wifi },
+    { id: "VTU", label: "Data & Utilities", icon: Wifi },
     { id: "EDUCATION", label: "Exam PINs & Cards", icon: GraduationCap },
     { id: "GOVERNMENT", label: "E-Gov & Passports", icon: FileText },
     { id: "ICT", label: "ICT & Portals", icon: Sparkles }
@@ -82,9 +81,9 @@ export default function ServicesGrid({ onSelectService }: ServicesGridProps) {
     { id: "id_bvn_ver", label: "BVN Identity", sub: "Bank BVN Lookup", icon: ShieldCheck, color: "bg-blue-500/10 text-blue-600 border-blue-200" },
     { id: "id_slip_gen", label: "NIN Slip & Card", sub: "Standard Printout", icon: FileText, color: "bg-teal-500/10 text-teal-600 border-teal-200" },
     { id: "id_premium_slip", label: "BVN Slip & Card", sub: "Verified BVN ID", icon: ShieldCheck, color: "bg-indigo-500/10 text-indigo-600 border-indigo-200" },
-    { id: "vtu_airtime", label: "Airtime VTU", sub: "Instant Top-up", icon: Smartphone, color: "bg-amber-500/10 text-amber-600 border-amber-200" },
     { id: "vtu_data", label: "Data Bundles", sub: "SME & Direct", icon: Wifi, color: "bg-sky-500/10 text-sky-600 border-sky-200" },
     { id: "vtu_electricity", label: "Electricity", sub: "Prepaid Tokens", icon: Lightbulb, color: "bg-yellow-500/10 text-yellow-600 border-yellow-200" },
+    { id: "vtu_cable", label: "Cable TV", sub: "DSTV & GOtv", icon: Tv, color: "bg-purple-500/10 text-purple-600 border-purple-200" },
     { id: "edu_waec", label: "WAEC / JAMB", sub: "Instant ePINs", icon: GraduationCap, color: "bg-rose-500/10 text-rose-600 border-rose-200" },
   ];
 
@@ -95,7 +94,6 @@ export default function ServicesGrid({ onSelectService }: ServicesGridProps) {
     { id: "id_slip_gen", name: "NIN Standard Slip", desc: "Color PDF Card", badge: "Printable" },
     { id: "id_premium_slip", name: "BVN Card / Slip", desc: "Digital ID", badge: "Verified" },
     { id: "vtu_data", name: "Glo / MTN Data", desc: "SME Data", badge: "Hot" },
-    { id: "vtu_airtime", name: "Airtime Top-up", desc: "Instant Top-up", badge: "Fast" },
     { id: "vtu_electricity", name: "Ikeja Electric", desc: "Prepaid Tokens", badge: "24/7" },
     { id: "edu_waec", name: "WAEC Result PIN", desc: "Scratch Card", badge: "Direct" },
   ];
@@ -107,7 +105,6 @@ export default function ServicesGrid({ onSelectService }: ServicesGridProps) {
     if (srvId.includes("tax") || srvId.includes("tin") || srvId.includes("nrs")) return <NrsOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId.includes("bvn") || srvId.includes("nibss")) return <NibssOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId.includes("nin") || srvId.includes("nimc") || srvId.includes("slip")) return <NimcOfficialCardLogo className="w-full h-full object-contain" />;
-    if (srvId === "vtu_airtime") return <AirtimeOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId === "vtu_data") return <DataBundlesOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId === "vtu_electricity") return <ElectricityOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId === "gov_passport") return <PassportOfficialCardLogo className="w-full h-full object-contain" />;
@@ -190,7 +187,7 @@ export default function ServicesGrid({ onSelectService }: ServicesGridProps) {
               Instant Digital Services & Bill Payments
             </h1>
             <p className="text-xs sm:text-sm text-[#E5E7EB] leading-relaxed">
-              Disburse mobile airtime, fast SME data bundles, electricity meter tokens, exam scratch PINs, corporate CAC filings, and biometric identity verification in seconds.
+              Disburse fast SME data bundles, electricity meter tokens, exam scratch PINs, corporate CAC filings, and biometric identity verification in seconds.
             </p>
           </div>
         </div>
@@ -266,7 +263,7 @@ export default function ServicesGrid({ onSelectService }: ServicesGridProps) {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search any service, NIN, BVN, Airtime, JAMB, Discos..."
+                placeholder="Search any service, NIN, BVN, Data, JAMB, Discos..."
                 className="w-full pl-9 pr-8 py-2 bg-slate-50 hover:bg-slate-100/80 focus:bg-white rounded-xl border border-slate-200 focus:border-[#0F2D5C] focus:ring-2 focus:ring-[#0F2D5C]/10 text-xs font-medium text-[#0F172A] transition-all outline-none"
               />
               {searchQuery && (

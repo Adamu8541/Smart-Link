@@ -448,7 +448,6 @@ export function AdminTransactionsView({ session, onNavigate }: AdminTransactions
                   className="w-full bg-white border border-[#E5E7EB] rounded-xl p-2.5 text-xs text-[#111827]"
                 >
                   <option value="ALL">All Services</option>
-                  <option value="AIRTIME">Airtime VTU</option>
                   <option value="DATA">Data Bundles</option>
                   <option value="ELECTRICITY">Electricity Bills</option>
                   <option value="CABLE_TV">Cable TV Subscription</option>
@@ -471,7 +470,8 @@ export function AdminTransactionsView({ session, onNavigate }: AdminTransactions
                   <option value="ALL">All Providers</option>
                   <option value="Aspfiy">Aspfiy</option>
                   <option value="NIMC">NIN API</option>
-                  <option value="Prembly">Prembly</option>
+                  <option value="Identro">Identro</option>
+                  <option value="LumiID">LumiID</option>
                   <option value="VTU Direct">VTU Direct Portal</option>
                   <option value="Admin Ledger">Admin Ledger</option>
                 </select>

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { X, ShieldCheck, Wallet, ArrowRight, Lock, Eye, EyeOff, Zap } from "lucide-react";
 import { SmartLinkLogoMark } from "../ui/SmartLinkLogoMark";
 import { UserProfile } from "../../types";
@@ -63,9 +64,9 @@ export const ConfirmationDialog: React.FC<ConfirmationDialogProps> = ({
     onConfirm(pin);
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-[#111827]/60 backdrop-blur-xs animate-fade-in overflow-hidden">
-      <div className="w-full max-w-sm bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-2xl p-3.5 sm:p-5 shadow-2xl space-y-3 sm:space-y-4 relative overflow-y-auto max-h-[82dvh] sm:max-h-[86vh]">
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-2.5 sm:p-4 bg-[#111827]/60 backdrop-blur-xs animate-fade-in overflow-y-auto">
+      <div className="w-full max-w-sm bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-2xl p-3.5 sm:p-5 shadow-2xl space-y-3 sm:space-y-4 relative overflow-y-auto max-h-[82dvh] sm:max-h-[86vh] my-auto">
         <button
           type="button"
           onClick={onClose}
@@ -201,6 +202,7 @@ export const ConfirmationDialog: React.FC<ConfirmationDialogProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

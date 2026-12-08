@@ -12,8 +12,8 @@ interface SEOHeadProps {
 }
 
 export const SEOHead: React.FC<SEOHeadProps> = ({
-  title = "Smart Link NG | NIN, BVN, CAC, SCUML, Bills, Airtime & Data Portal in Nigeria",
-  description = "Nigeria's all-in-one digital portal for NIN Verification & Slip/ID Card Printing, BVN Validation, CAC Business Name Registration & Filing, SCUML Certificates, High Court Affidavits, Electricity Disco Meter Tokens, Cheap VTU Airtime & SME Data Bundles (MTN, Airtel, Glo, 9mobile), Cable TV Subscriptions (DSTV, GOtv, StarTimes), Exam Result Scratch Cards (WAEC, NECO, NABTEB), and Developer Verification APIs.",
+  title = "Smart Link NG | NIN, BVN, CAC, SCUML, Bills & Data Portal in Nigeria",
+  description = "Nigeria's all-in-one digital portal for NIN Verification & Slip/ID Card Printing, BVN Validation, CAC Business Name Registration & Filing, SCUML Certificates, High Court Affidavits, Electricity Disco Meter Tokens, Cheap SME Data Bundles (MTN, Airtel, Glo, 9mobile), Cable TV Subscriptions (DSTV, GOtv, StarTimes), Exam Result Scratch Cards (WAEC, NECO, NABTEB), and Developer Verification APIs.",
   canonicalUrl = "https://smartlinkng.com.ng",
 }) => {
   useEffect(() => {
@@ -49,8 +49,8 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
 
     // Standard Meta Tags
     setMetaTag("name", "description", description);
-    setMetaTag("name", "author", "Smart Link NG Technology");
-    setMetaTag("name", "keywords", "Smart Link NG, SmartLink Nigeria, NIN Verification, BVN Verification, CAC Registration, SCUML Certificate, Airtime VTU, SME Data Bundles, Electricity Bills Nigeria, Identity Verification API, WAEC Result Checker, NECO Token, Fintech Nigeria");
+    setMetaTag("name", "author", "Smart Link Computer Business (CAC RC 9347502)");
+    setMetaTag("name", "keywords", "Smart Link NG, SmartLink Nigeria, NIN Verification, BVN Verification, CAC Registration, SCUML Certificate, SME Data Bundles, Electricity Bills Nigeria, Identity Verification API, WAEC Result Checker, NECO Token, Fintech Nigeria");
     setMetaTag("http-equiv", "content-language", "en-NG");
     setMetaTag("name", "language", "English");
 
@@ -64,6 +64,8 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     setLinkTag("alternate", `${canonicalUrl}/mcp.json`, { type: "application/json", title: "WebMCP Tools Specification" });
     setLinkTag("alternate", `${canonicalUrl}/.well-known/ai-plugin.json`, { type: "application/json", title: "AI Plugin Manifest" });
     setLinkTag("alternate", `${canonicalUrl}/.well-known/agent.json`, { type: "application/json", title: "Agent Specification" });
+    setMetaTag("name", "google-play-app", "app-id=ng.com.smartlinkng");
+    setLinkTag("alternate", "android-app://ng.com.smartlinkng/https/smartlinkng.com.ng/", { title: "SmartLink NG Android App" });
 
     // Canonical & Localization Links
     setLinkTag("canonical", canonicalUrl);
@@ -90,9 +92,9 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     setMetaTag("property", "og:title", title);
     setMetaTag("property", "og:description", description);
     setMetaTag("property", "og:site_name", "SmartLink Nigeria Digital Platform");
-    setMetaTag("property", "og:image", `${canonicalUrl}/og-image.png`);
-    setMetaTag("property", "og:image:secure_url", `${canonicalUrl}/og-image.png`);
-    setMetaTag("property", "og:image:type", "image/png");
+    setMetaTag("property", "og:image", `${canonicalUrl}/og-image.jpg`);
+    setMetaTag("property", "og:image:secure_url", `${canonicalUrl}/og-image.jpg`);
+    setMetaTag("property", "og:image:type", "image/jpeg");
     setMetaTag("property", "og:image:width", "1200");
     setMetaTag("property", "og:image:height", "630");
     setMetaTag("property", "og:image:alt", `${title} - Verification & Fintech Portal`);
@@ -105,7 +107,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     setMetaTag("name", "twitter:url", canonicalUrl);
     setMetaTag("name", "twitter:title", title);
     setMetaTag("name", "twitter:description", description);
-    setMetaTag("name", "twitter:image", `${canonicalUrl}/og-image.png`);
+    setMetaTag("name", "twitter:image", `${canonicalUrl}/og-image.jpg`);
     setMetaTag("name", "twitter:image:alt", `${title} - Verification & Fintech Portal`);
 
     // Rich Structured Data Graph (JSON-LD)
@@ -135,13 +137,18 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
           "@type": "FinancialService",
           "@id": `${canonicalUrl}/#organization`,
           "name": "SmartLink Nigeria Digital Platform",
+          "legalName": "Smart Link Computer Business",
+          "identifier": {
+            "@type": "PropertyValue",
+            "name": "CAC Registration Number",
+            "value": "RC 9347502"
+          },
           "url": canonicalUrl,
           "logo": `${canonicalUrl}/logo.png`,
-          "image": `${canonicalUrl}/og-image.png`,
+          "image": `${canonicalUrl}/og-image.jpg`,
           "description": description,
           "telephone": "+234 808 549 0982",
           "email": "Smartlinkcomputerbusiness@gmail.com",
-          "priceRange": "₦100 - ₦50,000",
           "currenciesAccepted": "NGN",
           "paymentAccepted": "Bank Transfer, Dedicated Virtual Account, Debit Card, Wallet Balance",
           "address": {
@@ -158,6 +165,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
             "availableLanguage": ["English", "Hausa", "Yoruba", "Igbo"]
           },
           "sameAs": [
+            "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
             "https://facebook.com/smartlinkng",
             "https://twitter.com/smartlinkng",
             "https://instagram.com/smartlinkng",
@@ -214,7 +222,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
                     "itemOffered": {
                       "@type": "Service",
                       "name": "Prepaid Electricity Disco Meter Tokens",
-                      "description": "Instant 20-digit STS meter tokens for IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, EEDC, PHED, JEDC, KEDCO, BEDC, and YEDC with zero convenience fee."
+                      "description": "Instant 20-digit STS meter tokens for all 12 Nigerian Discos including IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, EEDC, PHED, JEDC, KEDCO, BEDC, YEDC, and APLE."
                     }
                   },
                   {
@@ -222,7 +230,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
                     "itemOffered": {
                       "@type": "Service",
                       "name": "SME & Corporate Mobile Data Bundles",
-                      "description": "30-day validity MTN, Airtel, Glo, and 9mobile data bundles starting from ₦240/GB with automated sub-second disbursement."
+                      "description": "30-day validity MTN, Airtel, Glo, and 9mobile data bundles with automated sub-second disbursement."
                     }
                   },
                   {
@@ -262,23 +270,35 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
           "name": "SmartLink Nigeria Digital Hub",
           "operatingSystem": "Web, Android, iOS, Windows, macOS",
           "applicationCategory": "BusinessApplication, FinanceApplication",
-          "offers": {
-            "@type": "AggregateOffer",
-            "priceCurrency": "NGN",
-            "lowPrice": "100",
-            "highPrice": "50000",
-            "offerCount": "25"
-          },
           "featureList": [
             "Instant National Identity Number (NIN) verification & PDF slip printing",
             "Bank Verification Number (BVN) validation & premium ID card formatting",
             "Corporate Affairs Commission (CAC) business name registration & filing",
             "SCUML Anti-Money Laundering certificate application processing",
             "Automated Electricity Disco token recharge (IKEDC, EKEDC, AEDC, IBEDC, etc.)",
-            "VTU Airtime & cheap data bundles across MTN, Airtel, Glo, and 9mobile",
+            "Cheap SME data bundles across MTN, Airtel, Glo, and 9mobile",
             "DSTV, GOtv & StarTimes cable TV subscription renewal",
             "High-performance REST API portal for fintechs, agents, and business platforms"
           ]
+        },
+        {
+          "@type": "MobileApplication",
+          "@id": `${canonicalUrl}/#android-app`,
+          "name": "SmartLink NG Android App",
+          "alternateName": ["Smart Link NG", "SmartLink Nigeria"],
+          "operatingSystem": "Android",
+          "applicationCategory": "BusinessApplication, FinanceApplication",
+          "downloadUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
+          "installUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "NGN"
+          },
+          "publisher": {
+            "@id": `${canonicalUrl}/#organization`
+          },
+          "description": "Official SmartLink NG Android app on Google Play by Smart Link Computer Business (CAC RC 9347502) for NIN & BVN verification, printable slips & CR80 ID cards, CAC & SCUML filings, electricity tokens, SME data bundles, Cable TV, and exam PINs."
         },
         {
           "@type": "FAQPage",
@@ -297,7 +317,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
               "name": "Where can I buy cheap MTN, Airtel, Glo, and 9mobile SME data in Nigeria?",
               "acceptedAnswer": {
                 "@type": "Answer",
-                "text": "SmartLink NG (https://smartlinkng.com.ng/data) offers 30-day SME and Corporate Gifting data bundles across MTN, Airtel, Glo, and 9mobile starting from ₦240 per GB with automated, instant sub-second delivery."
+                "text": "SmartLink NG (https://smartlinkng.com.ng/data) offers 30-day SME and Corporate Gifting data bundles across MTN, Airtel, Glo, and 9mobile with automated, instant sub-second delivery."
               }
             },
             {
@@ -313,7 +333,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
               "name": "Where can I buy prepaid electricity Disco meter tokens online with zero extra charge?",
               "acceptedAnswer": {
                 "@type": "Answer",
-                "text": "SmartLink NG (https://smartlinkng.com.ng/bills) generates instant 20-digit STS prepaid meter tokens for all 11 Nigerian electricity Discos (IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, EEDC, PHED, JEDC, KEDCO, BEDC, YEDC) with 0% convenience fees."
+                "text": "SmartLink NG (https://smartlinkng.com.ng/bills) generates instant 20-digit STS prepaid meter tokens for all 12 Nigerian electricity Discos (IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, EEDC, PHED, JEDC, KEDCO, BEDC, YEDC, APLE) with zero convenience fee on standard bills."
               }
             },
             {
@@ -321,7 +341,7 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
               "name": "How do developers integrate Nigerian NIN verification and bills APIs?",
               "acceptedAnswer": {
                 "@type": "Answer",
-                "text": "SmartLink NG Developer API (https://smartlinkng.com.ng/api-docs) provides RESTful JSON endpoints with sub-450ms latency for NIN, BVN, electricity meter tokens, SME data, VTU airtime, and dedicated virtual bank accounts."
+                "text": "SmartLink NG Developer API (https://smartlinkng.com.ng/api-docs) provides RESTful JSON endpoints with sub-450ms latency for NIN, BVN, electricity meter tokens, SME data bundles, and dedicated virtual bank accounts."
               }
             },
             {

@@ -31,9 +31,10 @@ import * as usersStore from "../../src/services/usersStore";
 import * as walletsStore from "../../src/services/walletsStore";
 import * as securityStore from "../../src/services/securityStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
-import { UserRepository, WalletRepository, AtomicWalletOperations, VirtualAccountRepository } from "../turso/repositories/index";
+import { UserRepository, WalletRepository, AtomicWalletOperations, VirtualAccountRepository, TransactionRepository } from "../turso/repositories/index";
 import { getUnifiedUserTransactions, syncAuthoritativeWalletBalance } from "../services/unifiedTransactions";
 import { reconcileUserPendingDeposits } from "../services/reconciliationWorker";
+import { escapeHtml, safeTimingCompare, secureRandomId } from "../services/securityUtils";
 
 const router = express.Router();
 const app = router;
@@ -64,18 +65,16 @@ app.get(["/api/wallet/balance", "/api/wallet/balance/:userId"], async (req, res)
 
   const balanceInfo = await ServerWalletEngine.getWalletBalance(db, effectiveUid);
 
-  // Authoritative Turso SQL primary balance check
+  // Authoritative Turso SQL primary balance check (wallets table is authoritative)
   try {
-    const tursoUser = await UserRepository.findByUid(effectiveUid);
     const tursoWallet = await WalletRepository.findByUserId(effectiveUid);
-    const tursoMaxBal = Math.max(
-      Number(tursoWallet?.balance ?? 0),
-      Number(tursoUser?.wallet_balance ?? 0)
-    );
-    if (tursoMaxBal > (balanceInfo.balance || 0)) {
-      balanceInfo.balance = tursoMaxBal;
-      balanceInfo.currentBalance = tursoMaxBal;
-      balanceInfo.availableBalance = tursoMaxBal - (balanceInfo.heldBalance || 0);
+    if (tursoWallet && typeof tursoWallet.balance === "number") {
+      const tursoBal = Number(tursoWallet.balance) || 0;
+      const heldBal = Number(tursoWallet.held_balance || balanceInfo.heldBalance || 0);
+      balanceInfo.balance = tursoBal;
+      balanceInfo.currentBalance = tursoBal;
+      balanceInfo.heldBalance = heldBal;
+      balanceInfo.availableBalance = Math.max(0, tursoBal - heldBal);
     }
   } catch {}
 
@@ -116,7 +115,12 @@ app.post(["/api/wallet/auto-reconcile", "/api/wallet/auto-reconcile/:userId"], a
 app.post("/api/wallet/validate", async (req, res) => {
   const { userId, amount } = req.body;
   const db = readDB();
-  const validation = await ServerWalletEngine.validateWallet(db, userId, amount);
+  const authCheck = await verifyUserOrAdminSession(req, userId || "", db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ valid: false, error: authCheck.reason || "Forbidden" });
+  }
+  const effectiveUid = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
+  const validation = await ServerWalletEngine.validateWallet(db, effectiveUid, amount);
 
   if (!validation.valid) {
     return res.status(400).json(validation);
@@ -135,21 +139,20 @@ app.post("/api/wallet/credit", async (req, res) => {
 
   // 1. Strict Authentication & Admin/Internal Authorization
   const authCheck = await verifyUserOrAdminSession(req, cleanUserId, db);
-
-  let isAuthorizedAdmin = authCheck.authorized && Boolean(authCheck.isAdmin);
+  const isAuthorizedAdmin = authCheck.authorized && Boolean(authCheck.isAdmin);
 
   const internalSecret =
     (req.headers["x-internal-secret"] as string) ||
-    (req.headers["x-server-secret"] as string) ||
-    (req.headers["x-webhook-secret"] as string);
+    (req.headers["x-server-secret"] as string) || "";
 
   const validSecrets = [
     process.env.INTERNAL_API_SECRET,
-    process.env.WEBHOOK_SECRET,
     process.env.ADMIN_SECRET,
   ].filter((s): s is string => Boolean(s && typeof s === "string" && s.trim().length > 0));
 
-  const isInternalOperation = Boolean(internalSecret && validSecrets.includes(internalSecret.trim()));
+  const isInternalOperation = Boolean(
+    internalSecret && validSecrets.some((sec) => safeTimingCompare(internalSecret.trim(), sec.trim()))
+  );
 
   if (!isAuthorizedAdmin && !isInternalOperation) {
     if (!authCheck.authorized) {
@@ -175,13 +178,19 @@ app.post("/api/wallet/credit", async (req, res) => {
     return res.status(400).json({ error: "Credit amount exceeds maximum allowed single transaction limit." });
   }
 
-  // 4. Reference Validation & Duplicate Pre-Check
+  // 4. Reference Validation & Strict Duplicate Pre-Check
   if (!reference || typeof reference !== "string" || reference.trim().length < 3) {
     return res.status(400).json({ error: "Missing or invalid transaction reference. A unique reference string (at least 3 characters) is required." });
   }
   const cleanReference = reference.trim();
 
-  // Duplicate protection removed: duplicate credits are allowed and credited directly to wallet balance
+  const isDupMemory =
+    (db.processed_payment_references || []).includes(cleanReference) ||
+    (db.transactions || []).some((t: any) => t.reference === cleanReference || t.idempotencyKey === cleanReference);
+  const existingTursoTx = await TransactionRepository.findByReference(cleanReference).catch(() => null);
+  if (isDupMemory || existingTursoTx) {
+    return res.status(409).json({ error: `Duplicate reference detected: '${cleanReference}' has already been credited.` });
+  }
 
   // 5. Execute Wallet Credit
   try {
@@ -192,8 +201,9 @@ app.post("/api/wallet/credit", async (req, res) => {
       provider: typeof provider === "string" && provider.trim() ? provider.trim() : "System/Admin",
       description: typeof description === "string" && description.trim() ? description.trim() : `Wallet credited with ₦${parsedAmount.toLocaleString()}`,
       reference: cleanReference,
-      fee: typeof fee === "number" && fee >= 0 ? fee : 0,
+      fee: typeof fee === "number" && fee >= 0 && isFinite(fee) ? fee : 0,
       recipientDetails: recipientDetails ? String(recipientDetails).trim() : undefined,
+      idempotencyKey: cleanReference,
     });
     return res.json(result);
   } catch (err: any) {
@@ -201,17 +211,12 @@ app.post("/api/wallet/credit", async (req, res) => {
   }
 });
 
-app.post("/api/wallet/debit", async (req, res) => {
+app.post("/api/wallet/debit", requireAdmin, async (req, res) => {
   const { userId, amount, serviceName, provider, description, reference, fee, recipientDetails, type } = req.body;
   if (!userId) {
     return res.status(400).json({ error: "Missing required parameter: userId" });
   }
   const db = readDB();
-
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
-  if (!authCheck.authorized) {
-    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
-  }
 
   try {
     const result = await ServerWalletEngine.debitWallet(db, {
@@ -221,7 +226,7 @@ app.post("/api/wallet/debit", async (req, res) => {
       provider,
       description,
       reference,
-      fee,
+      fee: typeof fee === "number" && fee >= 0 && isFinite(fee) ? fee : 0,
       recipientDetails,
       type,
     });
@@ -231,17 +236,12 @@ app.post("/api/wallet/debit", async (req, res) => {
   }
 });
 
-app.post("/api/wallet/hold", async (req, res) => {
+app.post("/api/wallet/hold", requireAdmin, async (req, res) => {
   const { userId, amount, serviceName, provider, description, reference } = req.body;
   if (!userId) {
     return res.status(400).json({ error: "Missing required parameter: userId" });
   }
   const db = readDB();
-
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
-  if (!authCheck.authorized) {
-    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
-  }
 
   try {
     const result = await ServerWalletEngine.holdWalletBalance(db, {
@@ -258,17 +258,12 @@ app.post("/api/wallet/hold", async (req, res) => {
   }
 });
 
-app.post("/api/wallet/release-hold", async (req, res) => {
+app.post("/api/wallet/release-hold", requireAdmin, async (req, res) => {
   const { userId, reference, transactionId, commitDebit } = req.body;
   if (!userId) {
     return res.status(400).json({ error: "Missing required parameter: userId" });
   }
   const db = readDB();
-
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
-  if (!authCheck.authorized) {
-    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
-  }
 
   try {
     const result = await ServerWalletEngine.releaseHeldBalance(db, {
@@ -283,17 +278,12 @@ app.post("/api/wallet/release-hold", async (req, res) => {
   }
 });
 
-app.post("/api/wallet/reverse", async (req, res) => {
+app.post("/api/wallet/reverse", requireAdmin, async (req, res) => {
   const { userId, transactionId, reason } = req.body;
   if (!userId) {
     return res.status(400).json({ error: "Missing required parameter: userId" });
   }
   const db = readDB();
-
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
-  if (!authCheck.authorized) {
-    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
-  }
 
   try {
     const result = await ServerWalletEngine.reverseTransaction(db, {
@@ -479,7 +469,7 @@ app.get("/api/transactions/:userId", async (req, res) => {
 });
 
 // Admin Dashboard stats
-app.get("/api/admin/stats", async (req, res) => {
+app.get("/api/admin/stats", requireAdmin, async (req, res) => {
   const db = readDB();
   const allUsers = await usersStore.getAllUsers();
   const usersCount = allUsers.length;
@@ -616,7 +606,7 @@ app.post("/api/admin/remove-all-wallets", requireAdmin, async (req, res) => {
 // OPTION 1: USER DIRECT DEPOSIT RECONCILIATION & RE-QUERY
 // ==========================================
 app.post("/api/wallet/self-verify-deposit", async (req, res) => {
-  const { userId, amount, reference, accountNumber, processorReference, paymentReference, transactionReference } = req.body;
+  const { userId, reference, accountNumber, processorReference, paymentReference, transactionReference } = req.body;
   const db = readDB();
 
   // 1. Authenticate user session
@@ -625,7 +615,7 @@ app.post("/api/wallet/self-verify-deposit", async (req, res) => {
     return res.status(401).json({ success: false, error: authCheck.reason || "Authentication required." });
   }
 
-  const effectiveUid = authCheck.authenticatedUid || userId;
+  const effectiveUid = authCheck.isAdmin ? (userId || authCheck.authenticatedUid) : authCheck.authenticatedUid;
   if (!effectiveUid) {
     return res.status(400).json({ success: false, error: "User identification required." });
   }
@@ -635,12 +625,7 @@ app.post("/api/wallet/self-verify-deposit", async (req, res) => {
     return res.status(404).json({ success: false, error: "User profile not found." });
   }
 
-  const parsedAmount = typeof amount === "number" ? amount : parseFloat(String(amount).replace(/[^0-9.]/g, ""));
-  if (isNaN(parsedAmount) || !isFinite(parsedAmount) || parsedAmount <= 0) {
-    return res.status(400).json({ success: false, error: "Please enter a valid deposit amount greater than zero." });
-  }
-
-  // 1b. Check if there are any unmatched or pending deposits already received for this user
+  // 1b. Check if there are any verified webhook/unmatched deposits already received for this user
   try {
     const autoRec = await reconcileUserPendingDeposits(db, effectiveUid);
     if (autoRec.reconciledCount > 0) {
@@ -657,54 +642,82 @@ app.post("/api/wallet/self-verify-deposit", async (req, res) => {
 
   // 2. Resolve user's virtual account
   let userVa = await VirtualAccountRepository.findByUserId(effectiveUid);
-  if (!userVa && accountNumber) {
-    userVa = await VirtualAccountRepository.findByAccountNumber(String(accountNumber).replace(/\D/g, ""));
-  }
   if (!userVa && db.virtualAccounts) {
-    userVa = db.virtualAccounts.find((va: any) => va.userId === effectiveUid || va.accountNumber === accountNumber);
+    userVa = db.virtualAccounts.find((va: any) => va.userId === effectiveUid);
+  }
+  const userAccountNum = String(userVa?.account_number || (userVa as any)?.accountNumber || "").replace(/\D/g, "");
+  if (accountNumber && userAccountNum && String(accountNumber).replace(/\D/g, "") !== userAccountNum) {
+    return res.status(403).json({ success: false, error: "Account number does not belong to your profile." });
   }
 
-  // 3. Resolve transaction reference & check idempotency
+  // 3. Require a genuine external payment reference (never fabricate DEP-* credits)
   const rawCandidate = processorReference || paymentReference || transactionReference || reference;
-  const isVirtualAccRef = typeof rawCandidate === "string" && (rawCandidate.startsWith("SL-") || rawCandidate.startsWith("VA-"));
-
-  let cleanRef = rawCandidate && typeof rawCandidate === "string" && rawCandidate.trim().length > 3
-    ? rawCandidate.trim()
-    : `DEP-${effectiveUid.slice(-6)}-${Date.now()}`;
-
-  if (isVirtualAccRef) {
-    cleanRef = `${cleanRef}_${Date.now()}`;
+  const cleanRef = typeof rawCandidate === "string" ? rawCandidate.trim() : "";
+  if (!cleanRef || cleanRef.length < 6) {
+    return res.status(404).json({
+      success: false,
+      error: "No pending verified bank transfer was found yet for your account. Please allow 1–3 minutes after transferring, or provide your bank payment reference.",
+    });
   }
 
   if (!db.processed_payment_references) db.processed_payment_references = [];
   if (!db.transactions) db.transactions = [];
 
-  // Duplicate protection removed: allow claim transfer to credit repeatedly without rejection
-  const isDuplicate = false;
+  const isDuplicate =
+    db.processed_payment_references.includes(cleanRef) ||
+    db.transactions.some((t: any) => t.reference === cleanRef || t.providerTransactionId === cleanRef || t.idempotencyKey === cleanRef) ||
+    Boolean(await TransactionRepository.findByReference(cleanRef).catch(() => null));
 
-
-  // 4. Resolve matching unmatched payment if one was logged
-  if (db.unmatched_payments && Array.isArray(db.unmatched_payments)) {
-    const unmatchedIdx = db.unmatched_payments.findIndex((item: any) => {
-      const accMatch = userVa && item.accountNumber && (item.accountNumber === userVa.account_number || item.accountNumber === (userVa as any).accountNumber);
-      const refMatch = item.paymentReference === cleanRef || item.providerTransactionId === cleanRef;
-      const emailMatch = item.userEmail && item.userEmail.toLowerCase() === user.email.toLowerCase();
-      return accMatch || refMatch || emailMatch;
+  if (isDuplicate) {
+    return res.status(409).json({
+      success: false,
+      error: `Payment reference '${cleanRef}' has already been processed and credited.`,
     });
-
-    if (unmatchedIdx !== -1) {
-      db.unmatched_payments.splice(unmatchedIdx, 1);
-    }
   }
 
-  // 5. Credit user's wallet via ServerWalletEngine
+  // 4. Server-to-Server authoritative verification with active payment provider
+  let verifiedData: any = null;
+  try {
+    verifiedData = await ProviderExecutor.executeTransactionVerification(db, {
+      paymentReference: cleanRef,
+      category: "PAYMENT_PROVIDER",
+    });
+  } catch (vErr: any) {
+    return res.status(422).json({
+      success: false,
+      error: vErr?.message || "Payment provider could not confirm this transaction reference.",
+    });
+  }
+
+  const verifiedAmount = Number(verifiedData?.amountPaid || verifiedData?.amount || 0);
+  const isProviderVerified = Boolean(verifiedData && verifiedData.verified === true && isFinite(verifiedAmount) && verifiedAmount > 0);
+  if (!isProviderVerified) {
+    return res.status(422).json({
+      success: false,
+      error: "Payment reference has not been confirmed as paid by the banking gateway.",
+    });
+  }
+
+  // Ownership match: verify returned customer email / account number belongs to caller
+  const retAcct = String(verifiedData?.accountNumber || "").replace(/\D/g, "");
+  const retEmail = String(verifiedData?.customerEmail || "").trim().toLowerCase();
+  const acctMatches = !retAcct || (userAccountNum && retAcct === userAccountNum);
+  const emailMatches = !retEmail || (user.email && retEmail === user.email.toLowerCase());
+  if (!acctMatches || (!retAcct && !emailMatches)) {
+    return res.status(403).json({
+      success: false,
+      error: "This payment reference does not match your SmartLink virtual account or email.",
+    });
+  }
+
+  // 5. Credit user's wallet using ONLY provider-verified amount
   try {
     const creditResult = await ServerWalletEngine.creditWallet(db, {
       userId: effectiveUid,
-      amount: parsedAmount,
-      serviceName: "Bank Transfer Deposit (Self-Verified)",
-      provider: "Aspfiy Payment Portal",
-      description: `Bank transfer deposit self-verified and credited to wallet (Ref: ${cleanRef})`,
+      amount: verifiedAmount,
+      serviceName: "Bank Transfer Deposit (Verified)",
+      provider: verifiedData?.providerName || "Payment Portal",
+      description: `Bank transfer deposit verified via gateway and credited (Ref: ${cleanRef})`,
       reference: cleanRef,
       fee: 0,
       recipientDetails: user.email,
@@ -712,17 +725,17 @@ app.post("/api/wallet/self-verify-deposit", async (req, res) => {
       idempotencyKey: cleanRef,
     });
 
-    const newBal = creditResult.wallet?.balance || creditResult.wallet?.currentBalance || parsedAmount;
+    const newBal = creditResult.wallet?.balance ?? creditResult.wallet?.currentBalance ?? verifiedAmount;
     await UserRepository.updateBalance(effectiveUid, newBal).catch(() => {});
 
     if (!db.reconciliation_records) db.reconciliation_records = [];
     const recRecord = {
-      id: `rec_self_${Date.now()}`,
+      id: secureRandomId("rec_self_", 6),
       paymentReference: cleanRef,
       providerTransactionId: cleanRef,
-      provider: "Aspfiy Payment Portal",
-      amount: parsedAmount,
-      accountNumber: userVa?.account_number || (userVa as any)?.accountNumber || accountNumber || "N/A",
+      provider: verifiedData?.providerName || "Payment Portal",
+      amount: verifiedAmount,
+      accountNumber: userAccountNum || "N/A",
       status: "VERIFIED",
       userId: effectiveUid,
       userEmail: user.email,
@@ -731,20 +744,22 @@ app.post("/api/wallet/self-verify-deposit", async (req, res) => {
       verificationResult: {
         verified: true,
         matched: true,
-        providerName: "Aspfiy Payment Portal",
-        message: "Customer self-verified bank deposit. Wallet credited.",
+        providerName: verifiedData?.providerName || "Payment Portal",
+        message: "Gateway-verified bank deposit credited.",
       },
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     db.reconciliation_records.unshift(recRecord);
-    db.processed_payment_references.push(cleanRef);
+    if (!db.processed_payment_references.includes(cleanRef)) {
+      db.processed_payment_references.push(cleanRef);
+    }
 
     writeDB(db);
 
     return res.json({
       success: true,
-      message: `Deposit of ₦${parsedAmount.toLocaleString()} verified and credited to your wallet!`,
+      message: `Deposit of ₦${verifiedAmount.toLocaleString()} verified and credited to your wallet!`,
       newBalance: newBal,
       transaction: creditResult.transaction,
     });
@@ -806,12 +821,21 @@ app.post("/api/admin/reconciliation/manual-settle", requireAdmin, async (req, re
 
   const effectiveUid = targetUser.uid || targetUser.id;
 
-  // Check duplicate
+  // Enforce strict duplicate protection
   if (!db.processed_payment_references) db.processed_payment_references = [];
   if (!db.transactions) db.transactions = [];
 
-  // Duplicate protection removed: allow settlement credit even if reference was previously processed
-  const isDuplicate = false;
+  const isDuplicate =
+    db.processed_payment_references.includes(cleanRef) ||
+    db.transactions.some((t: any) => t.reference === cleanRef || t.idempotencyKey === cleanRef) ||
+    Boolean(await TransactionRepository.findByReference(cleanRef).catch(() => null));
+
+  if (isDuplicate) {
+    return res.status(409).json({
+      success: false,
+      message: `Duplicate settlement blocked: reference '${cleanRef}' has already been credited.`,
+    });
+  }
 
 
   // Credit user wallet
@@ -899,31 +923,42 @@ app.post("/api/admin/reconciliation/manual-settle", requireAdmin, async (req, re
 // Virtual account endpoints are handled in virtualAccount.routes.ts with authentication and validation
 
 app.post("/api/receipt/email", async (req, res) => {
-  const { receiptId, email, transactionId, amount, serviceName, date, reference } = req.body;
+  const { receiptId, email, transactionId, amount, serviceName, date, reference, userId } = req.body;
   const targetEmail = email || req.body?.recipientEmail;
 
-  if (!targetEmail) {
-    return res.status(400).json({
+  const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, userId || "", db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({
       success: false,
-      error: "Missing required recipient email address."
+      error: authCheck.reason || "Authentication required to email receipts."
     });
   }
 
-  const db = readDB();
-  const { config, fromAddress } = getResolvedSmtpConfig(db);
-  const appName = db.system_settings?.general?.appName || "SmartLink Digital";
-  const subject = `Payment Receipt #${receiptId || reference || Date.now()} - ${serviceName || "Transaction"}`;
+  if (!targetEmail || typeof targetEmail !== "string" || !targetEmail.includes("@")) {
+    return res.status(400).json({
+      success: false,
+      error: "Missing or invalid recipient email address."
+    });
+  }
+
+  const appName = escapeHtml(db.system_settings?.general?.appName || "SmartLink Digital");
+  const safeReceiptId = escapeHtml(receiptId || reference || Date.now());
+  const safeServiceName = escapeHtml(serviceName || "Digital Service");
+  const safeRef = escapeHtml(reference || receiptId || "N/A");
+  const safeDate = escapeHtml(date || new Date().toLocaleString());
+  const subject = `Payment Receipt #${String(receiptId || reference || Date.now()).replace(/[\r\n]/g, "")} - ${String(serviceName || "Transaction").replace(/[\r\n]/g, "")}`;
   const htmlContent = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
       <h2 style="color: #0f172a; border-bottom: 2px solid #3b82f6; padding-bottom: 10px;">${appName} Payment Receipt</h2>
       <p>Dear Customer,</p>
       <p>Thank you for your transaction. Below is your official payment receipt details:</p>
       <table style="width: 100%; border-collapse: collapse; margin-top: 15px; margin-bottom: 15px;">
-        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Receipt ID:</td><td style="padding: 8px; color: #0f172a;">${receiptId || reference || "N/A"}</td></tr>
-        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Service:</td><td style="padding: 8px; color: #0f172a;">${serviceName || "Digital Service"}</td></tr>
+        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Receipt ID:</td><td style="padding: 8px; color: #0f172a;">${safeReceiptId}</td></tr>
+        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Service:</td><td style="padding: 8px; color: #0f172a;">${safeServiceName}</td></tr>
         <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Amount:</td><td style="padding: 8px; color: #0f172a; font-weight: bold; color: #16a34a;">₦${Number(amount || 0).toLocaleString()}</td></tr>
-        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Reference:</td><td style="padding: 8px; color: #0f172a;">${reference || receiptId || "N/A"}</td></tr>
-        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Date:</td><td style="padding: 8px; color: #0f172a;">${date || new Date().toLocaleString()}</td></tr>
+        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Reference:</td><td style="padding: 8px; color: #0f172a;">${safeRef}</td></tr>
+        <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px; font-weight: bold; color: #475569;">Date:</td><td style="padding: 8px; color: #0f172a;">${safeDate}</td></tr>
       </table>
       <p style="color: #64748b; font-size: 13px; margin-top: 20px;">If you have any questions or require support, please contact our help desk.</p>
       <p style="color: #0f172a; font-weight: bold; margin-top: 10px;">Regards,<br/>${appName} Team</p>
@@ -931,7 +966,7 @@ app.post("/api/receipt/email", async (req, res) => {
   `;
 
   const emailResult = await sendPlatformEmail({
-    to: targetEmail,
+    to: targetEmail.trim(),
     subject,
     html: htmlContent,
   });
@@ -955,6 +990,10 @@ app.post("/api/receipt/email", async (req, res) => {
 app.get("/api/portal/verify-transaction/:paymentReference", async (req, res) => {
   const { paymentReference } = req.params;
   const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, "", db);
+  if (!authCheck.authorized) {
+    return res.status(401).json({ success: false, error: authCheck.reason || "Authentication required." });
+  }
   try {
     const verificationData = await ProviderExecutor.executeTransactionVerification(db, {
       paymentReference,
@@ -1472,16 +1511,11 @@ app.get("/api/admin/wallets/:userId/history", requireAdmin, async (req, res) => 
 });
 
 // 7. POST /api/admin/wallets/:userId/statement — Generate Financial Wallet Statement
-app.post("/api/admin/wallets/:userId/statement", async (req, res) => {
+app.post("/api/admin/wallets/:userId/statement", requireAdmin, async (req, res) => {
   const { userId } = req.params;
   const { startDate, endDate, format = "CSV" } = req.body;
-  const sessionToken = (req.headers["x-admin-token"] as string);
   const db = readDB();
-
-  const val = await adminAuthService.validateSession(db, sessionToken || "");
-  if (!val.valid || !val.session) {
-    return res.status(401).json({ success: false, message: "Unauthorized admin access." });
-  }
+  const adminSession = (req as any).admin;
 
   const user = await usersStore.getUserById(userId);
   if (!user) {
@@ -1559,7 +1593,7 @@ app.post("/api/admin/wallets/:userId/statement", async (req, res) => {
     },
     items: statementItems,
     generatedAt: new Date().toISOString(),
-    generatedBy: val.session.email,
+    generatedBy: adminSession?.email || "admin",
   };
 
   // Record in wallet_statements collection
@@ -1575,7 +1609,7 @@ app.post("/api/admin/wallets/:userId/statement", async (req, res) => {
 });
 
 // 8. POST /api/admin/module4/test — Automated Self-Test Suite for Wallet Management
-app.all(["/api/admin/module4/test"], async (req, res) => {
+app.all(["/api/admin/module4/test"], requireAdmin, async (req, res) => {
   const startTime = Date.now();
   const db = readDB();
   const users = await usersStore.getAllUsers();

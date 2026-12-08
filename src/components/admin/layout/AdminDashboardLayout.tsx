@@ -3,7 +3,7 @@
  * Enforcing Homepage Design Aesthetic (#F5F7FA, #0F2D5C, #111827, #E5E7EB)
  */
 
-import React, { useState } from "react";
+import React, { useState, useEffect, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import AdminSidebar from "./AdminSidebar";
 import AdminHeader from "./AdminHeader";
@@ -64,6 +64,32 @@ export default function AdminDashboardLayout({
     return adminLayoutService.getNotifications();
   });
 
+  // Always close mobile/notification drawers on route changes, Escape key, or desktop resize
+  useEffect(() => {
+    setMobileDrawerOpen(false);
+    setNotificationDrawerOpen(false);
+  }, [currentRoute]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileDrawerOpen(false);
+        setNotificationDrawerOpen(false);
+      }
+    };
+    const handleResize = () => {
+      if (window.innerWidth >= 1024) {
+        setMobileDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", handleResize);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
+
   const breadcrumbs: AdminBreadcrumb[] = adminLayoutService.getBreadcrumbs(currentRoute);
 
   const toggleSidebarCollapse = () => {
@@ -104,11 +130,15 @@ export default function AdminDashboardLayout({
         {/* Mobile / Tablet Drawer Overlay */}
         <AnimatePresence>
           {mobileDrawerOpen && (
-            <div className="lg:hidden fixed inset-0 z-50 flex">
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
+            <motion.div
+              key="admin-mobile-drawer-overlay"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0, pointerEvents: "none" }}
+              transition={{ duration: 0.18 }}
+              className="lg:hidden fixed inset-0 z-50 flex"
+            >
+              <div
                 onClick={() => setMobileDrawerOpen(false)}
                 className="fixed inset-0 bg-[#111827]/60 backdrop-blur-xs"
               />
@@ -116,23 +146,27 @@ export default function AdminDashboardLayout({
                 initial={{ x: "-100%" }}
                 animate={{ x: 0 }}
                 exit={{ x: "-100%" }}
-                transition={{ type: "spring", damping: 25, stiffness: 200 }}
-                className="relative w-80 max-w-full h-full z-10 bg-[#0F2D5C] text-white shadow-2xl"
+                transition={{ duration: 0.2, ease: "easeOut" }}
+                className="relative w-72 max-w-[85vw] h-full z-10 bg-[#0F2D5C] text-white shadow-2xl"
               >
                 <AdminSidebar
                   currentRoute={currentRoute}
                   session={session}
                   collapsed={false}
                   onToggleCollapse={() => {}}
+                  onCloseDrawer={() => setMobileDrawerOpen(false)}
                   onNavigate={(routePath) => {
                     setMobileDrawerOpen(false);
                     onNavigate(routePath);
                   }}
-                  onLogout={onLogout}
+                  onLogout={() => {
+                    setMobileDrawerOpen(false);
+                    onLogout();
+                  }}
                   isMobileDrawer
                 />
               </motion.div>
-            </div>
+            </motion.div>
           )}
         </AnimatePresence>
 
@@ -140,10 +174,11 @@ export default function AdminDashboardLayout({
         <div className="flex-1 flex flex-col min-w-0 overflow-y-auto bg-[#F5F7FA] text-[#111827]">
           {/* Top Sticky Header */}
           <AdminHeader
+            currentRoute={currentRoute}
             session={session}
             theme="light"
             onToggleTheme={() => {}}
-            onToggleMobileDrawer={() => setMobileDrawerOpen(true)}
+            onToggleMobileDrawer={() => setMobileDrawerOpen((prev) => !prev)}
             onToggleNotificationDrawer={() => setNotificationDrawerOpen(true)}
             unreadNotifCount={unreadNotifCount}
             onNavigate={onNavigate}
@@ -189,7 +224,16 @@ export default function AdminDashboardLayout({
 
           {/* Main Body View Content */}
           <main className="flex-1 p-4 md:p-8 space-y-6 max-w-7xl w-full mx-auto">
-            {children}
+            <Suspense
+              fallback={
+                <div className="py-20 flex flex-col items-center justify-center gap-3 text-[#4B5563]">
+                  <div className="h-8 w-8 rounded-full border-2 border-[#0F2D5C] border-t-transparent animate-spin" />
+                  <p className="text-xs font-semibold">Loading section...</p>
+                </div>
+              }
+            >
+              {children}
+            </Suspense>
           </main>
         </div>
       </div>

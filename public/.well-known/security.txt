@@ -1,0 +1,9 @@
+Contact: mailto:Smartlinkcomputerbusiness@gmail.com
+Contact: mailto:support@smartlinkng.com.ng
+Expires: 2027-12-31T23:59:59.000Z
+Preferred-Languages: en
+Canonical: https://smartlinkng.com.ng/.well-known/security.txt
+Policy: https://smartlinkng.com.ng/security
+Compliance: https://smartlinkng.com.ng/compliance
+Privacy: https://smartlinkng.com.ng/privacy
+Legal-Entity: Smart Link Computer Business (CAC RC 9347502)

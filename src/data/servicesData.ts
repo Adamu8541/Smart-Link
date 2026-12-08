@@ -400,19 +400,6 @@ export const SMART_LINK_SERVICES: ServiceItem[] = [
 
   // 4. VTU & UTILITIES
   {
-    id: "vtu_airtime",
-    name: "VTU Instant Airtime Purchase",
-    category: "VTU",
-    description: "Top-up your phone line instantly with MTN, Airtel, Glo, or 9mobile airtime. Earn 2% referral bonus.",
-    priceLabel: "Pay exact amount",
-    actionLabel: "Top Up Airtime",
-    fields: [
-      { name: "provider", label: "Telecom Provider", type: "select", placeholder: "Select Provider", required: true, options: ["MTN Nigeria", "Airtel Nigeria", "Glo Mobile", "9mobile"] },
-      { name: "phoneNumber", label: "Recipient Phone Number", type: "text", placeholder: "e.g. 08031234567", required: true },
-      { name: "amount", label: "Airtime Amount (₦)", type: "number", placeholder: "e.g. 1000", required: true }
-    ]
-  },
-  {
     id: "vtu_data",
     name: "VTU Telecom Data Bundles",
     category: "VTU",

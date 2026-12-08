@@ -309,7 +309,7 @@ export const NinVerificationView: React.FC<NinVerificationViewProps> = ({
   };
 
   return (
-    <div className="w-full max-w-xl mx-auto bg-white rounded-2xl sm:rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden font-sans select-text">
+    <div className="w-full max-w-xl mx-auto my-auto bg-white rounded-2xl sm:rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden font-sans select-text">
       {/* 1. Top Header Banner - SmartLink NG Navy Gradient */}
       <div className="bg-gradient-to-r from-[#0F2D5C] via-[#1E3A8A] to-[#0F2D5C] p-3.5 sm:p-5 text-white flex items-center justify-between shadow-xs">
         <div className="flex items-center gap-2.5 sm:gap-3.5">

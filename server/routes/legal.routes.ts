@@ -5,7 +5,7 @@
 
 import express from "express";
 import { readDB, writeDB } from "../db";
-import { verifyUserOrAdminSession } from "../middleware/auth";
+import { verifyUserOrAdminSession, requireAdmin } from "../middleware/auth";
 import { LegalAcceptanceRecord, LegalPolicyVersion, MarketingConsentSettings } from "../../src/types/legal";
 import * as usersStore from "../../src/services/usersStore";
 
@@ -201,6 +201,12 @@ router.post("/api/legal/accept", async (req, res) => {
       return res.status(400).json({ error: "Missing required legal acceptance parameters." });
     }
 
+    const db = readDB();
+    const authCheck = await verifyUserOrAdminSession(req, userId, db);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.reason?.includes("Authentication") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
+    }
+
     const ipAddress =
       (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() ||
       req.socket.remoteAddress ||
@@ -226,7 +232,6 @@ router.post("/api/legal/accept", async (req, res) => {
     };
 
     // Save to local DB
-    const db = readDB();
     if (!db.legalAcceptances) {
       db.legalAcceptances = [];
     }
@@ -252,8 +257,24 @@ router.post("/api/legal/batch-accept", async (req, res) => {
       metadata = {}
     } = req.body;
 
-    if (!userId || !Array.isArray(acceptances) || acceptances.length === 0) {
+    if (!userId || !Array.isArray(acceptances) || acceptances.length === 0 || acceptances.length > 20) {
       return res.status(400).json({ error: "Invalid batch acceptance payload." });
+    }
+
+    const db = readDB();
+    const hasAuthHeader = Boolean(req.headers["authorization"] || req.headers["x-admin-token"]);
+    if (hasAuthHeader) {
+      const authCheck = await verifyUserOrAdminSession(req, userId, db);
+      if (!authCheck.authorized) {
+        return res.status(403).json({ error: authCheck.reason || "Forbidden" });
+      }
+    } else {
+      // Signup flow before session is minted: allow only for a newly registered user created within 15 minutes
+      const targetUser = await usersStore.getUserById(userId);
+      const createdAtMs = targetUser?.createdAt ? new Date(targetUser.createdAt).getTime() : 0;
+      if (!targetUser || !createdAtMs || Date.now() - createdAtMs > 15 * 60 * 1000) {
+        return res.status(401).json({ error: "Authentication required to record legal acceptances." });
+      }
     }
 
     const ipAddress =
@@ -264,7 +285,6 @@ router.post("/api/legal/batch-accept", async (req, res) => {
     const nowIso = new Date().toISOString();
 
     const createdRecords: LegalAcceptanceRecord[] = [];
-    const db = readDB();
     if (!db.legalAcceptances) {
       db.legalAcceptances = [];
     }
@@ -314,6 +334,10 @@ router.get("/api/legal/user-acceptances/:userId", async (req, res) => {
     }
 
     const db = readDB();
+    const authCheck = await verifyUserOrAdminSession(req, userId, db);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.reason?.includes("Authentication") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
+    }
     const all = db.legalAcceptances || [];
     const userRecords = all
       .filter((r: LegalAcceptanceRecord) => r.userId === userId || r.userEmail?.toLowerCase() === userId.toLowerCase())
@@ -338,7 +362,7 @@ router.get("/api/legal/policies", async (req, res) => {
 });
 
 // 5. Admin statistics & compliance audit trails
-router.get("/api/legal/admin/stats", async (req, res) => {
+router.get("/api/legal/admin/stats", requireAdmin, async (req, res) => {
   try {
     const db = readDB();
     const allRecords: LegalAcceptanceRecord[] = db.legalAcceptances || [];
@@ -395,7 +419,7 @@ router.get("/api/legal/admin/stats", async (req, res) => {
 });
 
 // 6. Admin update policy version / re-acceptance rules
-router.post("/api/legal/admin/update-policy", async (req, res) => {
+router.post("/api/legal/admin/update-policy", requireAdmin, async (req, res) => {
   try {
     const { documentId, version, effectiveDate, lastUpdated, requiresReAcceptance, minimumRequiredVersion, summary } = req.body;
     if (!documentId || !version) {
@@ -442,6 +466,10 @@ router.get("/api/legal/marketing-consent/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
     const db = readDB();
+    const authCheck = await verifyUserOrAdminSession(req, userId, db);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.reason?.includes("Authentication") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
+    }
     const consents = db.marketingConsents || {};
     const userConsent = consents[userId] || {
       userId,
@@ -465,6 +493,10 @@ router.post("/api/legal/marketing-consent", async (req, res) => {
     }
 
     const db = readDB();
+    const authCheck = await verifyUserOrAdminSession(req, userId, db);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.reason?.includes("Authentication") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
+    }
     if (!db.marketingConsents) {
       db.marketingConsents = {};
     }

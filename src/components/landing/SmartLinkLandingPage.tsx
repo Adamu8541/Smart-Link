@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import SEOHead from "./SEOHead";
 import LandingHeader from "./LandingHeader";
 import LandingHero from "./LandingHero";
@@ -47,6 +47,24 @@ export const SmartLinkLandingPage: React.FC<SmartLinkLandingPageProps> = ({
 }) => {
   const [activeInfoTab, setActiveInfoTab] = useState<"about" | "contact" | null>(null);
 
+  useEffect(() => {
+    try {
+      const pending = sessionStorage.getItem("smartlink_pending_scroll");
+      if (!pending) return;
+      sessionStorage.removeItem("smartlink_pending_scroll");
+      if (pending === "about-section") {
+        setActiveInfoTab("about");
+      } else {
+        requestAnimationFrame(() => {
+          const el = document.getElementById(pending);
+          if (el) el.scrollIntoView({ behavior: "smooth" });
+        });
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
   const handleNavigateSection = (sectionId: string) => {
     if (sectionId === "api-section" || sectionId === "api") {
       if (onOpenApiDocs) {
@@ -54,8 +72,8 @@ export const SmartLinkLandingPage: React.FC<SmartLinkLandingPageProps> = ({
         return;
       }
     }
-    if (sectionId === "services-section") {
-      onExploreServices();
+    if (sectionId === "services-section" || sectionId === "pricing-section") {
+      onLogin();
       return;
     }
     if (sectionId === "about-section") {

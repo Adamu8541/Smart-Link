@@ -1,6 +1,6 @@
 /**
  * SmartLink NG — Provider & Technical Plumbing Sanitizer
- * Ensures no third-party vendor names (Clubkonnect, Bigisub, Aspfiy, VTpass, etc.)
+ * Ensures no third-party vendor names (Clubkonnect, Bigisub, Aspfiy, etc.)
  * or internal upstream error messages are ever exposed to end-users across receipts,
  * successful modals, failed messages, history tables, and exports.
  */
@@ -10,15 +10,12 @@ const PROVIDER_PATTERNS = [
   /clubkonnect(_vtu)?/gi,
   /bigisub(_vtu)?(\.ng)?/gi,
   /aspfiy/gi,
-  /vtpass(\.com)?/gi,
   /subandgain/gi,
   /shago/gi,
   /monnify/gi,
   /paystack/gi,
   /flutterwave/gi,
   /vpay/gi,
-  /prembley/gi,
-  /prembly/gi,
   /verifyng/gi,
   /identro/gi,
   /lumiid/gi,

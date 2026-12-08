@@ -95,8 +95,6 @@ export const LandingHeader: React.FC<LandingHeaderProps> = ({
           <nav id="header-desktop-nav" aria-label="Primary Desktop Navigation" className="hidden md:flex items-center gap-1 lg:gap-1.5">
             {[
               { id: "hero-section", label: "Home" },
-              { id: "services-section", label: "Services" },
-              { id: "pricing-section", label: "Pricing" },
               { id: "api-section", label: "API" },
               { id: "about-section", label: "About" },
               { id: "contact-section", label: "Contact" },
@@ -201,8 +199,6 @@ export const LandingHeader: React.FC<LandingHeaderProps> = ({
               <div className="space-y-1">
                 {[
                   { id: "hero-section", label: "Home" },
-                  { id: "services-section", label: "Services" },
-                  { id: "pricing-section", label: "Pricing" },
                   { id: "api-section", label: "API" },
                   { id: "about-section", label: "About" },
                   { id: "contact-section", label: "Contact" },

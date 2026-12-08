@@ -65,7 +65,7 @@ export interface TransactionDocument extends StandardBaseDocument {
   service: string; // e.g. "VTU_AIRTIME", "NIN_SLIP_PREMIUM"
   amount: number;
   charge: number;
-  provider: string; // e.g. "Prembly", "Paystack"
+  provider: string; // e.g. "Identro", "Paystack"
   providerReference: string;
   smartlinkReference: string;
   description: string;

@@ -631,43 +631,42 @@ export const WhatsAppOfficialLogo: React.FC<{ className?: string }> = ({
 /**
  * WhatsApp Floating Action Button contacting 08085490982
  */
-export const FloatingHelpWidget: React.FC = () => {
+export const FloatingHelpWidget: React.FC<{ userName?: string }> = ({ userName }) => {
   const phoneNumber = "08085490982";
   const internationalNumber = "2348085490982";
-  const whatsappUrl = `https://wa.me/${internationalNumber}?text=Hello%20Support%2C%20I%20need%20assistance.`;
+  const greeting = userName
+    ? `Hello SmartLink Support, my name is ${userName} and I need assistance.`
+    : "Hello SmartLink Support, I need assistance.";
+  const whatsappUrl = `https://wa.me/${internationalNumber}?text=${encodeURIComponent(greeting)}`;
 
   return (
-    <aside id="whatsapp-floating-widget" aria-label="WhatsApp Support Help Desk" className="fixed right-4 bottom-32 sm:right-6 sm:bottom-36 z-50 flex flex-col items-center select-none pointer-events-auto">
-      {/* Speech Bubble Tooltip */}
-      <div className="relative mb-2 filter drop-shadow-md animate-bounce" style={{ animationDuration: "2.5s" }} aria-hidden="true">
-        <div className="bg-[#111827] text-white text-[11px] font-bold px-3 py-1.5 rounded-full flex items-center gap-1.5 shadow-lg border border-white/10">
-          <span className="w-2 h-2 rounded-full bg-[#25D366] animate-pulse"></span>
-          <span>Chat on WhatsApp</span>
-        </div>
-        {/* Downward triangle notch pointing to button */}
-        <div className="w-0 h-0 border-x-4 border-x-transparent border-t-[5px] border-t-[#111827] mx-auto"></div>
-      </div>
+    <aside
+      id="whatsapp-floating-widget"
+      aria-label="WhatsApp Support Help Desk"
+      className="group fixed right-4 bottom-24 sm:right-6 sm:bottom-24 z-30 flex items-center gap-2.5 select-none pointer-events-auto print:hidden"
+    >
+      {/* Subtle Hover / Desktop Label */}
+      <a
+        href={whatsappUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="hidden sm:inline-flex items-center gap-1.5 bg-[#0F2D5C] text-white text-xs font-semibold px-3 py-1.5 rounded-xl shadow-lg border border-white/15 opacity-0 translate-x-2 pointer-events-none group-hover:opacity-100 group-hover:translate-x-0 group-focus-within:opacity-100 group-focus-within:translate-x-0 transition-all duration-200 hover:bg-[#17407E]"
+        tabIndex={-1}
+      >
+        <span>WhatsApp Support</span>
+      </a>
 
-      {/* WhatsApp Circular Floating Button */}
+      {/* WhatsApp Circular Floating Action Button */}
       <a
         id="whatsapp-chat-button"
         href={whatsappUrl}
         target="_blank"
         rel="noopener noreferrer"
-        className="relative flex items-center justify-center cursor-pointer transition-transform duration-200 hover:scale-110 active:scale-95 group touch-manipulation"
+        className="relative flex items-center justify-center w-13 h-13 sm:w-14 sm:h-14 rounded-full bg-[#25D366] hover:bg-[#1fb858] text-white shadow-[0_6px_20px_rgba(37,211,102,0.45)] ring-4 ring-white transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer touch-manipulation"
         title={`Chat on WhatsApp (${phoneNumber})`}
-        aria-label={`Contact support on WhatsApp at ${phoneNumber}`}
+        aria-label={`Chat on WhatsApp at ${phoneNumber}`}
       >
-        {/* Pulsing ring */}
-        <span
-          className="absolute -inset-1 rounded-full bg-[#25D366]/35 animate-ping opacity-75 group-hover:opacity-100"
-          style={{ animationDuration: "2.5s" }}
-          aria-hidden="true"
-        ></span>
-
-        <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#25D366] hover:bg-[#20bd5a] text-white flex items-center justify-center shadow-[0_6px_24px_rgba(37,211,102,0.5)] ring-4 ring-white transition-all duration-200">
-          <WhatsAppOfficialLogo className="w-7 h-7 sm:w-8 sm:h-8 fill-white" />
-        </div>
+        <WhatsAppOfficialLogo className="w-7 h-7 sm:w-7.5 sm:h-7.5 fill-white" />
       </a>
     </aside>
   );

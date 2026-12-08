@@ -612,15 +612,18 @@ export class AspfiyAdapter implements ProviderAdapter {
       }
 
       const data = json.data || json.result || json;
-      const statusStr = String(data.status || data.payment_status || "SUCCESS").toUpperCase();
+      const statusStr = String(data.status || data.payment_status || "").toUpperCase();
       const amountPaid = Number(data.amount || data.amountPaid || data.settled_amount || 0);
 
-      const isPaid = statusStr === "SUCCESS" || statusStr === "SUCCESSFUL" || statusStr === "PAID" || statusStr === "COMPLETED";
+      const isPaid =
+        (statusStr === "SUCCESS" || statusStr === "SUCCESSFUL" || statusStr === "PAID" || statusStr === "COMPLETED") &&
+        !isNaN(amountPaid) &&
+        amountPaid > 0;
 
       return {
         verified: isPaid,
         amountPaid: isNaN(amountPaid) ? undefined : amountPaid,
-        paymentStatus: statusStr,
+        paymentStatus: statusStr || "UNKNOWN",
         rawResponse: json,
       };
     } catch (err: any) {
@@ -635,12 +638,15 @@ export class AspfiyAdapter implements ProviderAdapter {
 
   // Aspfiy signs webhooks with header "x-wiaxy-signature" = MD5(secret key).
   verifyWebhookSignature(headers: Record<string, any>, rawBody: string, config: PaymentProviderConfig): boolean {
-    const sigHeader = headers["x-wiaxy-signature"];
+    const sigHeader = headers["x-wiaxy-signature"] || headers["X-Wiaxy-Signature"];
     const sig = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
-    if (!sig) return false;
+    if (!sig || typeof sig !== "string") return false;
     const secretKey = this.getResolvedKey(config);
     if (!secretKey) return false;
     const expected = crypto.createHash("md5").update(secretKey).digest("hex");
-    return sig === expected;
+    const a = Buffer.from(sig.trim().toLowerCase(), "utf8");
+    const b = Buffer.from(expected.toLowerCase(), "utf8");
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
   }
 }

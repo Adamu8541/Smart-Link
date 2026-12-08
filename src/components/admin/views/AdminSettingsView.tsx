@@ -1983,7 +1983,6 @@ export function AdminSettingsView({ session, onNavigate }: AdminSettingsViewProp
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {[
-                { key: "airtime", label: "Airtime Topup" },
                 { key: "data", label: "Data Bundles" },
                 { key: "electricity", label: "Electricity Bills" },
                 { key: "cableTv", label: "Cable TV Subscription" },
@@ -2732,7 +2731,6 @@ export function AdminSettingsView({ session, onNavigate }: AdminSettingsViewProp
 
           const MAINTENANCE_SERVICES_LIST = [
             { code: "DATA", name: "Data Bundles", icon: "📱", desc: "MTN, Airtel, Glo, 9mobile data plans" },
-            { code: "AIRTIME", name: "Airtime Top-Up", icon: "📞", desc: "VTU airtime recharges across networks" },
             { code: "ELECTRICITY", name: "Electricity Bills", icon: "💡", desc: "IKEDC, EKEDC, AEDC, KEDCO bill payments" },
             { code: "CABLE_TV", name: "Cable TV Subscriptions", icon: "📺", desc: "DSTV, GOTV, Startimes, Showmax" },
             { code: "TRANSFER", name: "Wallet Debit & Transfers", icon: "💸", desc: "Bank transfers, P2P & wallet withdrawals" },

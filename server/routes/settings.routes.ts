@@ -7,6 +7,7 @@ import { readDB, writeDB, initializeDB, DB_DIR, DB_FILE, UPLOADS_DIR, SUPER_ADMI
 import { verifyUserOrAdminSession, requireAdmin } from "../middleware/auth";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
 import { getAI } from "../services/ai";
+import { escapeHtml } from "../services/securityUtils";
 import {
   DEFAULT_SERVICES_CATALOG,
   seedDefaultServicesCatalogIfEmpty,
@@ -440,16 +441,20 @@ app.get("/api/admin/settings/audit-logs", requireAdmin, async (req, res) => {
 // 6. POST /api/admin/settings/test-email - Test SMTP Dispatch
 app.post("/api/admin/settings/test-email", requireAdmin, async (req, res) => {
   const { testEmail, recipientEmail } = req.body;
-  const target = testEmail || recipientEmail;
+  const target = String(testEmail || recipientEmail || "").replace(/[\r\n]+/g, "").trim();
   const db = readDB();
   await syncFromStorage(db);
 
-  if (!target) {
-    return res.status(400).json({ success: false, message: "Recipient email address is required." });
+  if (!target || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
+    return res.status(400).json({ success: false, message: "Valid recipient email address is required." });
   }
 
   const { config, fromAddress } = getResolvedSmtpConfig(db);
-  const appName = db.system_settings?.general?.appName || "SmartLink Digital";
+  const appName = String(db.system_settings?.general?.appName || "SmartLink Digital").replace(/[\r\n]+/g, " ").trim();
+  const safeAppName = escapeHtml(appName);
+  const safeFrom = escapeHtml(fromAddress);
+  const safeTarget = escapeHtml(target);
+  const safeSmtpHost = escapeHtml(config.smtpHost || "smtp.gmail.com");
 
   const emailResult = await sendPlatformEmail({
     to: target,
@@ -457,7 +462,7 @@ app.post("/api/admin/settings/test-email", requireAdmin, async (req, res) => {
     html: `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px;">
         <div style="text-align: center; margin-bottom: 24px;">
-          <h1 style="color: #0F2D5C; font-size: 22px; margin: 0;">${appName}</h1>
+          <h1 style="color: #0F2D5C; font-size: 22px; margin: 0;">${safeAppName}</h1>
           <p style="color: #64748b; font-size: 14px; margin: 4px 0 0 0;">System Email & SMTP Portal Test</p>
         </div>
         <div style="background-color: #f8fafc; border-left: 4px solid #10b981; padding: 16px; border-radius: 6px; margin-bottom: 20px;">
@@ -465,10 +470,10 @@ app.post("/api/admin/settings/test-email", requireAdmin, async (req, res) => {
           <p style="margin: 6px 0 0 0; color: #334155; font-size: 13px;">This email confirms that your outgoing mail server configuration is fully operational and authenticated.</p>
         </div>
         <table style="width: 100%; border-collapse: collapse; font-size: 13px; color: #334155; margin-bottom: 20px;">
-          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">Sender:</td><td style="padding: 8px 0; font-family: monospace;">${fromAddress}</td></tr>
-          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">Recipient:</td><td style="padding: 8px 0; font-family: monospace;">${target}</td></tr>
-          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">SMTP Host:</td><td style="padding: 8px 0; font-family: monospace;">${config.smtpHost || "smtp.gmail.com"}</td></tr>
-          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">Timestamp:</td><td style="padding: 8px 0;">${new Date().toLocaleString("en-NG", { timeZone: "Africa/Lagos" })} WAT</td></tr>
+          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">Sender:</td><td style="padding: 8px 0; font-family: monospace;">${safeFrom}</td></tr>
+          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">Recipient:</td><td style="padding: 8px 0; font-family: monospace;">${safeTarget}</td></tr>
+          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">SMTP Host:</td><td style="padding: 8px 0; font-family: monospace;">${safeSmtpHost}</td></tr>
+          <tr style="border-bottom: 1px solid #e2e8f0;"><td style="padding: 8px 0; font-weight: bold; color: #64748b;">Timestamp:</td><td style="padding: 8px 0;">${escapeHtml(new Date().toLocaleString("en-NG", { timeZone: "Africa/Lagos" }))} WAT</td></tr>
         </table>
         <p style="color: #94a3b8; font-size: 12px; margin: 0; text-align: center;">This was triggered from the SmartLink Administration Settings Portal.</p>
       </div>
@@ -544,13 +549,32 @@ app.post("/api/admin/settings/import", requireAdmin, async (req, res) => {
     return res.status(403).json({ success: false, message: "Permission Denied: MANAGE_SYSTEM_SETTINGS required." });
   }
 
-  if (!settingsData || typeof settingsData !== "object") {
+  if (!settingsData || typeof settingsData !== "object" || Array.isArray(settingsData)) {
     return res.status(400).json({ success: false, message: "Invalid settings backup payload." });
   }
 
-  if (settingsData.branding) db.branding_settings = settingsData.branding;
-  if (settingsData.system) db.system_settings = settingsData.system;
-  if (settingsData.maintenance) db.maintenance_settings = settingsData.maintenance;
+  const sanitizePlainObject = (val: unknown): any => {
+    if (Array.isArray(val)) return val.map(sanitizePlainObject);
+    if (val && typeof val === "object") {
+      const clean: Record<string, any> = {};
+      for (const [k, v] of Object.entries(val as Record<string, any>)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        clean[k] = sanitizePlainObject(v);
+      }
+      return clean;
+    }
+    return val;
+  };
+
+  if (settingsData.branding && typeof settingsData.branding === "object" && !Array.isArray(settingsData.branding)) {
+    db.branding_settings = { ...(db.branding_settings || {}), ...sanitizePlainObject(settingsData.branding) };
+  }
+  if (settingsData.system && typeof settingsData.system === "object" && !Array.isArray(settingsData.system)) {
+    db.system_settings = { ...(db.system_settings || {}), ...sanitizePlainObject(settingsData.system) };
+  }
+  if (settingsData.maintenance && typeof settingsData.maintenance === "object" && !Array.isArray(settingsData.maintenance)) {
+    db.maintenance_settings = { ...(db.maintenance_settings || {}), ...sanitizePlainObject(settingsData.maintenance) };
+  }
 
   writeDB(db);
   await syncToStorage(db);

@@ -5,6 +5,7 @@ import { getResolvedSmtpConfig, sendPlatformEmail } from "../services/email.serv
 import { getFilteredRecipients, getAllPlatformRecipients } from "../services/emailRecipient.service";
 import { dispatchEmailCampaign, getCampaignQueueStatus, renderNewsletterHtml } from "../services/emailQueue.service";
 import { getSupabaseAdmin } from "../services/supabaseAdmin";
+import { escapeHtml } from "../services/securityUtils";
 
 const router = express.Router();
 
@@ -90,8 +91,8 @@ router.post(["/api/admin/emails/send", "/api/admin/emails/campaigns", "/api/admi
     attachments = [],
   } = req.body;
 
-  const emailSubject = (subject || title || "").trim();
-  const emailBody = (body || message || "").trim();
+  const emailSubject = String(subject || title || "").replace(/[\r\n]+/g, " ").trim();
+  const emailBody = String(body || message || "").trim();
 
   if (!emailSubject) {
     return res.status(400).json({ success: false, message: "Email subject line is required." });
@@ -458,9 +459,10 @@ router.post("/api/admin/emails/test-send", async (req, res) => {
       walletBalance: 25000.00,
     });
 
+    const safeTestSubject = String(subject || "SmartLink Test Notice").replace(/[\r\n]+/g, " ").trim();
     const result = await sendPlatformEmail({
       to: targetEmail,
-      subject: `[TEST] ${subject || "SmartLink Test Notice"}`,
+      subject: `[TEST] ${safeTestSubject}`,
       html,
       senderName,
     });
@@ -515,8 +517,8 @@ router.get("/api/admin/emails/smtp-health", async (req, res) => {
 
 // 11. GET /api/emails/unsubscribe - Public unsubscribe
 router.get("/api/emails/unsubscribe", async (req, res) => {
-  const email = (req.query.email as string) || "";
-  if (!email || !email.includes("@")) {
+  const rawEmail = String(req.query.email || "").trim().toLowerCase();
+  if (!rawEmail || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(rawEmail) || /[\r\n]/.test(rawEmail)) {
     return res.status(400).send("Invalid unsubscribe link.");
   }
 
@@ -524,12 +526,13 @@ router.get("/api/emails/unsubscribe", async (req, res) => {
     const supaAdmin = getSupabaseAdmin();
     if (supaAdmin) {
       await supaAdmin.from("email_unsubscribes").upsert({
-        email: email.toLowerCase().trim(),
+        email: rawEmail,
         reason: "User clicked unsubscribe link",
         unsubscribed_at: new Date().toISOString(),
       }, { onConflict: "email" });
     }
 
+    const safeEmailHtml = escapeHtml(rawEmail);
     return res.send(`
       <!DOCTYPE html>
       <html>
@@ -537,7 +540,7 @@ router.get("/api/emails/unsubscribe", async (req, res) => {
       <body style="font-family: Arial, sans-serif; text-align: center; padding: 60px; background-color: #F3F4F6;">
         <div style="max-width: 500px; margin: 0 auto; background: #FFFFFF; padding: 32px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08);">
           <h2 style="color: #0F2D5C; margin-top: 0;">Unsubscribed Successfully</h2>
-          <p style="color: #4B5563; font-size: 14px;">The email address <strong>${email}</strong> has been successfully removed from our promotional mailing list.</p>
+          <p style="color: #4B5563; font-size: 14px;">The email address <strong>${safeEmailHtml}</strong> has been successfully removed from our promotional mailing list.</p>
           <p style="color: #6B7280; font-size: 12px; margin-top: 24px;">SmartLink Digital Services</p>
         </div>
       </body>

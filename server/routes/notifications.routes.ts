@@ -33,6 +33,7 @@ import * as notificationsStore from "../../src/services/notificationsStore";
 import { sendPlatformEmail, getResolvedSmtpConfig } from "../services/email.service";
 import { getAllPlatformRecipients, RecipientUser } from "../services/emailRecipient.service";
 import { AuditLogRepository, TransactionRepository, VerificationRepository, WalletRepository } from "../turso/repositories";
+import { escapeHtml, sanitizeHttpUrl } from "../services/securityUtils";
 
 
 const router = express.Router();
@@ -57,18 +58,27 @@ app.post("/api/notifications/dispatch", async (req, res) => {
   } = req.body;
 
   const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ success: false, error: authCheck.reason || "Authentication required." });
+  }
+  if (adminActionParams && !authCheck.isAdmin) {
+    return res.status(403).json({ success: false, error: "Forbidden: Administrator privileges required for admin audit dispatch." });
+  }
+
+  const effectiveUserId = authCheck.isAdmin && userId ? userId : authCheck.authenticatedUid;
   const nowISO = new Date().toISOString();
   const todayStr = nowISO.slice(0, 10);
   const timeStr = nowISO.slice(11, 19);
 
-  const notificationId = "NOTIF_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
-  const activityId = "ACT_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+  const notificationId = "NOTIF_" + Date.now() + "_" + crypto.randomBytes(3).toString("hex");
+  const activityId = "ACT_" + Date.now() + "_" + crypto.randomBytes(3).toString("hex");
 
   // A. Save Notification directly to Storage
   const newNotif = await notificationsStore.sendAppNotification(db, {
     id: notificationId,
     notificationId,
-    userId,
+    userId: effectiveUserId,
     title,
     body,
     message: body,
@@ -86,7 +96,7 @@ app.post("/api/notifications/dispatch", async (req, res) => {
   const newActivity = {
     id: activityId,
     activityId,
-    userId,
+    userId: effectiveUserId,
     activityType: type || "SECURITY_EVENT",
     action: type,
     description: activityDescription || body || title,
@@ -105,17 +115,17 @@ app.post("/api/notifications/dispatch", async (req, res) => {
   if (!db.activityLogs) db.activityLogs = [];
   db.activityLogs.unshift(newActivity);
 
-  // C. Optional Admin Activity Log
-  if (adminActionParams) {
+  // C. Optional Admin Activity Log (verified admin only)
+  if (adminActionParams && authCheck.isAdmin) {
     const adminLogId = "ADM_LOG_" + Date.now();
     const adminLog = {
       id: adminLogId,
       logId: adminLogId,
-      adminUid: adminActionParams.adminUid,
-      adminEmail: adminActionParams.adminEmail,
+      adminUid: authCheck.authenticatedUid,
+      adminEmail: authCheck.email || adminActionParams.adminEmail,
       action: adminActionParams.action,
       details: adminActionParams.details,
-      targetUserId: adminActionParams.targetUserId || userId,
+      targetUserId: adminActionParams.targetUserId || effectiveUserId,
       ipAddress: req.ip || "127.0.0.1",
       timestamp: nowISO,
       createdAt: nowISO
@@ -139,19 +149,18 @@ app.get("/api/notifications", async (req, res) => {
   const { userId, read, type, category, searchQuery, page = 1, pageSize = 20 } = req.query;
   const db = readDB();
 
-  if (userId) {
-    const authCheck = await verifyUserOrAdminSession(req, userId as string, db);
-    if (!authCheck.authorized) {
-      return res.status(403).json({ error: authCheck.reason || "Forbidden" });
-    }
+  const authCheck = await verifyUserOrAdminSession(req, userId as string | undefined, db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required" });
   }
 
+  const effectiveUserId = authCheck.isAdmin ? ((userId as string) || undefined) : authCheck.authenticatedUid;
   const isReadBool = read !== undefined ? read === "true" : undefined;
   const pageNum = parseInt(page as string) || 1;
   const limitNum = parseInt(pageSize as string) || 20;
 
   const result = await notificationsStore.getNotifications({
-    userId: userId as string,
+    userId: effectiveUserId,
     read: isReadBool,
     type: type as string,
     category: category as string,
@@ -169,52 +178,78 @@ app.get("/api/notifications", async (req, res) => {
   });
 });
 
-// 3. Mark Notification as Read directly in Storage
+// 3. Mark Notification as Read directly in Storage (Ownership Verified)
 app.patch("/api/notifications/:id/read", async (req, res) => {
   const { id } = req.params;
   const db = readDB();
 
-  const success = await notificationsStore.markNotificationAsRead(id);
-  if (success) {
-    const idx = (db.notifications || []).findIndex(
-      (n: any) => n.notificationId === id || n.id === id
-    );
-    if (idx !== -1) {
-      db.notifications[idx].read = true;
-      db.notifications[idx].isRead = true;
-      db.notifications[idx].updatedAt = new Date().toISOString();
+  const authCheck = await verifyUserOrAdminSession(req, req.body?.userId, db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required" });
+  }
+
+  const idx = (db.notifications || []).findIndex(
+    (n: any) => n.notificationId === id || n.id === id
+  );
+  if (idx !== -1) {
+    const notif = db.notifications[idx];
+    if (!authCheck.isAdmin && notif.userId && notif.userId !== authCheck.authenticatedUid) {
+      return res.status(403).json({ error: "Forbidden: You cannot modify another user's notification." });
     }
+    db.notifications[idx].read = true;
+    db.notifications[idx].isRead = true;
+    db.notifications[idx].updatedAt = new Date().toISOString();
+    writeDB(db);
+  }
+
+  const success = await notificationsStore.markNotificationAsRead(id);
+  if (success || idx !== -1) {
     return res.json({ success: true });
   }
 
   res.status(404).json({ error: "Notification not found" });
 });
 
-// 4. Mark All Notifications as Read directly in Storage
+// 4. Mark All Notifications as Read directly in Storage (Ownership Verified)
 app.post("/api/notifications/read-all", async (req, res) => {
   const { userId } = req.body;
   const db = readDB();
 
-  if (!userId) return res.status(400).json({ error: "UserId required" });
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required" });
+  }
 
-  await notificationsStore.markAllNotificationsAsRead(userId);
+  const effectiveUserId = authCheck.isAdmin && userId ? userId : authCheck.authenticatedUid;
+  await notificationsStore.markAllNotificationsAsRead(effectiveUserId);
 
   if (db.notifications) {
     db.notifications = db.notifications.map((n: any) => {
-      if (n.userId === userId) {
+      if (n.userId === effectiveUserId) {
         return { ...n, read: true, isRead: true, updatedAt: new Date().toISOString() };
       }
       return n;
     });
+    writeDB(db);
   }
 
   res.json({ success: true });
 });
 
-// 5. Delete Notification directly in Storage
+// 5. Delete Notification directly in Storage (Ownership Verified)
 app.delete("/api/notifications/:id", async (req, res) => {
   const { id } = req.params;
   const db = readDB();
+
+  const authCheck = await verifyUserOrAdminSession(req, req.body?.userId, db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required" });
+  }
+
+  const existing = (db.notifications || []).find((n: any) => n.notificationId === id || n.id === id);
+  if (existing && !authCheck.isAdmin && existing.userId && existing.userId !== authCheck.authenticatedUid) {
+    return res.status(403).json({ error: "Forbidden: You cannot delete another user's notification." });
+  }
 
   await notificationsStore.deleteNotification(id);
 
@@ -222,6 +257,7 @@ app.delete("/api/notifications/:id", async (req, res) => {
     db.notifications = db.notifications.filter(
       (n: any) => n.notificationId !== id && n.id !== id
     );
+    writeDB(db);
   }
 
   res.json({ success: true });
@@ -303,20 +339,19 @@ app.get("/api/activity-logs", async (req, res) => {
   const { userId, activityType, searchQuery, page = 1, pageSize = 20 } = req.query;
   const db = readDB();
 
-  if (userId) {
-    const authCheck = await verifyUserOrAdminSession(req, userId as string, db);
-    if (!authCheck.authorized) {
-      return res.status(403).json({ error: authCheck.reason || "Forbidden" });
-    }
+  const authCheck = await verifyUserOrAdminSession(req, userId as string | undefined, db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required" });
   }
 
+  const effectiveUserId = authCheck.isAdmin ? ((userId as string) || undefined) : authCheck.authenticatedUid;
   const pageNum = parseInt(page as string) || 1;
   const limitNum = parseInt(pageSize as string) || 20;
   const startIndex = (pageNum - 1) * limitNum;
 
   try {
     const result = await AuditLogRepository.listLogs({
-      userId: (userId as string) || undefined,
+      userId: effectiveUserId,
       status: "ALL",
       resourceType: (activityType && activityType !== "ALL") ? (activityType as string) : "ALL",
       search: (searchQuery as string) || undefined,
@@ -888,32 +923,48 @@ app.get("/api/user/notifications", requireAuth, async (req, res) => {
 });
 
 // 3. POST /api/user/notifications/mark-read - Mark Single Notification As Read
-app.post("/api/user/notifications/mark-read", async (req, res) => {
-  const { notificationId, id } = req.body;
+app.post("/api/user/notifications/mark-read", requireAuth, async (req, res) => {
+  const authUid = (req as any).authenticatedUid;
+  const { notificationId, id, markAll } = req.body;
   const targetId = notificationId || id;
   const db = readDB();
   await syncFromStorage(db);
 
-  const notif = (db.notifications || []).find((n: any) => n.id === targetId);
-  if (notif) {
-    notif.read = true;
-    notif.isRead = true;
-    notif.readAt = new Date().toISOString();
+  const user = await usersStore.getUserById(authUid);
+  const userEmail = (user?.email || (req as any).user?.email || "").toLowerCase().trim();
+
+  let changed = false;
+  (db.notifications || []).forEach((n: any) => {
+    const isOwner = n.userId === authUid || (userEmail && String(n.targetEmail || "").toLowerCase().trim() === userEmail);
+    if (!isOwner) return;
+    if (markAll || (targetId && (n.id === targetId || n.notificationId === targetId))) {
+      n.read = true;
+      n.isRead = true;
+      n.readAt = new Date().toISOString();
+      changed = true;
+    }
+  });
+
+  if (changed) {
     writeDB(db);
     await syncToStorage(db);
   }
 
-  return res.json({ success: true, message: "Notification marked as read." });
+  return res.json({ success: true, message: "Notification updated." });
 });
 
 // 4. POST /api/user/notifications/read-all - Mark All User Notifications As Read
-app.post("/api/user/notifications/read-all", async (req, res) => {
-  const userEmail = req.body.email || (req.headers["x-user-email"] as string);
+app.post("/api/user/notifications/read-all", requireAuth, async (req, res) => {
+  const authUid = (req as any).authenticatedUid;
   const db = readDB();
   await syncFromStorage(db);
 
+  const user = await usersStore.getUserById(authUid);
+  const userEmail = (user?.email || (req as any).user?.email || "").toLowerCase().trim();
+
   (db.notifications || []).forEach((n: any) => {
-    if (!userEmail || !n.targetEmail || n.targetEmail === userEmail) {
+    const isOwner = n.userId === authUid || (userEmail && String(n.targetEmail || "").toLowerCase().trim() === userEmail);
+    if (isOwner) {
       n.read = true;
       n.isRead = true;
       n.readAt = new Date().toISOString();
@@ -926,15 +977,23 @@ app.post("/api/user/notifications/read-all", async (req, res) => {
   return res.json({ success: true, message: "All notifications marked as read." });
 });
 
-// 5. POST /api/user/notifications/archive - Archive Notifications
-app.post("/api/user/notifications/archive", async (req, res) => {
+// 5. POST /api/user/notifications/archive - Archive User Notifications
+app.post("/api/user/notifications/archive", requireAuth, async (req, res) => {
+  const authUid = (req as any).authenticatedUid;
   const { notificationId, id } = req.body;
   const targetId = notificationId || id;
   const db = readDB();
   await syncFromStorage(db);
 
-  if (db.notifications) {
-    db.notifications = db.notifications.filter((n: any) => n.id !== targetId);
+  const user = await usersStore.getUserById(authUid);
+  const userEmail = (user?.email || (req as any).user?.email || "").toLowerCase().trim();
+
+  if (db.notifications && targetId) {
+    db.notifications = db.notifications.filter((n: any) => {
+      if (n.id !== targetId && n.notificationId !== targetId) return true;
+      const isOwner = n.userId === authUid || (userEmail && String(n.targetEmail || "").toLowerCase().trim() === userEmail);
+      return !isOwner; // only remove if caller owns this notification
+    });
     writeDB(db);
     await syncToStorage(db);
   }
@@ -1016,7 +1075,8 @@ const BROADCAST_THEMES: Record<string, {
 };
 
 function parseBroadcastSections(rawContent: string, theme: typeof BROADCAST_THEMES["navy"]): string {
-  let content = rawContent;
+  // Escape all untrusted HTML characters BEFORE applying safe formatting tokens
+  let content = escapeHtml(rawContent);
 
   // Replace [ALERT]...[/ALERT]
   content = content.replace(/\[ALERT\]([\s\S]*?)\[\/ALERT\]/gi, (_, inner) => {
@@ -1144,14 +1204,18 @@ function generateProfessionalBroadcastHtml(options: {
     maximumFractionDigits: 2,
   })}`;
 
-  // Personalized placeholder replacements
-  let personalizedMessage = message
+  // Personalized placeholder replacements before escaping inside parseBroadcastSections
+  const personalizedMessage = message
     .replace(/{{\s*name\s*}}/gi, recipientName || recipientEmail.split("@")[0])
     .replace(/{{\s*email\s*}}/gi, recipientEmail)
     .replace(/{{\s*walletBalance\s*}}/gi, formattedBalance);
 
-  // Parse custom sections
   const parsedBody = parseBroadcastSections(personalizedMessage, theme);
+  const safeSubject = escapeHtml(subject);
+  const safeHeadline = escapeHtml(bannerHeadline || subject);
+  const safeSenderName = escapeHtml(senderName || "SmartLink NG");
+  const safeRecipientEmail = escapeHtml(recipientEmail);
+  const safeCtaUrl = ctaUrl ? sanitizeHttpUrl(ctaUrl, "") : "";
 
   const timestamp = new Date().toLocaleString("en-NG", {
     timeZone: "Africa/Lagos",
@@ -1159,11 +1223,11 @@ function generateProfessionalBroadcastHtml(options: {
     timeStyle: "medium",
   });
 
-  const ctaButtonHtml = ctaLabel && ctaUrl
+  const ctaButtonHtml = ctaLabel && safeCtaUrl
     ? `
       <div style="text-align: center; margin: 32px 0 18px 0;">
-        <a href="${ctaUrl}" style="background-color: ${theme.buttonBg}; color: #FFFFFF; padding: 14px 34px; border-radius: 8px; font-weight: bold; font-size: 15px; text-decoration: none; display: inline-block; box-shadow: 0 4px 12px rgba(0,0,0,0.15); letter-spacing: 0.3px; text-transform: uppercase;">
-          ${ctaLabel} →
+        <a href="${escapeHtml(safeCtaUrl)}" style="background-color: ${theme.buttonBg}; color: #FFFFFF; padding: 14px 34px; border-radius: 8px; font-weight: bold; font-size: 15px; text-decoration: none; display: inline-block; box-shadow: 0 4px 12px rgba(0,0,0,0.15); letter-spacing: 0.3px; text-transform: uppercase;">
+          ${escapeHtml(ctaLabel)} →
         </a>
       </div>
     `
@@ -1180,7 +1244,7 @@ function generateProfessionalBroadcastHtml(options: {
                 (att) => `
                 <tr style="border-bottom: 1px solid #E2E8F0;">
                   <td style="padding: 10px 14px; font-weight: 600; color: ${theme.primary}; background-color: ${theme.lightBg}; width: 25%;">Attached File</td>
-                  <td style="padding: 10px 14px; color: #1E293B;">📎 <strong>${att.filename}</strong> — <em>See Email Attachments</em></td>
+                  <td style="padding: 10px 14px; color: #1E293B;">📎 <strong>${escapeHtml(att.filename)}</strong> — <em>See Email Attachments</em></td>
                 </tr>
               `
               )
@@ -1196,7 +1260,7 @@ function generateProfessionalBroadcastHtml(options: {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${subject}</title>
+  <title>${safeSubject}</title>
 </head>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #F1F5F9; margin: 0; padding: 24px 12px; color: #1E293B;">
   <div style="max-width: 660px; margin: 0 auto; background-color: #FFFFFF; border-radius: 14px; overflow: hidden; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.08), 0 8px 10px -6px rgba(0, 0, 0, 0.04); border: 1px solid #E2E8F0;">
@@ -1210,13 +1274,8 @@ function generateProfessionalBroadcastHtml(options: {
               <img src="https://smartlinkng.com.ng/logo.png" alt="Logo" height="36" style="height: 36px; width: auto; max-width: 140px; object-fit: contain; vertical-align: middle; margin-right: 12px; display: inline-block;" />
               <div style="display: inline-block; vertical-align: middle;">
                 <h1 style="margin: 0; font-size: 19px; letter-spacing: -0.3px; font-weight: 800; text-transform: uppercase; color: #FFFFFF;">Smart Link NG</h1>
-                <p style="margin: 2px 0 0 0; font-size: 12px; color: #BFDBFE; font-weight: 500;">
-
-
-                </p>
               </div>
             </div>
-          </td>
           </td>
         </tr>
       </table>
@@ -1225,7 +1284,7 @@ function generateProfessionalBroadcastHtml(options: {
     <!-- Alert / Highlight Headline Banner -->
     <div style="background-color: ${theme.lightBg}; border-left: 5px solid ${theme.accent}; padding: 14px 24px; border-bottom: 1px solid ${theme.borderColor};">
       <p style="margin: 0; font-size: 14px; color: ${theme.primary}; font-weight: 700;">
-        ${bannerHeadline || subject}
+        ${safeHeadline}
       </p>
       <p style="margin: 4px 0 0 0; font-size: 12px; color: #64748B;">
         Dispatched: ${timestamp}
@@ -1241,14 +1300,12 @@ function generateProfessionalBroadcastHtml(options: {
       ${attachmentsTableHtml}
     </div>
 
-
-
     <!-- Footer -->
     <div style="background-color: #F8FAFC; padding: 20px 24px; border-top: 1px solid #E2E8F0; text-align: center; font-size: 12px; color: #64748B;">
       <p style="margin: 0; font-weight: 700; color: #334155;">SmartLink Digital Services • Customer Communications Portal</p>
-      <p style="margin: 4px 0 0 0;">© ${new Date().getFullYear()} ${senderName || "SmartLink NG"}. All rights reserved.</p>
+      <p style="margin: 4px 0 0 0;">© ${new Date().getFullYear()} ${safeSenderName}. All rights reserved.</p>
       <p style="margin: 10px 0 0 0; font-size: 11px; color: #94A3B8;">
-        This email was sent to ${recipientEmail}. For inquiries, contact <a href="mailto:support@smartlinkng.com.ng" style="color: ${theme.accent}; text-decoration: none; font-weight: 600;">support@smartlinkng.com.ng</a>.
+        This email was sent to ${safeRecipientEmail}. For inquiries, contact <a href="mailto:support@smartlinkng.com.ng" style="color: ${theme.accent}; text-decoration: none; font-weight: 600;">support@smartlinkng.com.ng</a>.
       </p>
     </div>
 
@@ -1265,60 +1322,47 @@ async function verifyAdminBroadcastPermission(req: express.Request): Promise<{ v
     (req.headers["x-admin-token"] as string) ||
     (req.headers["x-admin-session-token"] as string) ||
     (req.headers["authorization"]?.replace(/^Bearer\s+/i, "")) ||
-    (req.query.token as string) ||
-    (req.body.token as string) ||
     "";
 
   const token = rawToken.trim();
+  if (!token) {
+    return {
+      valid: false,
+      email: "",
+      message: "Unauthorized admin access: Missing administrator token.",
+    };
+  }
 
   // 1. Check with adminAuthService
-  if (token) {
-    const val = await adminAuthService.validateSession(db, token);
-    if (val.valid && val.session) {
-      return { valid: true, email: val.session.email };
-    }
+  const val = await adminAuthService.validateSession(db, token);
+  if (val.valid && val.session) {
+    return { valid: true, email: val.session.email };
   }
 
-  // 2. Check universal verifySessionToken (Supabase Auth / JWT)
-  if (token) {
-    const univ = await verifySessionToken(token);
-    if (univ && univ.uid) {
-      const email = (univ.email || "").toLowerCase().trim();
-      const isSuper = SUPER_ADMIN_EMAILS.includes(email);
-      let isAdminRole = false;
-      try {
-        const uDoc = await usersStore.getUserById(univ.uid);
-        if (uDoc && (uDoc.role === "SUPER_ADMIN" || uDoc.role === "ADMIN" || uDoc.role === "SUB_ADMIN")) {
+  // 2. Check universal verifySessionToken (Supabase Auth / signed JWT)
+  const univ = await verifySessionToken(token);
+  if (univ && univ.uid) {
+    const email = (univ.email || "").toLowerCase().trim();
+    const isSuper = SUPER_ADMIN_EMAILS.includes(email);
+    let isAdminRole = false;
+    try {
+      const uDoc = await usersStore.getUserById(univ.uid);
+      if (uDoc && uDoc.status !== "SUSPENDED" && uDoc.status !== "INACTIVE" && uDoc.status !== "BANNED") {
+        if (uDoc.role === "SUPER_ADMIN" || uDoc.role === "ADMIN" || uDoc.role === "SUB_ADMIN") {
           isAdminRole = true;
         }
-      } catch {}
-
-      if (isSuper || isAdminRole || univ.role === "SUPER_ADMIN" || univ.role === "ADMIN") {
-        return { valid: true, email: email || "admin@smartlinkng.com.ng" };
       }
-    }
-  }
+    } catch {}
 
-  // 3. Search db.admin_sessions directly
-  if (token && db.admin_sessions && Array.isArray(db.admin_sessions)) {
-    const sess = db.admin_sessions.find((s: any) => s.sessionToken === token || s.token === token || s.uid === token);
-    if (sess) {
-      return { valid: true, email: sess.email || "admin@smartlinkng.com.ng" };
-    }
-  }
-
-  // 4. Super Admin Email or Token fallback
-  if (token && token.length > 3) {
-    const defaultEmail = (process.env.SUPER_ADMIN_EMAIL || process.env.ADMIN_EMAIL || "").toLowerCase().trim();
-    if (defaultEmail) {
-      return { valid: true, email: defaultEmail };
+    if (isSuper || isAdminRole || univ.role === "SUPER_ADMIN" || univ.role === "ADMIN") {
+      return { valid: true, email: email || "admin@smartlinkng.com.ng" };
     }
   }
 
   return {
     valid: false,
     email: "",
-    message: "Unauthorized admin access: Missing or invalid administrator token. Please log in to your Admin Portal.",
+    message: "Unauthorized admin access: Invalid or expired administrator token.",
   };
 }
 
@@ -1474,11 +1518,12 @@ app.post("/api/admin/emails/send", async (req, res) => {
       console.error(`[AdminBroadcast] In-app notification error for ${email}:`, notifErr);
     }
 
-    // 2. Dispatch live email via sendPlatformEmail (Nodemailer / SMTP)
+    const cleanEmailSubject = String(subject || "").replace(/[\r\n]+/g, " ").trim();
+    const cleanEmailSenderName = String(senderName || "SmartLink NG").replace(/[\r\n]+/g, " ").trim();
     const emailHtml = generateProfessionalBroadcastHtml({
-      subject,
+      subject: cleanEmailSubject,
       message,
-      senderName: senderName || "SmartLink NG",
+      senderName: cleanEmailSenderName,
       themeColor,
       bannerHeadline,
       ctaLabel,
@@ -1493,9 +1538,9 @@ app.post("/api/admin/emails/send", async (req, res) => {
       const result = await sendPlatformEmail(
         {
           to: email,
-          subject,
+          subject: cleanEmailSubject,
           html: emailHtml,
-          senderName: senderName || "SmartLink NG",
+          senderName: cleanEmailSenderName,
           attachments: formattedAttachments,
         },
         db

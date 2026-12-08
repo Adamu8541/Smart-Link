@@ -35,17 +35,17 @@ export const LandingWhySmartLink: React.FC<LandingWhySmartLinkProps> = ({
     {
       id: "pci-dss-security",
       name: "Bank-Grade Payment Infrastructure",
-      benefit: "Protect financial transactions and wallet settlements through 256-bit TLS encryption and PCI-DSS Level 1 compliant portals.",
+      benefit: "Protect financial transactions and wallet settlements through 256-bit TLS encryption and CBN-licensed, PCI-DSS compliant partner channels.",
       icon: Lock,
       proofBadge: "256-Bit TLS Encryption",
-      proofDetail: "PCI-DSS Level 1 Certified Switches",
+      proofDetail: "PCI-DSS Compliant Partner Channels",
     },
     {
       id: "uptime-sla",
       name: "99.9% High-Availability Architecture",
       benefit: "Eliminate downtime for your business operations and POS terminals with clustered cloud hosting and automated failovers.",
       icon: Server,
-      proofBadge: "99.9% SLA Guarantee",
+      proofBadge: "99.9% Target Uptime",
       proofDetail: "Automated Portal Routing",
     },
     {
@@ -95,10 +95,10 @@ export const LandingWhySmartLink: React.FC<LandingWhySmartLinkProps> = ({
         {/* Live Proof & Stats Bar */}
         <div className="mb-12 grid grid-cols-2 md:grid-cols-4 gap-4 max-w-4xl mx-auto">
           <div className="p-4 rounded-xl bg-white border border-[#E2E8F0] text-center shadow-xs">
-            <div className="text-2xl sm:text-3xl font-bold text-[#0F2D5C]">99.9%</div>
+            <div className="text-2xl sm:text-3xl font-bold text-[#0F2D5C] tabular-nums">99.9%</div>
             <div className="text-xs text-[#64748B] mt-1 font-medium flex items-center justify-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              Verified Uptime SLA
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+              Operational Availability Target
             </div>
           </div>
 

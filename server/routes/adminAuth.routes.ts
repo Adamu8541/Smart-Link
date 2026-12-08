@@ -7,6 +7,7 @@ import { readDB, writeDB, initializeDB, DB_DIR, DB_FILE, UPLOADS_DIR, SUPER_ADMI
 import { requireAdmin, requireAuth, verifyUserOrAdminSession } from "../middleware/auth";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
 import { getAI } from "../services/ai";
+import { secureRandomId } from "../services/securityUtils";
 import {
   DEFAULT_SERVICES_CATALOG,
   seedDefaultServicesCatalogIfEmpty,
@@ -381,8 +382,15 @@ app.post("/api/wallet/virtual-account/generate", async (req, res) => {
     return res.status(400).json({ error: "User ID is required." });
   }
 
+  const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
+  }
+
+  const effectiveUid = authCheck.isAdmin ? userId : (authCheck.authenticatedUid || userId);
   const result = await getOrCreateUserVirtualAccount(
-    userId,
+    effectiveUid,
     {
       email: email || userEmail,
       fullName: fullName || userName,
@@ -404,90 +412,16 @@ app.post("/api/wallet/virtual-account/generate", async (req, res) => {
   });
 });
 
-// Card Funding Execution Endpoint
+// Card Funding Execution Endpoint (Disabled unless backed by verified payment gateway)
 app.post("/api/wallet/fund/card", async (req, res) => {
-  const { userId, amount, cardNumberMasked, cardName, otpCode, userEmail } = req.body;
-
-  if (!userId || !amount || amount <= 0) {
-    return res.status(400).json({ error: "Invalid payment parameters." });
-  }
-
-  // OTP requirement removed project-wide - allow card funding directly
   const db = readDB();
-  const reference = `CARD-FUND-${Math.floor(100000 + Math.random() * 900000)}`;
-  const receiptNumber = `REC-${reference}`;
-  const portalName = "Debit Card Portal (Direct)";
-
-  let creditRes;
-  try {
-    creditRes = await ServerWalletEngine.creditWallet(db, {
-      userId,
-      amount: parseFloat(amount),
-      serviceName: "Wallet Funding via Card",
-      provider: portalName,
-      description: `Card deposit (${cardNumberMasked || "Card"}) authorized`,
-      reference,
-      fee: 0,
-      recipientDetails: `Cardholder: ${cardName || "Customer"}`,
-      type: "WALLET_FUNDING",
-    });
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || "Failed to process card funding." });
+  const authCheck = await verifyUserOrAdminSession(req, req.body?.userId || "", db);
+  if (!authCheck.authorized) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required." });
   }
-
-  if (!db.receipts) db.receipts = [];
-  db.receipts.unshift({
-    id: `rcp_${Date.now()}`,
-    receiptId: receiptNumber,
-    reference,
-    smartlinkReference: reference,
-    providerReference: `PAYSTACK-${Math.floor(100000 + Math.random() * 900000)}`,
-    userId,
-    service: "WALLET_FUNDING",
-    serviceTitle: "Wallet Deposit (Debit Card)",
-    amount: parseFloat(amount),
-    amountPaid: parseFloat(amount),
-    status: "SUCCESSFUL",
-    portal: portalName,
-    timestamp: new Date().toISOString(),
-    createdAt: new Date().toISOString(),
-  });
-
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: "NOTIF_" + Date.now(),
-    notificationId: "NOTIF_" + Date.now(),
-    userId,
-    title: "Wallet Credit Successful",
-    body: `Your wallet was credited with ₦${parseFloat(amount).toLocaleString("en-NG", { minimumFractionDigits: 2 })} via Debit Card.`,
-    reference,
-    read: false,
-    type: "WALLET_FUNDING",
-    createdAt: new Date().toISOString(),
-  });
-
-  if (!db.activityLogs) db.activityLogs = [];
-  db.activityLogs.unshift({
-    id: "ACT_" + Date.now(),
-    activityId: "ACT_" + Date.now(),
-    userId,
-    userEmail: userEmail || creditRes.wallet.userEmail || "",
-    activityType: "WALLET_FUNDING",
-    action: "CARD_FUNDING_SUCCESS",
-    description: `Funded ₦${parseFloat(amount).toLocaleString()} via Card (${cardNumberMasked})`,
-    status: "SUCCESS",
-    ipAddress: "127.0.0.1",
-    timestamp: new Date().toISOString(),
-  });
-
-  writeDB(db);
-
-  res.json({
-    success: true,
-    message: "Card payment authorized and credited.",
-    balance: creditRes.wallet.currentBalance,
-    reference,
-    receiptNumber,
+  return res.status(403).json({
+    success: false,
+    error: "Direct unverified card funding is disabled for security. Please use your verified Virtual Account Bank Transfer to fund your wallet."
   });
 });
 
@@ -513,7 +447,7 @@ app.post("/api/admin/wallet/manual-credit", requireAdmin, async (req, res) => {
     return res.status(404).json({ error: `Target user '${targetEmailOrUid}' not found in registry.` });
   }
 
-  const reference = `ADM-${action}-${Math.floor(100000 + Math.random() * 900000)}`;
+  const reference = secureRandomId(`ADM-${action}-`, 6);
   const receiptNumber = `REC-${reference}`;
   const amt = parseFloat(amount);
 

@@ -4,6 +4,7 @@ import { verifyUserOrAdminSession } from "../middleware/auth";
 import { ServerWalletEngine } from "../../src/services/serverWalletEngine";
 import * as usersStore from "../../src/services/usersStore";
 import { syncToStorage } from "../../src/services/settingsStore";
+import { secureRandomId } from "../services/securityUtils";
 
 const router = express.Router();
 const app = router;
@@ -137,7 +138,11 @@ app.post("/api/marketplace/buy", async (req, res) => {
     return res.status(403).json({ error: authCheck.reason || "Forbidden: Forged userId or access denied." });
   }
 
-  const buyerUserId = authCheck.isAdmin ? userId : authCheck.authenticatedUid!;
+  const buyerUserId = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
+  const buyerUser = await usersStore.getUserById(buyerUserId);
+  if (!buyerUser || buyerUser.status === "SUSPENDED") {
+    return res.status(403).json({ error: "Account not eligible or suspended." });
+  }
 
   const service = (db.vendorServices || []).find((s: any) => s.id === serviceId);
   if (!service || !service.isActive) {
@@ -149,8 +154,11 @@ app.post("/api/marketplace/buy", async (req, res) => {
     return res.status(400).json({ error: "You cannot purchase your own vendor service." });
   }
 
-  const price = service.price;
-  const reference = "SML-MKT-" + Math.floor(100000 + Math.random() * 900000);
+  const price = Number(service.price);
+  if (!Number.isFinite(price) || price <= 0) {
+    return res.status(400).json({ error: "Invalid marketplace service price." });
+  }
+  const reference = secureRandomId("SML-MKT-", 6);
 
   try {
     // 1. Debit Buyer Wallet

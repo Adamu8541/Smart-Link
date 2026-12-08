@@ -1099,15 +1099,13 @@ export function AdminNotificationsView({ session, onNavigate }: AdminNotificatio
 
                   {/* CONTENT BODY */}
                   <div className="bg-white p-6 min-h-[180px] text-sm leading-relaxed text-gray-900 border-x border-gray-200 space-y-4">
-                    <div
-                      dangerouslySetInnerHTML={{
-                        __html: emailForm.message
-                          ? (emailForm.message.includes("<p>") || emailForm.message.includes("<br")
-                              ? emailForm.message
-                              : emailForm.message.replace(/\n/g, "<br/>"))
-                          : "<p class='text-gray-400 italic'>No message content typed yet...</p>",
-                      }}
-                    />
+                    {emailForm.message ? (
+                      <div className="whitespace-pre-wrap break-words text-gray-900">
+                        {emailForm.message}
+                      </div>
+                    ) : (
+                      <p className="text-gray-400 italic">No message content typed yet...</p>
+                    )}
 
                     {/* ATTACHMENT TABLE */}
                     {emailForm.attachments.length > 0 && (

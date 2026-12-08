@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/web-manifest-combined.json",
   "name": "Smart Link NG - Identity, CAC & VTU Portal",
   "short_name": "SmartLink NG",
-  "description": "Nigeria's all-in-one digital portal for NIN Verification & Slip Printing, BVN Validation, CAC Registration, Electricity Disco Tokens, cheap VTU Data & Airtime, and Developer APIs.",
+  "description": "Nigeria's all-in-one digital portal for NIN Verification & Slip Printing, BVN Validation, CAC Registration, Electricity Disco Tokens, cheap VTU Data Bundles, and Developer APIs.",
   "id": "https://smartlinkng.com.ng/",
   "start_url": "/",
   "scope": "/",
@@ -15,7 +15,13 @@
   "dir": "ltr",
   "categories": ["finance", "utilities", "business", "productivity"],
   "prefer_related_applications": false,
-  "related_applications": [],
+  "related_applications": [
+    {
+      "platform": "play",
+      "url": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
+      "id": "ng.com.smartlinkng"
+    }
+  ],
   "icons": [
     {
       "src": "/pwa-192x192.png",
@@ -92,7 +98,7 @@
       "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "Buy Airtime & Data",
+      "name": "Buy SME Data",
       "short_name": "VTU Data",
       "description": "MTN SME, Glo, Airtel data bundles and electricity meter tokens",
       "url": "/bills",

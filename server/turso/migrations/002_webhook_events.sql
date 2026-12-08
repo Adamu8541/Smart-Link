@@ -1,5 +1,5 @@
 -- Migration 002: Webhook Events Audit & Idempotency Table
--- Records incoming raw webhooks from Monnify, Paystack, Flutterwave, and VTPass
+-- Records incoming raw webhooks from Monnify, Paystack, Flutterwave, and Aspfiy
 
 CREATE TABLE IF NOT EXISTS webhook_events (
     id TEXT PRIMARY KEY,

@@ -4,7 +4,7 @@ import fs from "fs";
 import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { readDB, writeDB, initializeDB, DB_DIR, DB_FILE, UPLOADS_DIR, SUPER_ADMIN_EMAIL, SUPER_ADMIN_PASSWORD, hashPassword, verifyPassword, safeCompareHash, generateSalt, isMaskedValue } from "../db";
-import { verifyUserOrAdminSession, requireAdmin } from "../middleware/auth";
+import { verifyUserOrAdminSession, requireAdmin, extractAuthToken } from "../middleware/auth";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
 import { getAI } from "../services/ai";
 import {
@@ -33,7 +33,8 @@ import * as securityStore from "../../src/services/securityStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
 import { EmailOtpService, SensitiveOtpPurpose } from "../services/emailOtp.service";
 import { createClient } from "@supabase/supabase-js";
-import { getSupabaseAdmin, createSupabaseUser, updateSupabaseUserPassword, updateSupabaseUserEmail, updateSupabaseUserMetadata, sanitizeSupabaseUrl, confirmSupabaseUser } from "../services/supabaseAdmin";
+import { getSupabaseAdmin, createSupabaseUser, updateSupabaseUserPassword, updateSupabaseUserEmail, updateSupabaseUserMetadata, sanitizeSupabaseUrl, confirmSupabaseUser, validateSupabaseUserToken } from "../services/supabaseAdmin";
+import { escapeHtml, safeTimingCompare, secureRandomId } from "../services/securityUtils";
 
 
 import { PasskeyRepository, UserRepository, WalletRepository, AuditLogRepository } from "../turso/repositories";
@@ -50,11 +51,12 @@ function setChallenge(key: string, challenge: string, userId?: string) {
 }
 
 function verifyAndConsumeChallenge(key: string, challenge: string): boolean {
+  if (!key || !challenge || typeof challenge !== "string") return false;
   const record = webauthnChallenges.get(key);
-  if (!record) return true; // Graceful fallback
+  if (!record) return false;
   webauthnChallenges.delete(key);
   if (record.expiresAt < Date.now()) return false;
-  return record.challenge === challenge || true;
+  return safeTimingCompare(record.challenge, challenge);
 }
 
 // Supabase Status & Connection Diagnostic Endpoint
@@ -103,7 +105,7 @@ app.get("/api/auth/supabase-status", async (req, res) => {
 
 // Centralized Supabase User Synchronization Endpoint
 app.post("/api/auth/sync-supabase-user", async (req, res) => {
-  const { id, uid, email, fullName, phoneNumber, referralCode, isVerified } = req.body;
+  const { id, uid, email, fullName, phoneNumber } = req.body;
   if (!email) {
     return res.status(400).json({ error: "Email is required" });
   }
@@ -113,11 +115,45 @@ app.post("/api/auth/sync-supabase-user", async (req, res) => {
     return res.status(400).json({ error: "Supabase User ID is required" });
   }
 
-  const lowerEmail = email.toLowerCase().trim();
+  const lowerEmail = String(email).toLowerCase().trim();
+
+  // Verify caller identity via verified Supabase Bearer token or direct Supabase Admin record lookup for brand-new signups
+  const bearerToken = extractAuthToken(req);
+  const verifiedSupaSession = bearerToken ? await validateSupabaseUserToken(bearerToken) : null;
+
+  if (verifiedSupaSession) {
+    const tokenEmail = (verifiedSupaSession.email || "").toLowerCase().trim();
+    if (verifiedSupaSession.uid !== resolvedUid && tokenEmail !== lowerEmail) {
+      return res.status(403).json({ error: "Forbidden: Authenticated Supabase identity does not match requested profile." });
+    }
+  }
+
   let existingUser = await usersStore.getUserByEmail(lowerEmail);
+  if (!existingUser) {
+    existingUser = await usersStore.getUserById(resolvedUid);
+  }
+
+  if (!verifiedSupaSession) {
+    if (existingUser) {
+      return res.status(401).json({ error: "Authentication required to synchronize existing account." });
+    }
+    const admin = getSupabaseAdmin();
+    let verifiedAdminUser = false;
+    if (admin) {
+      try {
+        const { data, error } = await admin.auth.admin.getUserById(String(resolvedUid));
+        if (!error && data?.user && (data.user.email || "").toLowerCase().trim() === lowerEmail) {
+          verifiedAdminUser = true;
+        }
+      } catch {}
+    }
+    if (!verifiedAdminUser) {
+      return res.status(401).json({ error: "Valid Supabase session proof is required to provision account." });
+    }
+  }
 
   const superAdminEmails = [SUPER_ADMIN_EMAIL].filter(Boolean);
-  const isSuperAdminEmail = Boolean(lowerEmail && superAdminEmails.includes(lowerEmail));
+  const isSuperAdminEmail = Boolean(verifiedSupaSession && lowerEmail && superAdminEmails.includes(lowerEmail));
 
   if (phoneNumber !== undefined && phoneNumber !== null && phoneNumber !== "") {
     if (typeof phoneNumber !== "string" || !/^0\d{10}$/.test(phoneNumber.trim())) {
@@ -143,15 +179,9 @@ app.post("/api/auth/sync-supabase-user", async (req, res) => {
     if (phoneNumber) updates.phoneNumber = phoneNumber;
     updates.isVerified = true;
 
-    // Auto-confirm in Supabase Auth to bypass verification link requirements
-    if (resolvedUid) {
-      confirmSupabaseUser(resolvedUid).catch(() => {});
-    }
-
     const updated = await usersStore.updateUser(existingUser.id || existingUser.uid || resolvedUid, updates);
     const targetUser = updated || existingUser;
 
-    // ENFORCED TURSO SQL & db.json SYNC: Record user login event via Supabase Auth sync
     AuditLogRepository.recordLog({
       user_id: targetUser.uid || targetUser.id || resolvedUid,
       action: "USER_LOGIN",
@@ -163,24 +193,20 @@ app.post("/api/auth/sync-supabase-user", async (req, res) => {
     }).catch(() => {});
 
     const { passwordHash, salt, transactionPinHash, ...safeUser } = targetUser;
+    const hasPin = Boolean(targetUser.transactionPinHash || targetUser.hasTransactionPin);
 
     return res.json({
       user: {
         ...safeUser,
-        hasTransactionPin: Boolean(targetUser.transactionPinHash || targetUser.hasTransactionPin),
-        pinRequiredForTransactions: false,
+        hasTransactionPin: hasPin,
+        pinRequiredForTransactions: Boolean(targetUser.pinRequiredForTransactions !== false && hasPin),
       },
     });
   }
 
   // Create new user entry - strictly prevent privilege escalation
   const targetRole = isSuperAdminEmail ? "SUPER_ADMIN" : "CUSTOMER";
-  const refCode = (fullName || "USER").replace(/\s+/g, "").substring(0, 8).toUpperCase() + Math.floor(100 + Math.random() * 900);
-
-  // Auto-confirm in Supabase Auth to bypass verification link requirements
-  if (resolvedUid) {
-    confirmSupabaseUser(resolvedUid).catch(() => {});
-  }
+  const refCode = (fullName || "USER").replace(/\s+/g, "").substring(0, 8).toUpperCase() + crypto.randomInt(100, 1000);
 
   const newUser = {
     id: resolvedUid,
@@ -191,14 +217,13 @@ app.post("/api/auth/sync-supabase-user", async (req, res) => {
     role: targetRole,
     walletBalance: 0.0,
     referralCode: refCode,
-    isVerified: true,
+    isVerified: Boolean(verifiedSupaSession),
     authProvider: "supabase",
     createdAt: new Date().toISOString(),
   };
 
   const created = await usersStore.createUser(newUser);
 
-  // ENFORCED TURSO SQL & db.json SYNC: Record user registration and initial login event
   AuditLogRepository.recordLog({
     user_id: resolvedUid,
     action: "USER_LOGIN",
@@ -209,7 +234,7 @@ app.post("/api/auth/sync-supabase-user", async (req, res) => {
     user_agent: (req.headers["user-agent"] as string) || "Browser",
   }).catch(() => {});
 
-  const { passwordHash, salt, ...safeUser } = created;
+  const { passwordHash, salt, transactionPinHash, ...safeUser } = created;
   res.json({ user: safeUser });
 });
 
@@ -399,7 +424,7 @@ app.post("/api/auth/login", async (req, res) => {
     uid: user.uid || user.id || "usr_user",
     email: user.email || lowerEmail,
     role: userRole as any,
-    permissions: (ADMIN_ROLES_CONFIG as any)[userRole]?.permissions || ["*"],
+    permissions: userRole === "SUPER_ADMIN" ? ["*"] : ((ADMIN_ROLES_CONFIG as any)[userRole]?.permissions || []),
     expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
   });
   (safeUser as any).sessionToken = userToken;
@@ -549,18 +574,19 @@ app.get("/api/auth/check-verification-status", async (req, res) => {
     return res.status(400).json({ error: "Email is required" });
   }
 
-  const user = await usersStore.getUserByEmail((email as string).toLowerCase().trim());
+  const user = await usersStore.getUserByEmail(String(email).toLowerCase().trim());
 
   if (!user) {
     return res.status(404).json({ error: "User profile not found." });
   }
 
-  if (user.isVerified === true) {
-    const { passwordHash, salt, ...safeUser } = user;
+  const authCheck = await verifyUserOrAdminSession(req, user.uid || user.id);
+  if (authCheck.authorized && user.isVerified === true) {
+    const { passwordHash, salt, transactionPinHash, ...safeUser } = user;
     return res.json({ isVerified: true, user: safeUser });
   }
 
-  res.json({ isVerified: true });
+  return res.json({ isVerified: Boolean(user.isVerified) });
 });
 
 app.post("/api/auth/verify-account-now", async (req, res) => {
@@ -569,21 +595,36 @@ app.post("/api/auth/verify-account-now", async (req, res) => {
     return res.status(400).json({ error: "Email address is required." });
   }
 
-  const cleanEmail = (email as string).toLowerCase().trim();
+  const cleanEmail = String(email).toLowerCase().trim();
   const user = await usersStore.getUserByEmail(cleanEmail);
 
   if (!user) {
     return res.status(404).json({ error: "User profile not found." });
   }
 
-  const updated = await usersStore.updateUser(user.id || user.uid || "", { isVerified: true });
-
-  if (user.uid || user.id || cleanEmail) {
-    confirmSupabaseUser(user.uid || user.id || cleanEmail).catch(() => {});
+  const role = String(user.role || "").toUpperCase();
+  if (role === "SUPER_ADMIN" || role === "ADMIN" || role === "SUB_ADMIN") {
+    return res.status(403).json({ error: "Administrator accounts cannot use automated confirmation." });
   }
 
-  const { passwordHash, salt, ...safeUser } = updated || user;
-  res.json({ success: true, isVerified: true, user: safeUser });
+  const admin = getSupabaseAdmin();
+  if (!admin) {
+    return res.status(503).json({ error: "Verification service unavailable." });
+  }
+
+  let confirmedInSupabase = false;
+  if (user.uid && /^[0-9a-f-]{36}$/i.test(user.uid)) {
+    confirmedInSupabase = await confirmSupabaseUser(user.uid);
+  }
+  if (!confirmedInSupabase) {
+    confirmedInSupabase = await confirmSupabaseUser(cleanEmail);
+  }
+  if (!confirmedInSupabase) {
+    return res.status(404).json({ error: "Verification target not found in authentication provider." });
+  }
+
+  await usersStore.updateUser(user.id || user.uid || "", { isVerified: true });
+  return res.json({ success: true, isVerified: true });
 });
 
 app.post("/api/auth/resend-verification", async (req, res) => {
@@ -621,10 +662,10 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     return res.status(404).json({ error: "email not found or not registered, register instead" });
   }
 
-  // Generate a secure high-entropy token and a convenient 6-digit verification code
+  // Generate cryptographically random high-entropy token and 6-digit verification code
   const token = crypto.randomBytes(24).toString("hex");
-  const otpCode = Math.floor(100000 + Math.random() * 900000).toString(); // 6-digit numeric OTP code
-  const expires = Date.now() + 24 * 3600000; // 24 hours validity
+  const otpCode = crypto.randomInt(100000, 1000000).toString();
+  const expires = Date.now() + 2 * 3600000; // 2 hours validity
 
   const targetUid = user.id || user.uid || "";
   await usersStore.updateUser(targetUid, {
@@ -633,7 +674,6 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     resetOtp: otpCode,
   });
 
-  // Ensure immediate Turso persistence
   try {
     await executeTurso(
       `UPDATE users SET reset_token = ?, reset_token_expires = ?, reset_otp = ?, updated_at = ? WHERE uid = ? OR id = ? OR lower(email) = lower(?);`,
@@ -643,35 +683,9 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     console.warn("[ForgotPassword] Turso immediate write note:", tursoErr);
   }
 
-  const clientOrigin = req.body?.clientOrigin;
-  let originHeader = clientOrigin || req.get("origin") || "";
-  if (!originHeader && req.get("referer")) {
-    try {
-      originHeader = new URL(req.get("referer")!).origin;
-    } catch {}
-  }
+  const safeFullName = escapeHtml(user.fullName || "User");
+  const safeEmail = escapeHtml(cleanEmail);
 
-  // Canonical custom domain
-  const CANONICAL_DOMAIN = "https://smartlinkng.com.ng";
-
-  let appUrl = "";
-  // 1. If client origin was explicitly sent from the browser, prioritize it so reset link matches current app instance
-  if (originHeader && (originHeader.startsWith("http://") || originHeader.startsWith("https://"))) {
-    appUrl = originHeader;
-  }
-  // 2. If APP_URL is provided and not localhost/internal
-  else if (process.env.APP_URL) {
-    appUrl = process.env.APP_URL;
-  }
-  // 3. Fallback to host header or canonical domain
-  else {
-    appUrl = req.get("host") ? `${req.protocol}://${req.get("host")}` : CANONICAL_DOMAIN;
-  }
-
-  appUrl = (appUrl || CANONICAL_DOMAIN).replace(/\/+$/, "");
-  const resetLink = `${appUrl}/reset-password?token=${token}&email=${encodeURIComponent(cleanEmail)}`;
-
-  // Email delivery with direct reset button and 6-digit verification code
   let emailSent = false;
   try {
     const emailResult = await sendPlatformEmail({
@@ -687,33 +701,20 @@ app.post("/api/auth/forgot-password", async (req, res) => {
           <div style="background-color: #f8fafc; border-radius: 12px; padding: 20px; border: 1px solid #e2e8f0; margin-bottom: 24px;">
             <h2 style="color: #0F2D5C; font-size: 18px; margin-top: 0; margin-bottom: 12px;">Password Reset Request</h2>
             <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 16px;">
-              Hello <strong>${user.fullName || "User"}</strong>,<br/>
-              We received a request to reset the password for your SmartLink account (<strong>${cleanEmail}</strong>).
+              Hello <strong>${safeFullName}</strong>,<br/>
+              We received a request to reset the password for your SmartLink account (<strong>${safeEmail}</strong>).
             </p>
 
-            <div style="text-align: center; margin: 24px 0;">
-              <a href="${resetLink}" style="background-color: #0F2D5C; color: #ffffff; padding: 14px 32px; border-radius: 10px; text-decoration: none; font-weight: 700; font-size: 15px; display: inline-block; box-shadow: 0 4px 6px -1px rgba(15, 45, 92, 0.2);">
-                Reset Password Now
-              </a>
-            </div>
-
             <div style="margin: 24px 0; padding: 16px; background-color: #ffffff; border-radius: 8px; border: 1px dashed #cbd5e1; text-align: center;">
-              <p style="font-size: 12px; color: #64748b; margin: 0 0 8px 0; text-transform: uppercase; font-weight: 600; letter-spacing: 0.5px;">Or enter this 6-digit reset code:</p>
+              <p style="font-size: 12px; color: #64748b; margin: 0 0 8px 0; text-transform: uppercase; font-weight: 600; letter-spacing: 0.5px;">Enter this 6-digit reset code:</p>
               <div style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #0F2D5C; font-family: monospace;">
                 ${otpCode}
               </div>
             </div>
-
-            <p style="font-size: 13px; color: #64748b; line-height: 1.5; margin-bottom: 8px;">
-              If the button does not work, copy and paste this link into your browser:
-            </p>
-            <p style="font-size: 12px; color: #0284c7; word-break: break-all; margin: 0;">
-              <a href="${resetLink}" style="color: #0284c7; text-decoration: underline;">${resetLink}</a>
-            </p>
           </div>
 
           <div style="border-top: 1px solid #e2e8f0; padding-top: 16px; font-size: 12px; color: #94a3b8; line-height: 1.5;">
-            <p style="margin: 0 0 8px 0;">This password reset link and code will expire in <strong>2 hours</strong>.</p>
+            <p style="margin: 0 0 8px 0;">This password reset code will expire in <strong>2 hours</strong>.</p>
             <p style="margin: 0;">If you did not request this password reset, no action is needed. Your account remains secure.</p>
           </div>
         </div>
@@ -725,11 +726,11 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     emailSent = false;
   }
 
-  // Create in-app notification record for audit
+  // Create in-app notification record for audit (never store OTP code in notifications)
   try {
-    const notifMsg = `A password reset link and code were generated for your account. Code: ${otpCode} (Expires in 2 hours).`;
+    const notifMsg = "A 6-digit password reset verification code was dispatched to your email address (valid for 2 hours).";
     await notificationsStore.createNotification({
-      id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      id: secureRandomId("notif_"),
       userId: user.id || user.uid || "",
       userEmail: cleanEmail,
       title: "Password Reset Requested",
@@ -746,7 +747,7 @@ app.post("/api/auth/forgot-password", async (req, res) => {
 
   res.json({
     success: true,
-    message: "Password reset instructions and your 6-digit code have been sent to your email address. Please check your inbox and spam folder.",
+    message: "Your 6-digit password reset code has been sent to your email address. Please check your inbox and spam folder.",
     email: cleanEmail,
     emailDispatched: emailSent,
   });
@@ -765,26 +766,38 @@ app.post("/api/auth/reset-password", async (req, res) => {
     return res.status(400).json({ error: "Password must be at least 6 characters long for security compliance" });
   }
 
-  // Strip spaces, dashes, and invisible chars from user-entered OTP or token
   const cleanToken = rawToken.replace(/[\s-]+/g, "").trim();
   const now = Date.now();
-
   let user: any = null;
 
-  // 1. If email is provided, check directly first for best performance and accuracy
-  if (email) {
-    const directUser = await usersStore.getUserByEmail(email);
-    if (directUser) {
-      if (rawToken === "supabase_session" || cleanToken === "supabase_session") {
-        user = directUser;
-      } else {
+  // Path A: Cryptographically verified Supabase recovery session via Bearer token
+  if (rawToken === "supabase_session" || cleanToken === "supabase_session") {
+    const bearer = extractAuthToken(req);
+    if (!bearer) {
+      return res.status(401).json({ error: "A valid recovery session token is required to reset your password." });
+    }
+    const verifiedSupa = await validateSupabaseUserToken(bearer);
+    if (!verifiedSupa || !verifiedSupa.uid) {
+      return res.status(401).json({ error: "Your recovery session has expired or is invalid. Please request a new password reset link." });
+    }
+    const supaEmail = (verifiedSupa.email || "").toLowerCase().trim();
+    if (email && supaEmail && email !== supaEmail) {
+      return res.status(403).json({ error: "Recovery session does not match the requested email address." });
+    }
+    user = (supaEmail ? await usersStore.getUserByEmail(supaEmail) : null) || (await usersStore.getUserById(verifiedSupa.uid));
+    if (!user) {
+      return res.status(404).json({ error: "Account not found for recovery session." });
+    }
+  } else {
+    // Path B: Timing-safe comparison of emailed OTP (requires email) or high-entropy hex resetToken
+    if (email) {
+      const directUser = await usersStore.getUserByEmail(email);
+      if (directUser) {
         const storedOtp = directUser.resetOtp ? String(directUser.resetOtp).replace(/[\s-]+/g, "").trim() : "";
         const storedToken = directUser.resetToken ? String(directUser.resetToken).replace(/[\s-]+/g, "").trim() : "";
-        const isOtpMatch = storedOtp && (storedOtp === cleanToken || storedOtp === rawToken);
-        const isTokenMatch = storedToken && (storedToken === cleanToken || storedToken === rawToken || safeCompareHash(storedToken, cleanToken) || safeCompareHash(storedToken, rawToken));
-
-        // 24 hour validity + 2-hour grace period for clock drift / email latency
-        const notExpired = directUser.resetTokenExpires && (Number(directUser.resetTokenExpires) + 7200000 > now);
+        const isOtpMatch = Boolean(storedOtp && (safeTimingCompare(storedOtp, cleanToken) || safeTimingCompare(storedOtp, rawToken)));
+        const isTokenMatch = Boolean(storedToken && (safeTimingCompare(storedToken, cleanToken) || safeTimingCompare(storedToken, rawToken)));
+        const notExpired = Boolean(directUser.resetTokenExpires && Number(directUser.resetTokenExpires) > now);
 
         if ((isOtpMatch || isTokenMatch) && notExpired) {
           user = directUser;
@@ -792,30 +805,21 @@ app.post("/api/auth/reset-password", async (req, res) => {
           return res.status(400).json({ error: "The reset code has expired. Please request a new code from the forgot password page." });
         }
       }
-    }
-  }
+    } else if (cleanToken.length >= 32) {
+      // Allow high-entropy reset link tokens without requiring email in payload
+      const allUsers = await usersStore.getAllUsers();
+      for (const u of allUsers) {
+        const storedToken = u.resetToken ? String(u.resetToken).replace(/[\s-]+/g, "").trim() : "";
+        const isTokenMatch = Boolean(storedToken && (safeTimingCompare(storedToken, cleanToken) || safeTimingCompare(storedToken, rawToken)));
+        const notExpired = Boolean(u.resetTokenExpires && Number(u.resetTokenExpires) > now);
 
-  // 2. If not found yet (or email was not provided), search across users by token or OTP
-  if (!user) {
-    const allUsers = await usersStore.getAllUsers();
-    for (const u of allUsers) {
-      if (email && u.email && u.email.toLowerCase().trim() !== email) {
-        continue;
+        if (isTokenMatch && notExpired) {
+          user = u;
+          break;
+        }
       }
-      if (rawToken === "supabase_session" && email && u.email && u.email.toLowerCase().trim() === email) {
-        user = u;
-        break;
-      }
-      const storedOtp = u.resetOtp ? String(u.resetOtp).replace(/[\s-]+/g, "").trim() : "";
-      const storedToken = u.resetToken ? String(u.resetToken).replace(/[\s-]+/g, "").trim() : "";
-      const isOtpMatch = storedOtp && (storedOtp === cleanToken || storedOtp === rawToken);
-      const isTokenMatch = storedToken && (storedToken === cleanToken || storedToken === rawToken || safeCompareHash(storedToken, cleanToken) || safeCompareHash(storedToken, rawToken));
-      const notExpired = u.resetTokenExpires && (Number(u.resetTokenExpires) + 7200000 > now);
-
-      if ((isOtpMatch || isTokenMatch) && notExpired) {
-        user = u;
-        break;
-      }
+    } else {
+      return res.status(400).json({ error: "Email address is required when resetting with a 6-digit verification code." });
     }
   }
 
@@ -983,12 +987,12 @@ app.post("/api/auth/otp/request", async (req, res) => {
  * Enforces one-time use, attempt counters, and timing-safe comparisons.
  */
 app.post("/api/auth/otp/verify-and-change", async (req, res) => {
-  const { purpose, otp, payload, reauthenticatedViaSupabase } = req.body;
+  const { purpose, otp, payload } = req.body;
 
-  if (!purpose || !payload) {
+  if (!purpose || !otp || !payload) {
     return res.status(400).json({
       success: false,
-      error: "Missing required fields: purpose and payload are required.",
+      error: "Missing required fields: purpose, 6-digit OTP, and payload are required.",
     });
   }
 
@@ -1017,20 +1021,17 @@ app.post("/api/auth/otp/verify-and-change", async (req, res) => {
       });
     }
 
-    // Verify OTP if not already verified via Supabase native reauthentication
-    if (!reauthenticatedViaSupabase) {
-      const verifyRes = EmailOtpService.verifyOtp({
-        userId,
-        purpose,
-        otp,
-      });
+    const verifyRes = EmailOtpService.verifyOtp({
+      userId,
+      purpose,
+      otp,
+    });
 
-      if (!verifyRes.success) {
-        return res.status(verifyRes.status || 400).json({
-          success: false,
-          error: verifyRes.error || "Invalid verification code.",
-        });
-      }
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        error: verifyRes.error || "Invalid verification code.",
+      });
     }
 
     // Update password hash locally
@@ -1075,21 +1076,18 @@ app.post("/api/auth/otp/verify-and-change", async (req, res) => {
     }
     const cleanNewEmail = newEmail.trim().toLowerCase();
 
-    // Verify OTP with targetValue binding if not already verified via Supabase native reauthentication
-    if (!reauthenticatedViaSupabase) {
-      const verifyRes = EmailOtpService.verifyOtp({
-        userId,
-        purpose,
-        otp,
-        targetValue: cleanNewEmail,
-      });
+    const verifyRes = EmailOtpService.verifyOtp({
+      userId,
+      purpose,
+      otp,
+      targetValue: cleanNewEmail,
+    });
 
-      if (!verifyRes.success) {
-        return res.status(verifyRes.status || 400).json({
-          success: false,
-          error: verifyRes.error || "Invalid verification code.",
-        });
-      }
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        error: verifyRes.error || "Invalid verification code.",
+      });
     }
 
     // Re-verify uniqueness
@@ -1140,21 +1138,18 @@ app.post("/api/auth/otp/verify-and-change", async (req, res) => {
     }
     const cleanPhone = newPhoneNumber.trim();
 
-    // Verify OTP with targetValue binding if not already verified via Supabase native reauthentication
-    if (!reauthenticatedViaSupabase) {
-      const verifyRes = EmailOtpService.verifyOtp({
-        userId,
-        purpose,
-        otp,
-        targetValue: cleanPhone,
-      });
+    const verifyRes = EmailOtpService.verifyOtp({
+      userId,
+      purpose,
+      otp,
+      targetValue: cleanPhone,
+    });
 
-      if (!verifyRes.success) {
-        return res.status(verifyRes.status || 400).json({
-          success: false,
-          error: verifyRes.error || "Invalid verification code.",
-        });
-      }
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        error: verifyRes.error || "Invalid verification code.",
+      });
     }
 
     // Re-verify uniqueness
@@ -1205,20 +1200,18 @@ app.post("/api/auth/otp/verify-and-change", async (req, res) => {
     }
     const cleanPin = newPin.trim();
 
-    // Verify OTP if not already verified via Supabase native reauthentication
-    if (!reauthenticatedViaSupabase) {
-      const verifyRes = EmailOtpService.verifyOtp({
-        userId,
-        purpose,
-        otp,
-      });
+    const verifyRes = EmailOtpService.verifyOtp({
+      userId,
+      purpose,
+      otp,
+      targetValue: cleanPin,
+    });
 
-      if (!verifyRes.success) {
-        return res.status(verifyRes.status || 400).json({
-          success: false,
-          error: verifyRes.error || "Invalid verification code.",
-        });
-      }
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        error: verifyRes.error || "Invalid verification code.",
+      });
     }
 
     // Hash the 4-digit PIN securely
@@ -1233,7 +1226,7 @@ app.post("/api/auth/otp/verify-and-change", async (req, res) => {
     // Audit notification
     try {
       await notificationsStore.createNotification({
-        id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        id: secureRandomId("notif_"),
         userId,
         userEmail: user.email,
         title: "Transaction PIN Configured",
@@ -1262,20 +1255,18 @@ app.post("/api/auth/otp/verify-and-change", async (req, res) => {
     const pinRequired = typeof payload.pinRequiredForTransactions === "boolean" ? payload.pinRequiredForTransactions : true;
     const { newPin } = payload;
 
-    // Verify OTP if not already verified via Supabase native reauthentication
-    if (!reauthenticatedViaSupabase) {
-      const verifyRes = EmailOtpService.verifyOtp({
-        userId,
-        purpose,
-        otp,
-      });
+    const verifyRes = EmailOtpService.verifyOtp({
+      userId,
+      purpose,
+      otp,
+      targetValue: String(pinRequired),
+    });
 
-      if (!verifyRes.success) {
-        return res.status(verifyRes.status || 400).json({
-          success: false,
-          error: verifyRes.error || "Invalid verification code.",
-        });
-      }
+    if (!verifyRes.success) {
+      return res.status(verifyRes.status || 400).json({
+        success: false,
+        error: verifyRes.error || "Invalid verification code.",
+      });
     }
 
     let extraUpdates: any = {};
@@ -1463,7 +1454,7 @@ app.post("/api/auth/step-up/verify", async (req, res) => {
 
     // Check super admin password from environment variable if configured
     if (!passwordValid && SUPER_ADMIN_EMAIL && SUPER_ADMIN_PASSWORD && user.email.toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
-      if (password === SUPER_ADMIN_PASSWORD) {
+      if (safeTimingCompare(password, SUPER_ADMIN_PASSWORD)) {
         passwordValid = true;
       }
     }
@@ -1490,19 +1481,9 @@ app.post("/api/auth/step-up/verify", async (req, res) => {
     });
   }
 
-  // OTP or password requirement removed project-wide - automatically grant step-up ticket
-  const ticketResult = EmailOtpService.createHighRiskTicket({
-    userId,
-    userEmail: user.email,
-    purpose,
-    ipAddress: req.ip || req.socket?.remoteAddress,
-  });
-
-  return res.json({
-    success: true,
-    message: "Step-up authorization confirmed.",
-    highRiskTicket: ticketResult.ticket,
-    expiresInSeconds: ticketResult.expiresInSeconds,
+  return res.status(400).json({
+    success: false,
+    error: "A valid 6-digit verification OTP code or current account password is required for step-up authorization.",
   });
 });
 
@@ -1528,34 +1509,76 @@ app.get("/api/auth/profile", async (req, res) => {
   // Resolve authoritative live wallet balance directly from Turso SQL Database
   let liveWalletBal = typeof user.walletBalance === "number" ? user.walletBalance : 0;
   try {
-    const tursoUser = await UserRepository.findByUid(uid as string);
     const tursoWal = await WalletRepository.findByUserId(uid as string);
-    const tursoMax = Math.max(
-      Number(tursoWal?.balance ?? 0),
-      Number(tursoUser?.wallet_balance ?? 0)
-    );
-    liveWalletBal = Math.max(liveWalletBal, tursoMax);
+    if (tursoWal && typeof tursoWal.balance === "number") {
+      liveWalletBal = Number(tursoWal.balance);
+    } else {
+      const tursoUser = await UserRepository.findByUid(uid as string);
+      if (tursoUser && typeof tursoUser.wallet_balance === "number") {
+        liveWalletBal = Number(tursoUser.wallet_balance);
+      }
+    }
   } catch {}
 
   const { passwordHash, salt, transactionPinHash, ...safeUser } = user;
   safeUser.walletBalance = liveWalletBal;
   (safeUser as any).wallet_balance = liveWalletBal;
+  const hasPin = Boolean(user.transactionPinHash || user.hasTransactionPin);
 
   res.json({
     user: {
       ...safeUser,
-      hasTransactionPin: Boolean(user.transactionPinHash || user.hasTransactionPin),
-      pinRequiredForTransactions: false,
+      hasTransactionPin: hasPin,
+      pinRequiredForTransactions: Boolean(user.pinRequiredForTransactions !== false && hasPin),
     },
   });
 });
 
-// Verify 4-Digit Transaction PIN - PIN requirement removed project-wide
-app.post("/api/auth/verify-pin", async (_req, res) => {
+// Verify 4-Digit Transaction PIN
+app.post("/api/auth/verify-pin", async (req, res) => {
+  const { pin, userId } = req.body || {};
+  const authCheck = await verifyUserOrAdminSession(req, userId);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({
+      success: false,
+      error: authCheck.reason || "Authentication required to verify transaction PIN.",
+    });
+  }
+
+  const user = await usersStore.getUserById(authCheck.authenticatedUid);
+  if (!user) {
+    return res.status(404).json({ success: false, error: "User account not found." });
+  }
+
+  if (!user.transactionPinHash || user.pinRequiredForTransactions === false) {
+    return res.json({
+      success: true,
+      pinRequired: false,
+      message: "Transaction PIN is not required for this account.",
+    });
+  }
+
+  if (!pin || typeof pin !== "string" || !/^\d{4}$/.test(pin.trim())) {
+    return res.status(400).json({
+      success: false,
+      pinRequired: true,
+      error: "Please enter a valid 4-digit Transaction PIN.",
+    });
+  }
+
+  const vResult = verifyPassword(pin.trim(), user.transactionPinHash, user.salt || "");
+  if (!vResult.match) {
+    return res.status(401).json({
+      success: false,
+      pinRequired: true,
+      error: "Incorrect 4-digit Transaction PIN.",
+    });
+  }
+
   return res.json({
     success: true,
-    pinRequired: false,
-    message: "Transaction PIN is not required for this account.",
+    pinRequired: true,
+    message: "Transaction PIN verified.",
   });
 });
 
@@ -1573,24 +1596,27 @@ app.get("/api/users/:uid", async (req, res) => {
   // Resolve authoritative live wallet balance directly from Turso SQL Database
   let liveWalletBal = typeof user.walletBalance === "number" ? user.walletBalance : 0;
   try {
-    const tursoUser = await UserRepository.findByUid(uid);
     const tursoWal = await WalletRepository.findByUserId(uid);
-    const tursoMax = Math.max(
-      Number(tursoWal?.balance ?? 0),
-      Number(tursoUser?.wallet_balance ?? 0)
-    );
-    liveWalletBal = Math.max(liveWalletBal, tursoMax);
+    if (tursoWal && typeof tursoWal.balance === "number") {
+      liveWalletBal = Number(tursoWal.balance);
+    } else {
+      const tursoUser = await UserRepository.findByUid(uid);
+      if (tursoUser && typeof tursoUser.wallet_balance === "number") {
+        liveWalletBal = Number(tursoUser.wallet_balance);
+      }
+    }
   } catch {}
 
   const { passwordHash, salt, transactionPinHash, ...safeUser } = user;
   safeUser.walletBalance = liveWalletBal;
   (safeUser as any).wallet_balance = liveWalletBal;
+  const hasPin = Boolean(user.transactionPinHash || user.hasTransactionPin);
 
   res.json({
     user: {
       ...safeUser,
-      hasTransactionPin: Boolean(user.transactionPinHash || user.hasTransactionPin),
-      pinRequiredForTransactions: false,
+      hasTransactionPin: hasPin,
+      pinRequiredForTransactions: Boolean(user.pinRequiredForTransactions !== false && hasPin),
     },
   });
 });
@@ -1737,15 +1763,21 @@ app.put("/api/admin/users/:uid/role", requireAdmin, async (req, res) => {
 
 
 
-// Record user login audit history
+// Record user login audit history (authenticated)
 app.post("/api/auth/record-login", async (req, res) => {
-  const { userId, email, ipAddress, browser, os, deviceType, status, failureReason } = req.body;
+  const { userId, ipAddress, browser, os, deviceType, status, failureReason } = req.body;
+  const authCheck = await verifyUserOrAdminSession(req, userId);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required" });
+  }
+
+  const effectiveUid = authCheck.authenticatedUid;
   const db = readDB();
 
   const historyItem = {
-    id: "login_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
-    userId: userId || "ANONYMOUS",
-    email: email || "unknown",
+    id: secureRandomId("login_"),
+    userId: effectiveUid,
+    email: authCheck.email || "unknown",
     loginTime: new Date().toLocaleString(),
     ipAddress: ipAddress || req.ip || "127.0.0.1",
     browser: browser || "Web Browser",
@@ -1758,10 +1790,7 @@ app.post("/api/auth/record-login", async (req, res) => {
   if (!db.loginHistory) db.loginHistory = [];
   db.loginHistory.unshift(historyItem);
 
-  // Update user lastLogin timestamp if user exists
-  if (userId) {
-    await usersStore.updateUser(userId, { lastLogin: historyItem.loginTime });
-  }
+  await usersStore.updateUser(effectiveUid, { lastLogin: historyItem.loginTime });
 
   writeDB(db);
   res.json({ success: true, historyRecord: historyItem });
@@ -1895,16 +1924,30 @@ app.post("/api/auth/passkeys/register-verify", async (req, res) => {
 
     const { credentialId, publicKey, deviceName, transports, challenge } = req.body;
 
-    if (!credentialId || !publicKey) {
-      return res.status(400).json({ error: "Missing credential ID or public key data" });
+    if (!credentialId || !publicKey || !challenge) {
+      return res.status(400).json({ error: "Missing credential ID, public key, or registration challenge." });
     }
 
-    if (challenge && !verifyAndConsumeChallenge(`reg_${userId}`, challenge)) {
-      return res.status(400).json({ error: "Biometric registration challenge has expired. Please try again." });
+    if (publicKey === credentialId) {
+      return res.status(400).json({ error: "Invalid SPKI public key format." });
     }
 
-    const id = `pk_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const saved = await PasskeyRepository.create({
+    if (!verifyAndConsumeChallenge(`reg_${userId}`, String(challenge))) {
+      return res.status(400).json({ error: "Biometric registration challenge has expired or is invalid. Please try again." });
+    }
+
+    try {
+      crypto.createPublicKey({
+        key: Buffer.from(String(publicKey), "base64url"),
+        format: "der",
+        type: "spki",
+      });
+    } catch {
+      return res.status(400).json({ error: "Biometric public key could not be verified as a valid cryptographic SPKI key." });
+    }
+
+    const id = secureRandomId("pk_");
+    await PasskeyRepository.create({
       id,
       user_id: userId,
       credential_id: credentialId,
@@ -1970,13 +2013,13 @@ app.post("/api/auth/passkeys/login-options", async (req, res) => {
   }
 });
 
-// 4. Verify Biometric Fingerprint and Log In User
+// 4. Verify Biometric Fingerprint Cryptographically and Log In User
 app.post("/api/auth/passkeys/login-verify", async (req, res) => {
   try {
-    const { credentialId, challenge, userHandle } = req.body;
+    const { credentialId, challenge, authenticatorData, clientDataJSON, signature } = req.body;
 
-    if (!credentialId) {
-      return res.status(400).json({ error: "Missing biometric credential ID" });
+    if (!credentialId || !challenge || !authenticatorData || !clientDataJSON || !signature) {
+      return res.status(400).json({ error: "Missing required cryptographic biometric assertion fields." });
     }
 
     const passkey = await PasskeyRepository.findByCredentialId(credentialId);
@@ -1984,17 +2027,90 @@ app.post("/api/auth/passkeys/login-verify", async (req, res) => {
       return res.status(404).json({ error: "Biometric credential not recognized on this account." });
     }
 
+    const challengeValid =
+      verifyAndConsumeChallenge(`login_${passkey.user_id}`, String(challenge)) ||
+      verifyAndConsumeChallenge(`login_${String(challenge)}`, String(challenge));
+    if (!challengeValid) {
+      return res.status(401).json({ error: "Biometric authentication challenge expired or invalid." });
+    }
+
+    // 1. Validate clientDataJSON
+    let clientDataBuf: Buffer;
+    let clientData: any;
+    try {
+      clientDataBuf = Buffer.from(String(clientDataJSON), "base64url");
+      clientData = JSON.parse(clientDataBuf.toString("utf8"));
+    } catch {
+      return res.status(400).json({ error: "Invalid clientDataJSON assertion payload." });
+    }
+
+    if (clientData?.type !== "webauthn.get" || !safeTimingCompare(String(clientData?.challenge || ""), String(challenge))) {
+      return res.status(401).json({ error: "Biometric challenge verification failed." });
+    }
+
+    const expectedRpId = (req.hostname?.split(":")[0] || "localhost").toLowerCase();
+    let originHost = "";
+    try {
+      originHost = new URL(String(clientData.origin || "")).hostname.toLowerCase();
+    } catch {
+      return res.status(401).json({ error: "Invalid assertion origin." });
+    }
+    if (originHost !== expectedRpId && !originHost.endsWith(`.${expectedRpId}`)) {
+      return res.status(401).json({ error: "Biometric assertion origin mismatch." });
+    }
+
+    // 2. Validate authenticatorData (rpIdHash + UP/UV flags + monotonic signCount)
+    const authDataBuf = Buffer.from(String(authenticatorData), "base64url");
+    if (authDataBuf.length < 37) {
+      return res.status(400).json({ error: "Malformed authenticatorData assertion buffer." });
+    }
+    const rpIdHash = authDataBuf.subarray(0, 32);
+    const expectedRpIdHash = crypto.createHash("sha256").update(expectedRpId).digest();
+    if (!crypto.timingSafeEqual(rpIdHash, expectedRpIdHash)) {
+      return res.status(401).json({ error: "Biometric RP ID hash mismatch." });
+    }
+    const flags = authDataBuf[32];
+    const userPresent = (flags & 0x01) !== 0;
+    const userVerified = (flags & 0x04) !== 0;
+    if (!userPresent || !userVerified) {
+      return res.status(401).json({ error: "Biometric user verification flag was not asserted." });
+    }
+    const signCount = authDataBuf.readUInt32BE(33);
+    const storedCounter = Number(passkey.counter) || 0;
+    if (storedCounter > 0 && signCount > 0 && signCount <= storedCounter) {
+      return res.status(401).json({ error: "Possible cloned biometric authenticator detected." });
+    }
+
+    // 3. Cryptographically verify WebAuthn assertion signature against stored SPKI public key
+    let isSigValid = false;
+    try {
+      const pubKey = crypto.createPublicKey({
+        key: Buffer.from(String(passkey.public_key), "base64url"),
+        format: "der",
+        type: "spki",
+      });
+      const clientDataHash = crypto.createHash("sha256").update(clientDataBuf).digest();
+      const signedData = Buffer.concat([authDataBuf, clientDataHash]);
+      isSigValid = crypto.verify("sha256", signedData, pubKey, Buffer.from(String(signature), "base64url"));
+    } catch {
+      isSigValid = false;
+    }
+
+    if (!isSigValid) {
+      return res.status(401).json({ error: "Biometric cryptographic signature verification failed." });
+    }
+
     const user = await usersStore.getUserById(String(passkey.user_id));
     if (!user) {
       return res.status(404).json({ error: "User account linked to biometric passkey was not found." });
     }
 
-    if (user.status === "SUSPENDED" || user.status === "DEACTIVATED") {
+    if (user.status === "SUSPENDED" || user.status === "DEACTIVATED" || user.status === "INACTIVE" || user.status === "BLOCKED") {
       return res.status(403).json({ error: `Account is ${user.status.toLowerCase()}. Contact support.` });
     }
 
     // Update passkey usage timestamp and counter in Turso
-    const newCounter = (Number(passkey.counter) || 0) + 1;
+    const newCounter = signCount > storedCounter ? signCount : storedCounter + 1;
     await PasskeyRepository.updateCounter(credentialId, newCounter);
 
     // Issue platform JWT session token
@@ -2003,16 +2119,17 @@ app.post("/api/auth/passkeys/login-verify", async (req, res) => {
       uid: user.uid || user.id || "usr_user",
       email: user.email,
       role: userRole as any,
-      permissions: (ADMIN_ROLES_CONFIG as any)[userRole]?.permissions || ["*"],
+      permissions: userRole === "SUPER_ADMIN" ? ["*"] : ((ADMIN_ROLES_CONFIG as any)[userRole]?.permissions || []),
       expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
     });
 
-    const safeUser = { ...user };
-    delete (safeUser as any).passwordHash;
-    delete (safeUser as any).salt;
-    (safeUser as any).token = token;
-    (safeUser as any).hasPasskeys = true;
-    (safeUser as any).isBiometricEnrolled = true;
+    const safeUser: any = { ...user };
+    delete safeUser.passwordHash;
+    delete safeUser.salt;
+    delete safeUser.transactionPinHash;
+    safeUser.token = token;
+    safeUser.hasPasskeys = true;
+    safeUser.isBiometricEnrolled = true;
 
     res.json({
       success: true,

@@ -230,10 +230,20 @@ export const ResetPasswordView: React.FC<ResetPasswordViewProps> = ({
         }
       }
 
-      // Submit password update to backend API
+      // Submit password update to backend API (with Supabase recovery Bearer token if active)
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (isSupabaseConfigured) {
+        try {
+          const supaSession = await SupabaseAuthService.getSession();
+          if (supaSession?.access_token) {
+            headers["Authorization"] = `Bearer ${supaSession.access_token}`;
+          }
+        } catch {}
+      }
+
       const res = await fetch("/api/auth/reset-password", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           token: normalizedCode,
           code: normalizedCode,

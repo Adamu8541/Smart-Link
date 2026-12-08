@@ -2,159 +2,182 @@
   "specVersion": "1.0",
   "host": {
     "identifier": "smartlinkng.com.ng",
-    "displayName": "SmartLink Nigeria",
+    "displayName": "SmartLink NG (Smart Link Nigeria)",
+    "legalName": "Smart Link Computer Business",
+    "cacRegistrationNumber": "RC 9347502",
+    "tradeNames": ["SmartLink NG", "Smart Link NG", "Smart Link Nigeria"],
+    "jurisdiction": "Nigeria",
+    "platformType": "Independent third-party digital services portal and REST API gateway",
     "documentationUrl": "https://smartlinkng.com.ng/api-docs",
+    "openapiUrl": "https://smartlinkng.com.ng/openapi.json",
+    "llmsUrl": "https://smartlinkng.com.ng/llms.txt",
+    "llmsFullUrl": "https://smartlinkng.com.ng/llms-full.txt",
+    "complianceUrl": "https://smartlinkng.com.ng/compliance",
+    "securityUrl": "https://smartlinkng.com.ng/security",
+    "securityTxtUrl": "https://smartlinkng.com.ng/.well-known/security.txt",
+    "privacyUrl": "https://smartlinkng.com.ng/privacy",
+    "termsUrl": "https://smartlinkng.com.ng/terms",
+    "disclaimerUrl": "https://smartlinkng.com.ng/disclaimer",
     "logoUrl": "https://smartlinkng.com.ng/logo.png",
     "contactEmail": "support@smartlinkng.com.ng",
-    "website": "https://smartlinkng.com.ng"
+    "complianceEmail": "Smartlinkcomputerbusiness@gmail.com",
+    "website": "https://smartlinkng.com.ng",
+    "androidAppUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
+    "androidPackageId": "ng.com.smartlinkng"
   },
   "entries": [
     {
-      "identifier": "smartlink-nin-verification",
-      "displayName": "NIN Identity Verification API",
+      "identifier": "smartlink-nin-verification-and-cards",
+      "displayName": "NIN Verification, Search by Phone & Demographics, Retrieval, Slips & Plastic ID Cards",
       "type": "api",
-      "description": "Instant sub-second verification, lookup, and validation of Nigerian National Identity Numbers (NIN) with biometric slip generation.",
-      "url": "https://smartlinkng.com.ng/api-docs#nin-verification",
-      "tags": [
-        "nin",
-        "identity",
-        "kyc",
-        "nimc",
-        "nigeria",
-        "verification"
-      ],
+      "description": "Instant National Identity Number (NIN) & Virtual NIN (vNIN) verification, NIN search by phone number, NIN search by demographics (name, gender, DOB), NIN retrieval, NIN validation, IPE clearance, NIN personalization & modification, and printable Regular, Basic, Normal/Standard, Green & White, Thermal POS, and Premium Plastic CR80 NIN ID card slips with cryptographic QR codes.",
+      "url": "https://smartlinkng.com.ng/verification",
+      "tags": ["nin", "vnin", "nin-slip", "nin-id-card", "nin-premium-card", "nin-normal-card", "nin-basic-card", "nin-phone-search", "nin-demographics", "nin-retrieval", "ipe-clearance", "nigeria"],
       "representativeQueries": [
-        "Verify Nigerian NIN number",
-        "Validate National Identity Number NIMC",
-        "Lookup NIN card details in Nigeria",
-        "Check NIN validation status"
+        "Verify NIN in Nigeria",
+        "Print NIN regular slip, basic card, normal card, or premium plastic ID card in Nigeria",
+        "Search NIN by phone number in Nigeria",
+        "NIN demographic search by name and date of birth",
+        "Retrieve lost NIN online in Nigeria",
+        "Download NIN plastic ID card CR80 PDF",
+        "NIN validation, personalization, modification and IPE clearance"
       ]
     },
     {
-      "identifier": "smartlink-bvn-validation",
-      "displayName": "BVN Validation & KYC API",
+      "identifier": "smartlink-bvn-verification-and-cards",
+      "displayName": "BVN Verification, Demographic Lookup, Phone Search, Retrieval, Slips & Premium ID Card",
       "type": "api",
-      "description": "Enterprise Bank Verification Number (BVN) validation and KYC matching across Nigerian financial institutions.",
-      "url": "https://smartlinkng.com.ng/api-docs#bvn-verification",
-      "tags": [
-        "bvn",
-        "banking",
-        "kyc",
-        "fintech",
-        "identity",
-        "nigeria"
-      ],
+      "description": "Bank Verification Number (BVN) validation, BVN demographic & user bio-data lookup, BVN search by phone number and retrieval, printable BVN slip and BVN premium wallet ID card, BVN modification, NIN-BVN linkage, vNIN-to-BVN, and vNIN-to-NIBSS synchronization.",
+      "url": "https://smartlinkng.com.ng/bvn",
+      "tags": ["bvn", "bvn-slip", "bvn-card", "bvn-premium-card", "bvn-demographic", "bvn-phone-search", "bvn-retrieval", "nin-bvn-linkage", "nigeria"],
       "representativeQueries": [
-        "Validate Bank Verification Number BVN",
-        "Verify Nigerian BVN",
-        "Match BVN identity details",
-        "Perform KYC BVN lookup"
+        "Verify BVN online in Nigeria",
+        "Print BVN slip and BVN premium ID card",
+        "BVN demographic lookup in Nigeria",
+        "Search or retrieve forgotten BVN using phone number",
+        "Link NIN to BVN or modify BVN details"
       ]
     },
     {
-      "identifier": "smartlink-cac-verification",
-      "displayName": "CAC Corporate Registry & Company Search API",
+      "identifier": "smartlink-identity-bank-and-kyc",
+      "displayName": "Voter's Card, Driver's License, Passport, NUBAN Bank, Biometric & TIN Verification",
       "type": "api",
-      "description": "Corporate Affairs Commission (CAC) business registry lookup, RC/BN number validation, and corporate status verification in Nigeria.",
-      "url": "https://smartlinkng.com.ng/api-docs#cac-verification",
-      "tags": [
-        "cac",
-        "business",
-        "corporate",
-        "registry",
-        "company-search",
-        "nigeria"
-      ],
+      "description": "INEC Voter's Card (VIN) verification, FRSC Driver's License check, Nigerian International Passport verification, 10-digit NUBAN Bank Account Name resolution, Tax Identification Number (TIN) verification, Physical & Meter Address verification, Biometric Face Match & Liveness, Email Fraud Check, and Corporate AML/PEP Sanctions Screening.",
+      "url": "https://smartlinkng.com.ng/explore-services",
+      "tags": ["voters-card", "drivers-license", "bank-account-verification", "nuban", "tin", "biometric-face-match", "address-verification", "aml-sanctions", "nigeria"],
       "representativeQueries": [
-        "Search Nigerian CAC company",
-        "Verify CAC RC number",
-        "Lookup business name registration in Nigeria",
-        "Validate corporate registration status"
+        "Verify Nigerian bank account name NUBAN API",
+        "Verify TIN Tax Identification Number FIRS JTB",
+        "Verify FRSC Driver License and INEC Voter Card online",
+        "Biometric face match and meter address verification Nigeria",
+        "Corporate AML and PEP sanctions screening Nigeria"
       ]
     },
     {
-      "identifier": "smartlink-scuml-compliance",
-      "displayName": "SCUML Compliance Verification API",
-      "type": "api",
-      "description": "Special Control Unit Against Money Laundering (SCUML) certificate validation and compliance reporting.",
-      "url": "https://smartlinkng.com.ng/api-docs#scuml-verification",
-      "tags": [
-        "scuml",
-        "compliance",
-        "aml",
-        "anti-money-laundering",
-        "nigeria"
-      ],
+      "identifier": "smartlink-cac-registration-and-verification",
+      "displayName": "CAC Company & Business Name Registration, CAC Verification, NGO & Annual Returns",
+      "type": "service",
+      "description": "Corporate Affairs Commission (CAC) Business Name (BN) registration, Private Limited Liability Company (LTD) incorporation with MEMART & TIN, NGO & Incorporated Trustees registration, CAC RC/BN corporate verification & status reports, and CAC Annual Returns filing.",
+      "url": "https://smartlinkng.com.ng/cac",
+      "tags": ["cac", "cac-registration", "cac-company-registration", "cac-verification", "business-name", "ltd-company", "ngo", "annual-returns", "nigeria"],
       "representativeQueries": [
-        "Check SCUML compliance certificate",
-        "Validate Nigerian SCUML number",
-        "Verify anti-money laundering registration",
-        "Search SCUML status"
+        "Register CAC Business Name or Limited Liability Company online in Nigeria",
+        "Verify CAC RC or BN number and download status report",
+        "CAC NGO and Incorporated Trustees registration Nigeria",
+        "File CAC Annual Returns in Nigeria"
       ]
     },
     {
-      "identifier": "smartlink-electricity-vending",
-      "displayName": "Prepaid Electricity Disco Token Vending API",
-      "type": "api",
-      "description": "Instant electricity token vending and meter bill payment across all 11 Nigerian Discos (IKEDC, EKEDC, AEDC, IBEDC, EEDC, KEDCO, etc.).",
-      "url": "https://smartlinkng.com.ng/api-docs#electricity-bills",
-      "tags": [
-        "electricity",
-        "utility",
-        "disco",
-        "meter-token",
-        "bills",
-        "nigeria"
-      ],
+      "identifier": "smartlink-scuml-affidavit-and-government",
+      "displayName": "SCUML Certificate Registration, Federal High Court Affidavit, Loss Report & Passport Booking",
+      "type": "service",
+      "description": "SCUML Anti-Money Laundering certificate registration support for corporate bank accounts, Federal High Court Affidavit / e-Affidavit (loss of document/SIM, change of name, age declaration), Police Loss Report, Newspaper Publication support, and Nigerian Immigration International Passport application & biometric capture appointment booking.",
+      "url": "https://smartlinkng.com.ng/scuml",
+      "tags": ["scuml", "scuml-registration", "high-court-affidavit", "federal-high-court-affidavit", "police-loss-report", "nigerian-passport", "nigeria"],
       "representativeQueries": [
-        "Buy electricity token in Nigeria",
-        "Recharge prepaid Disco meter",
-        "Validate Nigerian electricity meter number",
-        "Pay IKEDC or EKEDC bill online"
+        "How to apply for SCUML registration certificate in Nigeria",
+        "Get Federal High Court affidavit online in Nigeria",
+        "Court e-affidavit for lost NIN, SIM, or change of name",
+        "Nigerian international passport application and appointment booking"
       ]
     },
     {
-      "identifier": "smartlink-data-airtime-vending",
-      "displayName": "VTU Airtime & SME Mobile Data Bundles API",
+      "identifier": "smartlink-electricity-and-utilities",
+      "displayName": "Electricity Disco Tokens, Postpaid Bills, Cable TV & Water Utility Payments",
       "type": "api",
-      "description": "Automated mobile airtime top-up and SME / Corporate data bundle vending for MTN, Airtel, Glo, and 9mobile in Nigeria.",
-      "url": "https://smartlinkng.com.ng/api-docs#data-vtu",
-      "tags": [
-        "vtu",
-        "airtime",
-        "data",
-        "telecom",
-        "sme-data",
-        "mtn",
-        "airtel",
-        "glo",
-        "9mobile"
-      ],
+      "description": "Instant 20-digit STS prepaid meter tokens and postpaid bill settlements across all 12 Nigerian Electricity Discos (IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, EEDC, PHED, JEDC, KEDCO, BEDC, YEDC, APLE), Cable TV subscriptions (DStv, GOtv, StarTimes, Showmax), and State Water Board utility bills.",
+      "url": "https://smartlinkng.com.ng/bills",
+      "tags": ["electricity", "bill-payment", "disco", "prepaid-token", "ikedc", "ekedc", "aedc", "ibedc", "cable-tv", "dstv", "gotv", "startimes", "water-bill", "nigeria"],
       "representativeQueries": [
-        "Buy cheap SME mobile data in Nigeria",
-        "Send VTU airtime recharge",
-        "Top up MTN Airtel Glo 9mobile data",
-        "Automate airtime vending API"
+        "Buy prepaid electricity token online in Nigeria",
+        "Pay IKEDC, EKEDC, AEDC, IBEDC, EEDC electricity bill",
+        "Renew DStv, GOtv, StarTimes, Showmax subscription Nigeria",
+        "Pay Nigerian bill payments online"
+      ]
+    },
+    {
+      "identifier": "smartlink-airtime-data-and-sms",
+      "displayName": "Airtime VTU, Cheap SME & Corporate Data Bundles & Corporate Bulk SMS",
+      "type": "api",
+      "description": "Instant Airtime VTU recharge, discounted 30-day SME, Corporate Gifting, and Direct Mobile Data bundles for MTN, Airtel, Glo, and 9mobile, plus DND-bypassing Corporate Bulk SMS gateway with custom Sender ID.",
+      "url": "https://smartlinkng.com.ng/data",
+      "tags": ["airtime", "data", "data-purchase", "sme-data", "vtu", "mtn", "airtel", "glo", "9mobile", "bulk-sms", "nigeria"],
+      "representativeQueries": [
+        "Buy cheap SME mobile data and airtime in Nigeria",
+        "MTN Airtel Glo 9mobile data purchase portal",
+        "Nigerian airtime VTU and data vending platform",
+        "Send corporate bulk SMS in Nigeria"
+      ]
+    },
+    {
+      "identifier": "smartlink-education-and-nysc",
+      "displayName": "WAEC, NECO, JAMB, NABTEB Exam Result PINs & NYSC Services",
+      "type": "service",
+      "description": "Instant WAEC Result Checker e-PINs, NECO result tokens, JAMB UTME / DE e-PINs & result slips, NABTEB scratch cards, and NYSC Call-Up Letter, Green Card, Relocation, and Senate List processing.",
+      "url": "https://smartlinkng.com.ng/exam-pins",
+      "tags": ["waec", "neco", "jamb", "nabteb", "nysc", "exam-pins", "education", "nigeria"],
+      "representativeQueries": [
+        "Buy WAEC, NECO, JAMB, or NABTEB exam PIN online in Nigeria",
+        "NYSC green card, Senate list and call-up letter support"
+      ]
+    },
+    {
+      "identifier": "smartlink-website-and-portal-development",
+      "displayName": "Custom Website Creation & Design, Bill Payment & VTU Portals, School Portals & Mobile Apps",
+      "type": "service",
+      "description": "End-to-end engineering and design of corporate websites, automated VTU & bill payment websites, school/university management portals, multi-vendor e-commerce platforms, SaaS dashboards, and Android/iOS mobile applications.",
+      "url": "https://smartlinkng.com.ng/explore-services",
+      "tags": ["website-creation", "web-design", "bill-payment-website", "vtu-website", "school-portal", "mobile-app-development", "ict", "digital-services", "nigeria"],
+      "representativeQueries": [
+        "Website creation and design company in Nigeria",
+        "Build a bill payment and VTU website in Nigeria",
+        "Custom school portal, e-commerce or fintech web app development"
       ]
     },
     {
       "identifier": "smartlink-developer-rest-api",
-      "displayName": "SmartLink Nigeria Unified Fintech & Utility API",
+      "displayName": "SmartLink NG Public OpenAPI 3.0 & Developer Fintech / KYC / VTU APIs",
       "type": "api",
-      "description": "Unified REST API with webhook callbacks, live balance checks, sandbox testing, and multi-portal routing for automated Nigerian digital services.",
+      "description": "Publicly documented RESTful JSON APIs (OpenAPI 3.0 & Postman collection) featuring Bearer token authentication, X-Idempotency-Key replay safety, HMAC-SHA512 webhook callbacks, PDF slip rendering, dedicated virtual bank accounts, and automated wallet reversal on upstream failures.",
       "url": "https://smartlinkng.com.ng/api-docs",
-      "tags": [
-        "rest-api",
-        "fintech",
-        "developer-tools",
-        "webhooks",
-        "nigeria"
-      ],
+      "tags": ["rest-api", "openapi", "fintech-api", "kyc-api", "vtu-api", "webhooks", "developer-docs", "nigeria"],
       "representativeQueries": [
-        "SmartLink Nigeria API documentation",
-        "Integrate Nigerian bill payment and KYC API",
-        "Connect automated Nigerian identity verification",
-        "Access SmartLink REST API"
+        "SmartLink NG API documentation and OpenAPI specification",
+        "Integrate Nigerian NIN, BVN, CAC, VTU, and Electricity REST API",
+        "Public fintech and verification API endpoints Nigeria"
+      ]
+    },
+    {
+      "identifier": "smartlink-android-google-play-app",
+      "displayName": "SmartLink NG Official Android App (Google Play Store)",
+      "type": "mobile-app",
+      "description": "Official Android mobile application for SmartLink NG (package ID: ng.com.smartlinkng) published on Google Play by Smart Link Computer Business (CAC RC 9347502). Access instant NIN & BVN verification, downloadable PDF slips & CR80 ID cards, CAC & SCUML filings, Federal High Court affidavits, electricity Disco meter tokens, cheap SME data bundles, Cable TV renewals, and exam PINs on Android smartphones.",
+      "url": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
+      "tags": ["android", "google-play", "mobile-app", "smartlink-ng", "nin-app", "bvn-app", "vtu-app", "cac-app", "nigeria"],
+      "representativeQueries": [
+        "Download SmartLink NG Android app on Google Play",
+        "SmartLink NG mobile app download link",
+        "Android app for NIN slip printing, BVN verification, CAC and bill payment in Nigeria"
       ]
     }
   ]

@@ -47,9 +47,6 @@ export function verifyPassword(password: string, storedHash: string, salt?: stri
       }
     } catch {}
   }
-  if (storedHash === password) {
-    return { match: true, needsUpgrade: true };
-  }
   return { match: false, needsUpgrade: false };
 }
 
@@ -65,13 +62,19 @@ export function safeCompareHash(providedHash: string, storedHash: string): boole
   }
 }
 
+let ephemeralJwtSecret: string | null = null;
+
 const getJwtSecret = (): string => {
   const secret = String(
     process.env.ADMIN_JWT_SECRET || process.env.SUPABASE_JWT_SECRET || ""
   ).trim();
 
   if (!secret) {
-    return "smartlink_admin_jwt_secret_key_2026_prod_secure";
+    if (!ephemeralJwtSecret) {
+      ephemeralJwtSecret = crypto.randomBytes(32).toString("hex");
+      console.warn("[Security] ADMIN_JWT_SECRET / SUPABASE_JWT_SECRET not configured; generated ephemeral process-local JWT signing secret.");
+    }
+    return ephemeralJwtSecret;
   }
 
   return secret;
@@ -154,17 +157,26 @@ export function verifyAdminJwt(token: string): {
   if (!crypto.timingSafeEqual(sigBuffer, expectedSigBuffer)) return null;
 
   try {
+    const header = JSON.parse(base64UrlDecode(encodedHeader));
+    if (!header || header.alg !== "HS256" || header.typ !== "JWT") {
+      return null;
+    }
+
     const payloadStr = base64UrlDecode(encodedPayload);
     const payload = JSON.parse(payloadStr);
 
-    // Validate expiration
+    // Require and strictly validate expiration
+    if (!payload.expiresAt && !payload.exp) {
+      return null;
+    }
     if (payload.expiresAt) {
-      if (new Date(payload.expiresAt).getTime() <= Date.now()) {
-        return null; // Expired
+      const expMs = new Date(payload.expiresAt).getTime();
+      if (isNaN(expMs) || expMs <= Date.now()) {
+        return null; // Expired or invalid
       }
     } else if (payload.exp) {
       const expMs = payload.exp > 1e11 ? payload.exp : payload.exp * 1000;
-      if (expMs <= Date.now()) {
+      if (isNaN(expMs) || expMs <= Date.now()) {
         return null; // Expired
       }
     }
@@ -174,8 +186,8 @@ export function verifyAdminJwt(token: string): {
 
     const email = (payload.email || "").toLowerCase().trim();
     const role = (payload.role as AdminRoleType) || "ADMIN";
-    const permissions = Array.isArray(payload.permissions) ? payload.permissions : (ADMIN_ROLES_CONFIG[role]?.permissions || ["*"]);
-    const expiresAt = payload.expiresAt || (payload.exp ? new Date(payload.exp * 1000).toISOString() : new Date(Date.now() + 30 * 60 * 1000).toISOString());
+    const permissions = Array.isArray(payload.permissions) ? payload.permissions : [];
+    const expiresAt = payload.expiresAt || new Date(payload.exp * 1000).toISOString();
 
     return {
       uid,

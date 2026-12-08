@@ -152,7 +152,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
           "We process your data exclusively for lawful, legitimate, and clearly defined operational purposes, including:",
           "• Facilitating identity verifications (NIN, BVN, CAC, TIN) through authorized verification channels.",
           "• Maintaining and reconciling your SmartLink stored-value digital wallet and virtual account balances.",
-          "• Processing airtime, mobile data bundles, electricity token distributions (DISCOs), cable TV subscriptions, and educational scratch cards (WAEC, NECO, JAMB).",
+          "• Processing mobile data bundles, electricity token distributions (DISCOs), cable TV subscriptions, and educational scratch cards (WAEC, NECO, JAMB).",
           "• Preventing fraud, detecting suspicious financial velocities, and complying with Anti-Money Laundering (AML) and Counter-Terrorist Financing (CFT) regulations.",
           "• Providing responsive customer support, resolving transaction disputes, and delivering operational SMS/email notifications.",
           "• Enhancing application performance, monitoring server health, and defending our infrastructure against cyber attacks.",
@@ -320,7 +320,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
           "• Identity & Verification Lookups: NIN verification, vNIN validation, BVN identity lookup, CAC company/business name verification, and TIN confirmation.",
           "• Slip Generation & Printing: Production of standard, digital green, and premium white verification slips, thermal receipts, and barcode assets.",
           "• Corporate Registry Assistance: Business name reservations, company registrations, and post-incorporation document retrieval assistance.",
-          "• Bill & Utility Payments: Automated electricity token purchases (IKEDC, EKEDC, AEDC, IBEDC, etc.), cable TV subscriptions (DStv, GOtv, StarTimes), and airtime/data top-ups.",
+          "• Bill & Utility Payments: Automated electricity token purchases (IKEDC, EKEDC, AEDC, IBEDC, etc.), cable TV subscriptions (DStv, GOtv, StarTimes), and mobile data top-ups.",
           "• Educational Scratch Cards: WAEC, NECO, and JAMB e-facility PIN generation and distribution.",
         ],
       },
@@ -330,7 +330,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         content: [
           "• Stored-Value Digital Wallet: SmartLink NG operates a pre-funded digital ledger wallet. You must maintain sufficient cleared funds in your wallet to execute service orders.",
           "• Funding Methods: Wallet deposits may be conducted via automated dedicated virtual accounts, bank transfers, or approved debit card channels.",
-          "• Irreversibility of Executed Orders: Because identity verification queries, airtime top-ups, and utility token generations are processed instantaneously with upstream providers, successfully executed transactions are final and cannot be cancelled or refunded once delivered.",
+          "• Irreversibility of Executed Orders: Because identity verification queries, data bundle top-ups, and utility token generations are processed instantaneously with upstream providers, successfully executed transactions are final and cannot be cancelled or refunded once delivered.",
           "• Transaction References: Every transaction is assigned a unique tracking identifier (e.g. SL-TXN-...). Retain this reference for all customer support inquiries.",
         ],
       },
@@ -436,7 +436,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         title: "1. Overview & Policy Objective",
         content: [
           "SmartLink Nigeria is dedicated to transparent, fair, and prompt dispute resolution. This Refund & Cancellation Policy establishes the precise rules governing financial refunds, reversal protocols, and cancellation terms across all digital services provided on our platform.",
-          "Due to the real-time, irreversible digital nature of identity verifications, airtime/data recharges, electricity tokens, and exam PINs, refund eligibility is strictly evaluated against upstream delivery statuses.",
+          "Due to the real-time, irreversible digital nature of identity verifications, mobile data recharges, electricity tokens, and exam PINs, refund eligibility is strictly evaluated against upstream delivery statuses.",
         ],
       },
       {
@@ -444,7 +444,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         title: "2. Circumstances Eligible for Refunds",
         content: [
           "A transaction is eligible for an automatic or customer-requested refund under the following conditions:",
-          "• Failed Service Delivery: When your wallet is debited but the upstream provider fails to fulfill the requested service (e.g. meter token not generated, airtime top-up failed at telecom portal, or registry returned a fatal provider timeout).",
+          "• Failed Service Delivery: When your wallet is debited but the upstream provider fails to fulfill the requested service (e.g. meter token not generated, data bundle top-up failed at telecom portal, or registry returned a fatal provider timeout).",
           "• System Deductions on Error: Unintended duplicate wallet debits arising from network glitches or platform concurrency errors.",
           "• Uncredited Wallet Funding: Cleared bank transfers or card payments with confirmed bank transaction references that failed to automatically credit your SmartLink digital wallet due to webhook transmission delays.",
         ],
@@ -1219,7 +1219,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         title: "2. Transaction Completion Speed Benchmarks",
         content: [
           "Under standard network conditions, SmartLink NG commits to the following transaction processing times:",
-          "• Airtime & SME Data VTU: Instant dispatch delivered to telecom networks within 3 to 10 seconds.",
+          "• SME Data VTU: Instant dispatch delivered to telecom networks within 3 to 10 seconds.",
           "• Electricity Disco Meter Tokens: Token generated and receipt generated within 10 to 30 seconds.",
           "• Dedicated Virtual Account Funding: Automated ledger credit within 15 to 45 seconds of bank transfer clearance.",
           "• Identity Slip Generation (NIN/BVN): Digital PDF slip and plastic card layout generated within 5 to 15 seconds.",

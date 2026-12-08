@@ -316,7 +316,7 @@ export const BankAccountVerificationView: React.FC<BankAccountVerificationViewPr
   );
 
   return (
-    <div className="space-y-6 max-w-4xl mx-auto p-4 sm:p-6 text-left">
+    <div className="space-y-6 w-full max-w-4xl mx-auto my-auto p-4 sm:p-6 text-left">
       {/* Top Header Card */}
       <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-3xl p-6 shadow-sm space-y-4">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">

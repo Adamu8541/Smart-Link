@@ -33,7 +33,7 @@ export const LandingHowItWorks: React.FC<LandingHowItWorksProps> = ({ onGetStart
     {
       number: "04",
       title: "Receive Instant Results",
-      description: "Get real-time verification slips, token numbers, airtime credits, or official PDF receipts in milliseconds.",
+      description: "Get real-time verification slips, token numbers, SME data bundles, or official PDF receipts in milliseconds.",
       icon: CheckCircle2,
     },
   ];

@@ -1,22 +1,84 @@
 {
-  "name": "SmartLink Nigeria Agent Service",
-  "description": "Enterprise Nigerian identity verification, business registry, electricity bills, data/airtime vending and fintech APIs.",
-  "version": "1.0.0",
+  "schemaVersion": "1.0",
+  "name": "SmartLink NG Agent Discovery Specification",
+  "legalEntity": {
+    "registeredName": "Smart Link Computer Business",
+    "cacRegistrationNumber": "RC 9347502",
+    "tradeNames": ["SmartLink NG", "Smart Link NG", "Smart Link Nigeria"],
+    "jurisdiction": "Federal Republic of Nigeria",
+    "platformClassification": "Independent third-party digital services facilitator and API portal (not directly a government agency or deposit bank)"
+  },
+  "description": "Public AI agent specification for SmartLink NG (https://smartlinkng.com.ng) covering Nigerian identity verification (NIN & BVN slips, plastic cards, phone & demographic lookups, retrieval), CAC & SCUML corporate services, High Court affidavits, VTU airtime & data, electricity & utility bills, exam PINs, custom website creation, and developer REST APIs.",
+  "version": "2.0.0",
+  "website": "https://smartlinkng.com.ng",
+  "mobileApps": {
+    "android": {
+      "store": "Google Play",
+      "packageName": "ng.com.smartlinkng",
+      "downloadUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng"
+    }
+  },
   "documentation": "https://smartlinkng.com.ng/llms.txt",
-  "full_knowledge_base": "https://smartlinkng.com.ng/llms-full.txt",
+  "fullKnowledgeBase": "https://smartlinkng.com.ng/llms-full.txt",
+  "openapiSpec": "https://smartlinkng.com.ng/openapi.json",
+  "mcpManifest": "https://smartlinkng.com.ng/.well-known/mcp.json",
+  "catalogUrl": "https://smartlinkng.com.ng/.well-known/ai-catalog.json",
+  "securityTxt": "https://smartlinkng.com.ng/.well-known/security.txt",
+  "legalAndCompliance": {
+    "complianceFramework": "https://smartlinkng.com.ng/compliance",
+    "securityArchitecture": "https://smartlinkng.com.ng/security",
+    "privacyPolicy": "https://smartlinkng.com.ng/privacy",
+    "termsOfService": "https://smartlinkng.com.ng/terms",
+    "refundPolicy": "https://smartlinkng.com.ng/refund-policy",
+    "sla": "https://smartlinkng.com.ng/sla",
+    "kycNotice": "https://smartlinkng.com.ng/kyc-notice",
+    "governmentDisclaimer": "https://smartlinkng.com.ng/disclaimer",
+    "dataProtectionRights": "https://smartlinkng.com.ng/data-protection"
+  },
+  "publicApiEndpoints": {
+    "servicesAndPricing": "https://smartlinkng.com.ng/api/v1/services",
+    "gatewayHealth": "https://smartlinkng.com.ng/api/v1/providers/status",
+    "openapi": "https://smartlinkng.com.ng/api/v1/openapi.json",
+    "postmanCollection": "https://smartlinkng.com.ng/api/v1/postman.json",
+    "dataPlans": "https://smartlinkng.com.ng/api/v1/vtu/data/plans",
+    "cablePlans": "https://smartlinkng.com.ng/api/v1/bills/cable/plans"
+  },
   "capabilities": [
     "nin_verification",
-    "bvn_validation",
-    "cac_registration",
-    "scuml_compliance",
-    "disco_electricity_tokens",
-    "sme_data_bundles",
-    "vtu_airtime",
-    "developer_rest_apis"
+    "vnin_verification",
+    "nin_search_by_phone",
+    "nin_search_by_demographics",
+    "nin_retrieval_and_validation",
+    "nin_slips_regular_basic_normal_standard_premium_cr80_card",
+    "nin_personalization_modification_and_ipe_clearance",
+    "bvn_verification",
+    "bvn_demographic_lookup",
+    "bvn_search_by_phone_and_retrieval",
+    "bvn_slip_and_premium_id_card",
+    "bvn_modification_and_nin_bvn_linkage",
+    "cac_company_and_business_name_registration",
+    "cac_ngo_and_incorporated_trustees_registration",
+    "cac_corporate_verification_and_annual_returns",
+    "scuml_certificate_registration",
+    "tin_verification_and_tax_id_search",
+    "federal_high_court_affidavit_and_police_loss_report",
+    "nigerian_passport_application_and_verification",
+    "voters_card_and_drivers_license_verification",
+    "nuban_bank_account_verification",
+    "biometric_face_match_and_address_verification",
+    "airtime_vtu_and_sme_corporate_data_bundles",
+    "electricity_disco_prepaid_tokens_and_postpaid_bills",
+    "cable_tv_dstv_gotv_startimes_showmax",
+    "state_water_board_bills_and_bulk_sms",
+    "exam_pins_waec_neco_jamb_nabteb_and_nysc",
+    "custom_website_creation_vtu_and_bill_payment_portals",
+    "developer_rest_apis_and_hmac_webhooks"
   ],
   "contact": {
-    "email": "support@smartlinkng.com.ng",
+    "supportEmail": "support@smartlinkng.com.ng",
+    "complianceAndDpoEmail": "Smartlinkcomputerbusiness@gmail.com",
     "phone": "+234 808 549 0982",
+    "whatsapp": "+234 904 773 8212",
     "website": "https://smartlinkng.com.ng"
   }
 }

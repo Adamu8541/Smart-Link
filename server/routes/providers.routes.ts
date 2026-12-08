@@ -5,6 +5,7 @@ import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { readDB, writeDB, initializeDB, DB_DIR, DB_FILE, UPLOADS_DIR, SUPER_ADMIN_EMAIL, SUPER_ADMIN_PASSWORD, hashPassword, safeCompareHash, generateSalt, isMaskedValue } from "../db";
 import { verifyUserOrAdminSession, requireAdmin, optionalAdmin } from "../middleware/auth";
+import { validateExternalUrlSafe } from "../services/securityUtils";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
 import { getAI } from "../services/ai";
 import {
@@ -26,7 +27,6 @@ import { getActiveProviderAndAdapter, getAdapterForProvider } from "../../src/se
 import { AspfiyAdapter } from "../../src/services/providers/aspfiyAdapter";
 import { LumiIDAdapter } from "../../src/services/providers/lumiidAdapter";
 import { IdentroAdapter } from "../../src/services/providers/identroAdapter";
-import { VTpassAdapter } from "../../src/services/providers/vtpassAdapter";
 import { BigisubAdapter } from "../../src/services/providers/bigisubAdapter";
 import { ClubKonnectAdapter } from "../../src/services/providers/clubkonnectAdapter";
 import { MultiProviderRoutingEngine } from "../../src/services/multiProviderRoutingEngine";
@@ -49,7 +49,7 @@ app.get("/api/admin/payment-providers", requireAdmin, async (req, res) => {
     db.api_providers = [...db.apiProviders];
   }
   db.apiProviders = db.api_providers;
-  res.json({ success: true, paymentProviders: db.api_providers });
+  res.json({ success: true, paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)) });
 });
 
 // 2. Add Payment Provider
@@ -88,6 +88,22 @@ app.post("/api/admin/payment-providers", requireAdmin, async (req, res) => {
   }
   if (!webhookUrl || !webhookUrl.trim()) {
     return res.status(400).json({ error: "Webhook URL is required." });
+  }
+  const webhookCheck = await validateExternalUrlSafe(webhookUrl.trim(), { allowHttp: false });
+  if (!webhookCheck.safe) {
+    return res.status(400).json({ error: `Unsafe Webhook URL: ${webhookCheck.reason}` });
+  }
+  if (baseUrl && String(baseUrl).trim()) {
+    const baseCheck = await validateExternalUrlSafe(String(baseUrl).trim(), { allowHttp: false });
+    if (!baseCheck.safe) {
+      return res.status(400).json({ error: `Unsafe Base URL: ${baseCheck.reason}` });
+    }
+  }
+  if (callbackUrl && String(callbackUrl).trim()) {
+    const cbCheck = await validateExternalUrlSafe(String(callbackUrl).trim(), { allowHttp: false });
+    if (!cbCheck.safe) {
+      return res.status(400).json({ error: `Unsafe Callback URL: ${cbCheck.reason}` });
+    }
   }
 
   if (!db.api_providers) db.api_providers = [];
@@ -169,7 +185,11 @@ app.post("/api/admin/payment-providers", requireAdmin, async (req, res) => {
 
   writeDB(db);
   await syncToStorage(db);
-  res.json({ success: true, provider: newProvider, paymentProviders: db.api_providers });
+  res.json({
+    success: true,
+    provider: APIProviderManager.sanitizeConfig(newProvider as any),
+    paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)),
+  });
 });
 
 // 3. Edit Payment Provider & Save Changes
@@ -212,6 +232,22 @@ app.put("/api/admin/payment-providers/:id", requireAdmin, async (req, res) => {
   }
   if (!webhookUrl || !String(webhookUrl).trim()) {
     return res.status(400).json({ error: "Webhook URL is required." });
+  }
+  const editWebhookCheck = await validateExternalUrlSafe(String(webhookUrl).trim(), { allowHttp: false });
+  if (!editWebhookCheck.safe) {
+    return res.status(400).json({ error: `Unsafe Webhook URL: ${editWebhookCheck.reason}` });
+  }
+  if (baseUrl !== undefined && String(baseUrl).trim()) {
+    const editBaseCheck = await validateExternalUrlSafe(String(baseUrl).trim(), { allowHttp: false });
+    if (!editBaseCheck.safe) {
+      return res.status(400).json({ error: `Unsafe Base URL: ${editBaseCheck.reason}` });
+    }
+  }
+  if (callbackUrl !== undefined && String(callbackUrl).trim()) {
+    const editCbCheck = await validateExternalUrlSafe(String(callbackUrl).trim(), { allowHttp: false });
+    if (!editCbCheck.safe) {
+      return res.status(400).json({ error: `Unsafe Callback URL: ${editCbCheck.reason}` });
+    }
   }
 
   if (!db.api_providers) db.api_providers = [];
@@ -419,8 +455,8 @@ app.put("/api/admin/payment-providers/:id", requireAdmin, async (req, res) => {
     message: isAspfiy
       ? `Aspfiy Provider "${updatedProvider.name}" updated successfully with sensitive keys protected.`
       : `Provider "${updatedProvider.name}" updated successfully with credentials sanitized.`,
-    provider: updatedProvider,
-    paymentProviders: db.api_providers,
+    provider: APIProviderManager.sanitizeConfig(updatedProvider),
+    paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)),
   });
 });
 
@@ -458,7 +494,7 @@ app.delete("/api/admin/payment-providers/:id", requireAdmin, async (req, res) =>
 
   writeDB(db);
   await syncToStorage(db);
-  res.json({ success: true, paymentProviders: db.api_providers });
+  res.json({ success: true, paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)) });
 });
 
 // 5. Activate Payment Provider (Deactivates all other providers)
@@ -521,7 +557,11 @@ app.post("/api/admin/payment-providers/:id/activate", requireAdmin, async (req, 
   });
 
   writeDB(db);
-  res.json({ success: true, provider: targetProvider, paymentProviders: db.api_providers });
+  res.json({
+    success: true,
+    provider: APIProviderManager.sanitizeConfig(targetProvider),
+    paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)),
+  });
 });
 
 // --- CENTRALIZED DYNAMIC PAYMENT PROVIDER ENGINE ---
@@ -587,7 +627,8 @@ function getCentralActivePaymentProvider(db: any, isAdmin = false) {
   if (activeProvName.includes("lumiid")) {
     activeProvider.secretKey = activeProvider.secretKey || String(process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY || "").trim();
     activeProvider.apiKey = activeProvider.secretKey;
-    activeProvider.clientId = activeProvider.clientId || String(process.env.LUMIID_APP_ID || process.env.LUMIID_CLIENT_ID || "smartlink_identity_app").trim();
+    if (activeProvider.clientId === "smartlink_identity_app") activeProvider.clientId = "";
+    if (activeProvider.appId === "smartlink_identity_app") activeProvider.appId = "";
     activeProvider.baseUrl = activeProvider.baseUrl || "https://api.lumiid.com";
   } else if (activeProvName.includes("identro")) {
     activeProvider.secretKey = activeProvider.secretKey || String(process.env.IDENTRO_API_KEY || process.env.IDENTRO_SECRET_KEY || "").trim();
@@ -759,14 +800,27 @@ app.get("/api/wallet/virtual-account/:userId", async (req, res) => {
 // 5. Payment Verification Module Endpoint
 app.get("/api/wallet/verify-payment", async (req, res) => {
   const { reference } = req.query;
-  if (!reference) {
+  if (!reference || typeof reference !== "string" || !reference.trim()) {
     return res.status(400).json({ error: "Payment reference is required" });
   }
   const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, "", db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required to verify payments." });
+  }
+
+  // Restrict verification of already-recorded references to owner or admin
+  const cleanRef = reference.trim();
+  const existingTx = (db.transactions || []).find((t: any) => t.reference === cleanRef || t.id === cleanRef);
+  const existingRec = (db.reconciliation_records || []).find((r: any) => r.paymentReference === cleanRef || r.providerTransactionId === cleanRef);
+  const ownerId = existingTx?.userId || existingRec?.userId;
+  if (ownerId && !authCheck.isAdmin && ownerId !== authCheck.authenticatedUid) {
+    return res.status(403).json({ error: "Forbidden: You are not authorized to verify this payment reference." });
+  }
+
   const resolved = getActiveProviderAndAdapter(db);
 
   if (!resolved) {
-    // no active provider configured — surface a clear error, do not fabricate success
     return res.status(400).json({
       success: false,
       error: "No active payment provider configured.",
@@ -783,19 +837,20 @@ app.get("/api/wallet/verify-payment", async (req, res) => {
     });
   }
 
-  const verificationResult = await adapter.verifyTransaction(db, reference as string, provider);
+  const verificationResult = await adapter.verifyTransaction(db, cleanRef, provider);
 
   // If verified by provider, ensure it is credited to the customer's wallet exactly once
   if (verificationResult.verified) {
     try {
       await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(db, {
         payload: {
-          reference: reference as string,
+          reference: cleanRef,
           amount: verificationResult.amountPaid,
           status: "SUCCESS",
           ...(verificationResult.rawResponse || {})
         },
-        providerOverride: provider.name
+        providerOverride: provider.name,
+        internalTrustedReconcile: true,
       });
     } catch (credErr) {
       console.warn(`[verify-payment] Auto-credit reconciliation note:`, credErr);
@@ -805,11 +860,11 @@ app.get("/api/wallet/verify-payment", async (req, res) => {
   return res.json({
     success: verificationResult.verified,
     provider: { id: provider.id, name: provider.name },
-    reference,
+    reference: cleanRef,
     verified: verificationResult.verified,
     amountPaid: verificationResult.amountPaid,
     paymentStatus: verificationResult.paymentStatus,
-    rawResponse: verificationResult.rawResponse,
+    ...(authCheck.isAdmin ? { rawResponse: verificationResult.rawResponse } : {}),
     error: verificationResult.error,
     message: verificationResult.verified
       ? `Payment verified dynamically via Active Provider: ${provider.name}`
@@ -894,6 +949,11 @@ app.get("/api/wallet/withdrawals/:userId", async (req, res) => {
 app.get("/api/wallet/payment-status/:reference", async (req, res) => {
   const { reference } = req.params;
   const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, "", db);
+  if (!authCheck.authorized || !authCheck.authenticatedUid) {
+    return res.status(401).json({ success: false, error: authCheck.reason || "Authentication required." });
+  }
+
   const providerResult = getCentralActivePaymentProvider(db, false);
 
   if (!providerResult.success) {
@@ -918,7 +978,16 @@ app.get("/api/wallet/payment-status/:reference", async (req, res) => {
     });
   }
 
+  const ownerUid = tx?.userId || rec?.userId;
+  if (!authCheck.isAdmin && ownerUid !== authCheck.authenticatedUid) {
+    return res.status(403).json({
+      success: false,
+      error: "Forbidden: You do not have permission to view this payment status."
+    });
+  }
+
   const status = tx ? (tx.status || "UNKNOWN") : (rec ? rec.status : "UNKNOWN");
+  const safeRecord = tx || (rec ? { ...rec, rawPayload: authCheck.isAdmin ? rec.rawPayload : undefined } : null);
 
   writeDB(db);
   res.json({
@@ -926,7 +995,7 @@ app.get("/api/wallet/payment-status/:reference", async (req, res) => {
     providerName: providerResult.provider.name,
     reference,
     status,
-    transaction: tx || rec || null
+    transaction: safeRecord
   });
 });
 
@@ -967,7 +1036,11 @@ app.post("/api/admin/payment-providers/:id/deactivate", requireAdmin, async (req
 
   writeDB(db);
   await syncToStorage(db);
-  res.json({ success: true, provider: targetProvider, paymentProviders: db.api_providers });
+  res.json({
+    success: true,
+    provider: APIProviderManager.sanitizeConfig(targetProvider),
+    paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)),
+  });
 });
 
 // 7. Test Provider Connection (Provider Connection Tester)
@@ -1017,7 +1090,8 @@ app.post("/api/admin/payment-providers/:id/test-connection", requireAdmin, async
   if (testProvName.includes("lumiid")) {
     provider.secretKey = provider.secretKey || String(process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY || "").trim();
     provider.apiKey = provider.secretKey;
-    provider.clientId = provider.clientId || String(process.env.LUMIID_APP_ID || process.env.LUMIID_CLIENT_ID || "smartlink_identity_app").trim();
+    if (provider.clientId === "smartlink_identity_app") provider.clientId = "";
+    if (provider.appId === "smartlink_identity_app") provider.appId = "";
     provider.baseUrl = provider.baseUrl || "https://api.lumiid.com";
   } else if (testProvName.includes("identro")) {
     provider.secretKey = provider.secretKey || String(process.env.IDENTRO_API_KEY || process.env.IDENTRO_SECRET_KEY || "").trim();
@@ -1083,16 +1157,11 @@ app.post("/api/admin/payment-providers/:id/test-connection", requireAdmin, async
       errorMessage = err?.message || "Failed testing connection via provider adapter.";
     }
   } else if (testResultStatus === "Connected" && provider.baseUrl && provider.baseUrl.trim()) {
-    // Step 3: Validate URL structure & Safe Ping Connection Test for generic providers
-    try {
-      const url = new URL(provider.baseUrl);
-      if (url.protocol !== "http:" && url.protocol !== "https:") {
-        testResultStatus = "Invalid Base URL";
-        errorMessage = "Base API URL protocol must be http or https.";
-      }
-    } catch (e) {
+    // Step 3: Validate URL structure & SSRF safety before pinging generic providers
+    const ssrfCheck = await validateExternalUrlSafe(provider.baseUrl, { allowHttp: false });
+    if (!ssrfCheck.safe) {
       testResultStatus = "Invalid Base URL";
-      errorMessage = "Base API URL format is invalid.";
+      errorMessage = `Blocked unsafe Base URL: ${ssrfCheck.reason}`;
     }
 
     if (testResultStatus === "Connected") {
@@ -1100,8 +1169,9 @@ app.post("/api/admin/payment-providers/:id/test-connection", requireAdmin, async
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 3500);
 
-        const fetchRes = await fetch(provider.baseUrl, {
+        const fetchRes = await fetch(ssrfCheck.url!.toString(), {
           method: "GET",
+          redirect: "manual",
           headers: {
             "Authorization": `Bearer ${effectiveSecret}`,
             "User-Agent": "SmartLink-Connection-Tester/1.0",
@@ -1194,8 +1264,8 @@ app.post("/api/admin/payment-providers/:id/test-connection", requireAdmin, async
     result: testResultStatus,
     errorMessage: errorMessage,
     lastTestedAt: updatedTarget.lastTestedAt,
-    provider: updatedTarget,
-    paymentProviders: db.api_providers
+    provider: APIProviderManager.sanitizeConfig(updatedTarget),
+    paymentProviders: (db.api_providers || []).map((p: any) => APIProviderManager.sanitizeConfig(p)),
   });
 });
 
@@ -1212,11 +1282,22 @@ app.get("/api/admin/routing", requireAdmin, async (req, res) => {
     seedModule6ProvidersIfEmpty(db);
 
     let rules = await RoutingRuleRepository.getAllRules();
-    if (!rules || rules.length === 0) {
-      const defaultRules = MultiProviderRoutingEngine.getDefaultRoutingRules();
-      await RoutingRuleRepository.upsertAllRules(defaultRules);
+    const defaultRules = MultiProviderRoutingEngine.getDefaultRoutingRules();
+    const existingServices = new Set(
+      (rules || []).map((r: any) => String(r?.service || "").toUpperCase().trim())
+    );
+    const missingDefaults = defaultRules.filter(
+      (def) => !existingServices.has(String(def.service || "").toUpperCase().trim())
+    );
+
+    if (!rules || rules.length === 0 || missingDefaults.length > 0) {
+      await RoutingRuleRepository.upsertAllRules(missingDefaults.length > 0 ? missingDefaults : defaultRules);
       rules = await RoutingRuleRepository.getAllRules();
     }
+
+    rules = (rules || []).filter(
+      (r: any) => r && r.id !== "rule_airtime" && String(r.service || "").toUpperCase() !== "AIRTIME"
+    );
 
     // Keep runtime in-memory pointer synced without writing to db.json
     db.provider_routing_rules = rules;
@@ -1389,14 +1470,14 @@ app.post("/api/admin/background-jobs/queue", requireAdmin, async (req, res) => {
 // ==========================================
 
 // Get Portal Auth Status & Environment Configuration
-app.get(["/api/portal/auth/status", "/api/monnify/auth/status"], async (req, res) => {
+app.get(["/api/portal/auth/status", "/api/monnify/auth/status"], requireAdmin, async (req, res) => {
   const db = readDB();
   const provider = APIProviderManager.getActiveProvider(db, { feature: "funding" }) || APIProviderManager.getActiveProvider(db, { category: "PAYMENT_PROVIDER" });
   res.json({ success: true, status: { isTokenValid: !!provider, providerName: provider?.name || "Configured Provider" } });
 });
 
 // Perform/Verify Portal Authentication
-app.post(["/api/portal/auth/login", "/api/monnify/auth/login"], async (req, res) => {
+app.post(["/api/portal/auth/login", "/api/monnify/auth/login"], requireAdmin, async (req, res) => {
   const db = readDB();
   const providersList = db.api_providers || db.apiProviders || [];
   const activeProv = Array.isArray(providersList)
@@ -1454,7 +1535,7 @@ app.post(["/api/portal/auth/login", "/api/monnify/auth/login"], async (req, res)
 });
 
 // Run Automated Self-Tests for Portal Authentication
-app.post(["/api/portal/auth/test", "/api/monnify/auth/test"], async (req, res) => {
+app.post(["/api/portal/auth/test", "/api/monnify/auth/test"], requireAdmin, async (req, res) => {
   const db = readDB();
   const providersList = db.api_providers || db.apiProviders || [];
   const activeProv = Array.isArray(providersList)
@@ -1564,23 +1645,23 @@ function seedModule6ProvidersIfEmpty(db: any) {
     if (!p.webhookUrl) p.webhookUrl = "https://smartlinkng.com.ng/api/webhooks/aspfiy";
   }
 
-  // Ensure LumiID Sovereign Identity Provider (official base URL & built-in App ID)
-  if (!db.api_providers.some((p: any) => p.id === "prov_lumiid" || (p.name || "").toLowerCase().includes("lumiid"))) {
+  // Ensure LumiID Sovereign Identity Provider (official base URL & supported capabilities)
+  const lumiIdx = db.api_providers.findIndex((p: any) => p.id === "prov_lumiid" || (p.name || "").toLowerCase().includes("lumiid"));
+  if (lumiIdx === -1) {
     db.api_providers.push({
       id: "prov_lumiid",
       name: "LumiID Identity Verification",
       category: "IDENTITY_API",
       providerType: "IDENTITY_API",
-      description: "LumiID Sovereign Identity Portal & NIMC Verification (lumiid.com)",
+      description: "LumiID Sovereign Identity Portal — NIN (Basic & Slip PDF), BVN (Basic), CAC (Basic), TIN, NUBAN, Face Match, Liveness & AML Screening (api.lumiid.com)",
       logoUrl: "https://images.unsplash.com/photo-1557804506-669a67965ba0?w=100&auto=format&fit=crop&q=60",
       baseUrl: "https://api.lumiid.com",
       apiVersion: "v1.0",
-      authMethod: "API_KEY",
+      authMethod: "BEARER_TOKEN",
       secretKey: "",
       apiKey: "",
       keySource: "SERVER_ENVIRONMENT_VARIABLE",
-      clientId: "smartlink_identity_app",
-      appId: "smartlink_identity_app",
+      supportedServices: ["NIN", "NIN_SLIP", "BVN", "CAC", "TIN", "BANK_ACCOUNT", "FACE_MATCH", "LIVENESS", "AML"],
       supportsWalletFunding: false,
       supportsBankTransfer: false,
       supportsCardPayment: false,
@@ -1589,7 +1670,7 @@ function seedModule6ProvidersIfEmpty(db: any) {
       supportsPayout: false,
       supportsRefund: false,
       supportsTxVerification: true,
-      timeout: 12000,
+      timeout: 15000,
       retryAttempts: 3,
       healthStatus: "ONLINE",
       priority: 2,
@@ -1598,6 +1679,12 @@ function seedModule6ProvidersIfEmpty(db: any) {
       enabled: true,
       isActive: true,
     });
+  } else {
+    const existingLumi = db.api_providers[lumiIdx];
+    if (!existingLumi.baseUrl) existingLumi.baseUrl = "https://api.lumiid.com";
+    if (existingLumi.clientId === "smartlink_identity_app") existingLumi.clientId = "";
+    if (existingLumi.appId === "smartlink_identity_app") existingLumi.appId = "";
+    existingLumi.supportedServices = ["NIN", "NIN_SLIP", "BVN", "CAC", "TIN", "BANK_ACCOUNT", "FACE_MATCH", "LIVENESS", "AML"];
   }
 
   // Purge any legacy ninbvnportal entries
@@ -1667,7 +1754,7 @@ function seedModule6ProvidersIfEmpty(db: any) {
       supportsPayout: false,
       supportsRefund: false,
       supportsTxVerification: true,
-      supportsAirtime: true,
+      supportsAirtime: false,
       supportsData: true,
       supportsTelecomVtu: true,
       supportsElectricity: true,
@@ -1691,7 +1778,7 @@ function seedModule6ProvidersIfEmpty(db: any) {
       name: "Identro Portal",
       category: "IDENTITY_API",
       providerType: "IDENTITY_API",
-      description: "Identro Identity, KYC, VTU Airtime & CAC Verification Portal (identro.ng)",
+      description: "Identro Identity, KYC, Data VTU & CAC Verification Portal (identro.ng)",
       logoUrl: "https://images.unsplash.com/photo-1551836022-d5d88e9218df?w=100&auto=format&fit=crop&q=60",
       baseUrl: "https://api.identro.ng",
       apiVersion: "v1.0",
@@ -1709,53 +1796,13 @@ function seedModule6ProvidersIfEmpty(db: any) {
       supportsPayout: false,
       supportsRefund: false,
       supportsTxVerification: true,
-      supportsAirtime: true,
+      supportsAirtime: false,
       supportsData: true,
       supportsTelecomVtu: true,
       timeout: 12000,
       retryAttempts: 3,
       healthStatus: "ONLINE",
       priority: 6,
-      environment: "PRODUCTION",
-      status: "ENABLED",
-      enabled: true,
-      isActive: true,
-    });
-  }
-
-  // Ensure VTpass Digital Services Provider
-  if (!db.api_providers.some((p: any) => p.id === "prov_vtpass" || (p.name || "").toLowerCase().includes("vtpass"))) {
-    db.api_providers.push({
-      id: "prov_vtpass",
-      name: "VTpass Digital Services",
-      category: "TELECOM_VTU",
-      providerType: "BILL_PAYMENT",
-      description: "VTpass Multi-Service Aggregator for VTU Airtime, SME Data, Electricity Disco Tokens & Cable TV (vtpass.com)",
-      logoUrl: "https://images.unsplash.com/photo-1563986768609-322da13575f3?w=100&auto=format&fit=crop&q=60",
-      baseUrl: "https://api-service.vtpass.com/api",
-      apiVersion: "v1.0",
-      authMethod: "API_KEY",
-      secretKey: "",
-      apiKey: "",
-      publicKey: "",
-      keySource: "SERVER_ENVIRONMENT_VARIABLE",
-      supportsWalletFunding: false,
-      supportsBankTransfer: false,
-      supportsCardPayment: false,
-      supportsVirtualAccount: false,
-      supportsPaymentLink: false,
-      supportsPayout: false,
-      supportsRefund: false,
-      supportsTxVerification: true,
-      supportsAirtime: true,
-      supportsData: true,
-      supportsTelecomVtu: true,
-      supportsElectricity: true,
-      supportsCableTv: true,
-      timeout: 15000,
-      retryAttempts: 3,
-      healthStatus: "ONLINE",
-      priority: 7,
       environment: "PRODUCTION",
       status: "ENABLED",
       enabled: true,
@@ -1770,7 +1817,7 @@ function seedModule6ProvidersIfEmpty(db: any) {
       name: "Bigisub Digital Gateway",
       category: "TELECOM_VTU",
       providerType: "BILL_PAYMENT",
-      description: "Bigisub.ng Wholesale Provider for Automated Airtime VTU, SME/Corporate Data, Electricity Disco Tokens & Cable TV Subscriptions (bigisub.ng)",
+      description: "Bigisub.ng Wholesale Provider for SME/Corporate Data, Electricity Disco Tokens & Cable TV Subscriptions (bigisub.ng)",
       logoUrl: "https://images.unsplash.com/photo-1559526324-4b87b5e36e44?w=100&auto=format&fit=crop&q=60",
       baseUrl: "https://bigisub.ng/api/v2",
       apiVersion: "v2.0",
@@ -1787,7 +1834,7 @@ function seedModule6ProvidersIfEmpty(db: any) {
       supportsPayout: false,
       supportsRefund: false,
       supportsTxVerification: true,
-      supportsAirtime: true,
+      supportsAirtime: false,
       supportsData: true,
       supportsTelecomVtu: true,
       supportsElectricity: true,
@@ -1805,8 +1852,13 @@ function seedModule6ProvidersIfEmpty(db: any) {
     });
   }
 
-  // Normalize defaults: ensure Bigisub is default and Clubkonnect is not default
+  // Remove deprecated providers and normalize defaults: ensure Bigisub is default and Clubkonnect is not default
   if (Array.isArray(db.api_providers)) {
+    db.api_providers = db.api_providers.filter((p: any) => {
+      const pName = String(p?.name || "").toLowerCase();
+      const pId = String(p?.id || "").toLowerCase();
+      return !pId.includes("vtpass") && !pName.includes("vtpass") && !pId.includes("prembly") && !pName.includes("prembly") && !pId.includes("prembley") && !pName.includes("prembley");
+    });
     db.api_providers.forEach((p: any) => {
       const pName = String(p.name || "").toLowerCase();
       const pId = String(p.id || "").toLowerCase();
@@ -1928,8 +1980,6 @@ app.get("/api/admin/providers", requireAdmin, async (req, res) => {
       hasServerSecret = Boolean(process.env.BIGISUB_API_TOKEN);
     } else if (pId.includes("clubkonnect") || pName.includes("clubkonnect")) {
       hasServerSecret = Boolean(process.env.CLUBKONNECT_API_KEY);
-    } else if (pId.includes("vtpass") || pName.includes("vtpass")) {
-      hasServerSecret = Boolean(process.env.VTPASS_SECRET_KEY || process.env.VTPASS_API_KEY);
     }
 
     return {
@@ -1992,8 +2042,7 @@ app.get("/api/admin/providers/:providerId", requireAdmin, async (req, res) => {
       (pId.includes("lumiid") && (process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY)) ||
       (pId.includes("identro") && (process.env.IDENTRO_API_KEY || process.env.IDENTRO_SECRET_KEY)) ||
       (pId.includes("bigisub") && process.env.BIGISUB_API_TOKEN) ||
-      (pId.includes("clubkonnect") && process.env.CLUBKONNECT_API_KEY) ||
-      (pId.includes("vtpass") && (process.env.VTPASS_SECRET_KEY || process.env.VTPASS_API_KEY))
+      (pId.includes("clubkonnect") && process.env.CLUBKONNECT_API_KEY)
     );
     return {
       ...p,
@@ -2060,6 +2109,15 @@ app.put("/api/admin/providers/:providerId", requireAdmin, async (req, res) => {
     "webhookSecret", "webhookSigningSecret", "encryptionKey", "signatureKey",
     "rsaPublicKey", "rsaPrivateKey", "hmacSecret"
   ];
+
+  for (const urlField of ["baseUrl", "webhookUrl", "callbackUrl", "redirectUrl", "successUrl", "failedUrl", "cancelUrl"]) {
+    if (body[urlField] !== undefined && String(body[urlField]).trim()) {
+      const urlCheck = await validateExternalUrlSafe(String(body[urlField]).trim(), { allowHttp: false });
+      if (!urlCheck.safe) {
+        return res.status(400).json({ success: false, message: `Unsafe ${urlField}: ${urlCheck.reason}` });
+      }
+    }
+  }
 
   for (const f of fields) {
     if (body[f] !== undefined) {
@@ -2201,7 +2259,7 @@ app.post("/api/admin/providers/:providerId/set-default", requireAdmin, async (re
   res.json({
     success: true,
     message: `Provider ${provider.name} is now set as the Default Provider for ${cat || "System"}.`,
-    provider,
+    provider: APIProviderManager.sanitizeConfig(provider),
   });
 });
 
@@ -2217,6 +2275,18 @@ app.post("/api/admin/providers/add", requireAdmin, async (req, res) => {
   const providerData = body.provider || body;
   if (!providerData || !providerData.name || !providerData.baseUrl) {
     return res.status(400).json({ success: false, message: "Provider Name and Base URL are required." });
+  }
+  const addBaseCheck = await validateExternalUrlSafe(String(providerData.baseUrl).trim(), { allowHttp: false });
+  if (!addBaseCheck.safe) {
+    return res.status(400).json({ success: false, message: `Unsafe Base URL: ${addBaseCheck.reason}` });
+  }
+  for (const uf of ["webhookUrl", "callbackUrl", "redirectUrl", "successUrl", "failedUrl", "cancelUrl"]) {
+    if (providerData[uf] && String(providerData[uf]).trim()) {
+      const ufCheck = await validateExternalUrlSafe(String(providerData[uf]).trim(), { allowHttp: false });
+      if (!ufCheck.safe) {
+        return res.status(400).json({ success: false, message: `Unsafe ${uf}: ${ufCheck.reason}` });
+      }
+    }
   }
 
   const newId = providerData.id || ("prov_" + providerData.name.toLowerCase().replace(/[^a-z0-9]/g, "_") + "_" + Math.floor(Math.random() * 1000)).substring(0, 30);
@@ -2319,7 +2389,7 @@ app.post("/api/admin/providers/:providerId/toggle", requireAdmin, async (req, re
 
   writeDB(db);
   await syncToStorage(db);
-  res.json({ success: true, enabled: newEnabled, status: target.status, provider: target });
+  res.json({ success: true, enabled: newEnabled, status: target.status, provider: APIProviderManager.sanitizeConfig(target) });
 });
 
 // 4. POST /api/admin/providers/:providerId/test-connection — Connection Ping & Latency Tester
@@ -2344,6 +2414,8 @@ app.post("/api/admin/providers/:providerId/test-connection", requireAdmin, async
       provider.secretKey = process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY || provider.secretKey;
     }
     provider.apiKey = provider.secretKey;
+    if (provider.clientId === "smartlink_identity_app") provider.clientId = "";
+    if (provider.appId === "smartlink_identity_app") provider.appId = "";
   } else if (pName.includes("verifyng") || pId.includes("verifyng") || pName.includes("edirect")) {
     if (!provider.baseUrl || provider.baseUrl.includes("verifyn.ng")) {
       provider.baseUrl = "https://kyc.edirect.ng";
@@ -2382,9 +2454,6 @@ app.post("/api/admin/providers/:providerId/test-connection", requireAdmin, async
   } else if (provider.name.toLowerCase().includes("identro") || (provider.id && provider.id.toLowerCase().includes("identro"))) {
     const identroAdapter = new IdentroAdapter();
     testResult = await identroAdapter.testConnection(provider);
-  } else if (provider.name.toLowerCase().includes("vtpass") || (provider.id && provider.id.toLowerCase().includes("vtpass"))) {
-    const vtpassAdapter = new VTpassAdapter();
-    testResult = await vtpassAdapter.testConnection(provider);
   } else if (provider.name.toLowerCase().includes("bigisub") || (provider.id && provider.id.toLowerCase().includes("bigisub"))) {
     const bigisubAdapter = new BigisubAdapter();
     testResult = await bigisubAdapter.testConnection(provider);
@@ -2445,14 +2514,35 @@ app.get("/api/admin/providers/:providerId/balance", requireAdmin, async (req, re
     return res.status(404).json({ success: false, message: `Provider ${providerId} not found.` });
   }
 
-  const adapter = getAdapterForProvider(provider);
+  const pNameBal = (provider.name || "").toLowerCase();
+  const pIdBal = (provider.id || "").toLowerCase();
+  const resolvedProviderCfg = { ...provider };
+  if (pNameBal.includes("lumiid") || pIdBal.includes("lumiid")) {
+    resolvedProviderCfg.baseUrl = resolvedProviderCfg.baseUrl || "https://api.lumiid.com";
+    if (!resolvedProviderCfg.secretKey || String(resolvedProviderCfg.secretKey).includes("•")) {
+      resolvedProviderCfg.secretKey = process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY || "";
+    }
+    resolvedProviderCfg.apiKey = resolvedProviderCfg.secretKey;
+    if (resolvedProviderCfg.clientId === "smartlink_identity_app") resolvedProviderCfg.clientId = "";
+    if (resolvedProviderCfg.appId === "smartlink_identity_app") resolvedProviderCfg.appId = "";
+  } else if (pNameBal.includes("identro") || pIdBal.includes("identro")) {
+    resolvedProviderCfg.baseUrl = resolvedProviderCfg.baseUrl || "https://api.identro.ng";
+    if (!resolvedProviderCfg.secretKey || String(resolvedProviderCfg.secretKey).includes("•")) {
+      resolvedProviderCfg.secretKey = process.env.IDENTRO_API_KEY || process.env.IDENTRO_SECRET_KEY || "";
+    }
+    resolvedProviderCfg.apiKey = resolvedProviderCfg.secretKey;
+  } else if (pNameBal.includes("aspfiy") || pIdBal.includes("aspfiy")) {
+    resolvedProviderCfg.secretKey = process.env.ASPFIY_SECRET_KEY || process.env.ASPFIY_API_KEY || resolvedProviderCfg.secretKey;
+  }
+
+  const adapter = getAdapterForProvider(resolvedProviderCfg);
   if (adapter && typeof (adapter as any).queryBalance === "function") {
-    const balResult = await (adapter as any).queryBalance(provider);
+    const balResult = await (adapter as any).queryBalance(resolvedProviderCfg);
     return res.json({
       success: balResult.success,
       balance: balResult.balance,
       currency: balResult.currency || "NGN",
-      providerName: provider.name,
+      providerName: resolvedProviderCfg.name,
       rawResponse: balResult.rawResponse,
       error: balResult.error,
     });
@@ -2468,8 +2558,8 @@ app.get("/api/admin/providers/:providerId/balance", requireAdmin, async (req, re
 app.post("/api/admin/providers/failover", requireAdmin, async (req, res) => {
   const {
     serviceCode = "NIN_VERIFICATION",
-    primaryProviderId = "prov_prembly",
-    secondaryProviderId = "prov_verifyme",
+    primaryProviderId = "prov_lumiid",
+    secondaryProviderId = "prov_identro",
     triggerNow = false,
     reason = "Manual Administrative Failover Trigger",
   } = req.body;

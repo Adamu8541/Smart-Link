@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { createPortal } from "react-dom";
 import { X, Download, Printer, ShieldCheck, FileText, CheckCircle2, QrCode, CreditCard, Mail, Send, Check } from "lucide-react";
 import { StandardizedVerificationResult } from "../../types/verification";
 import { EmailSlipService } from "../../services/emailSlipService";
@@ -97,9 +98,9 @@ export const VerificationReceipt: React.FC<VerificationReceiptProps> = ({
     document.body.removeChild(element);
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#111827]/60 backdrop-blur-xs animate-fade-in print:p-0 print:bg-white print:static">
-      <div className="w-full max-w-lg bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-3xl p-6 shadow-2xl space-y-6 relative overflow-hidden print:shadow-none print:border-none print:max-w-none">
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-4 bg-[#111827]/60 backdrop-blur-xs animate-fade-in overflow-y-auto print:p-0 print:bg-white print:static">
+      <div className="w-full max-w-lg bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-3xl p-6 shadow-2xl space-y-6 relative overflow-hidden my-auto print:shadow-none print:border-none print:max-w-none">
         {/* Close Button - Hidden in Print */}
         <button
           type="button"
@@ -263,6 +264,7 @@ export const VerificationReceipt: React.FC<VerificationReceiptProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

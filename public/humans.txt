@@ -1,10 +1,17 @@
+/* LEGAL ENTITY */
+  Registered Name: Smart Link Computer Business
+  CAC Registration Number: RC 9347502
+  Trade Names: SmartLink NG / Smart Link Nigeria
+  Domain: https://smartlinkng.com.ng
+  Security & Compliance: https://smartlinkng.com.ng/compliance
+
 /* TEAM */
-  Founder & Developer: Smart Link NG Technology Team
-  Contact: Smartlinkcomputerbusiness@gmail.com / support@smartlinkng.com.ng
+  Operator: SmartLink NG Technology Team
+  Support: support@smartlinkng.com.ng
+  Compliance / DPO: Smartlinkcomputerbusiness@gmail.com
   Twitter: @smartlinkng
   Location: Abuja & Lagos, Nigeria
 
 /* SITE */
-  Standards: HTML5, CSS3, ES2023, JSON-LD Schema.org, OpenGraph, Twitter Cards, llms.txt standard
-  Software: React, TypeScript, Tailwind CSS, Vite, Express
-  APIs: RESTful JSON APIs (NIN, BVN, VTU, Electricity, CAC)
+  Standards: HTML5, JSON-LD Schema.org, OpenGraph, OpenAPI 3.0.3, MCP, ARD, llms.txt, RFC 9116 security.txt
+  APIs: https://smartlinkng.com.ng/openapi.json | https://smartlinkng.com.ng/api-docs

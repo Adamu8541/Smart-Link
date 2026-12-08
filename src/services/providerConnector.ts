@@ -10,7 +10,6 @@
 import { AspfiyAdapter, ProviderAdapter, PaymentProviderConfig } from "./providers/aspfiyAdapter";
 import { LumiIDAdapter } from "./providers/lumiidAdapter";
 import { IdentroAdapter } from "./providers/identroAdapter";
-import { VTpassAdapter } from "./providers/vtpassAdapter";
 import { BigisubAdapter } from "./providers/bigisubAdapter";
 import { ClubKonnectAdapter } from "./providers/clubkonnectAdapter";
 
@@ -20,8 +19,6 @@ const registeredAdapters: Record<string, ProviderAdapter> = {
   prov_lumiid: new LumiIDAdapter(),
   identro: new IdentroAdapter(),
   prov_identro: new IdentroAdapter(),
-  vtpass: new VTpassAdapter(),
-  prov_vtpass: new VTpassAdapter(),
   bigisub: new BigisubAdapter(),
   prov_bigisub: new BigisubAdapter(),
   clubkonnect: new ClubKonnectAdapter(),
@@ -124,4 +121,4 @@ export function getAdapterById(providerIdOrName?: string): ProviderAdapter | nul
   return getAdapterForProvider({ name: providerIdOrName, id: providerIdOrName }) || registeredAdapters["aspfiy"] || null;
 }
 
-export { type ProviderAdapter, type PaymentProviderConfig, AspfiyAdapter, LumiIDAdapter, IdentroAdapter, VTpassAdapter, BigisubAdapter, ClubKonnectAdapter };
+export { type ProviderAdapter, type PaymentProviderConfig, AspfiyAdapter, LumiIDAdapter, IdentroAdapter, BigisubAdapter, ClubKonnectAdapter };

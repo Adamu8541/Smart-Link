@@ -76,6 +76,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
   const [provider, setProvider] = useState("SmartLink Portal Direct");
   const [costPrice, setCostPrice] = useState<number | string>(0);
   const [sellingFee, setSellingFee] = useState<number | string>(0);
+  const [apiPrice, setApiPrice] = useState<number | string>(0);
   const [serviceCharge, setServiceCharge] = useState<number | string>(0);
   const [commissionRate, setCommissionRate] = useState<number | string>(10);
   const [isActive, setIsActive] = useState(true);
@@ -216,6 +217,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
     setProvider("SmartLink Portal Direct");
     setCostPrice(0);
     setSellingFee(0);
+    setApiPrice(0);
     setServiceCharge(0);
     setCommissionRate(10);
     setIsActive(true);
@@ -237,6 +239,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
     setProvider(service.provider || "SmartLink Portal Direct");
     setCostPrice(service.costPrice ?? 0);
     setSellingFee(service.sellingFee ?? 0);
+    setApiPrice(service.apiPrice ?? service.sellingFee ?? 0);
     setServiceCharge(service.serviceCharge ?? 0);
     setCommissionRate(service.commissionRate ?? 10);
     setIsActive(service.isActive ?? true);
@@ -266,6 +269,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
         provider,
         costPrice: Number(costPrice),
         sellingFee: Number(sellingFee),
+        apiPrice: Number(apiPrice),
         serviceCharge: Number(serviceCharge),
         commissionRate: Number(commissionRate),
         isActive,
@@ -365,6 +369,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
     setPricingService(service);
     setCostPrice(service.costPrice ?? 0);
     setSellingFee(service.sellingFee ?? 0);
+    setApiPrice(service.apiPrice ?? service.sellingFee ?? 0);
     setServiceCharge(service.serviceCharge ?? 0);
     setCommissionRate(service.commissionRate ?? 10);
     setIsPricingModalOpen(true);
@@ -389,6 +394,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
           adminUid,
           costPrice: Number(costPrice),
           sellingFee: Number(sellingFee),
+          apiPrice: Number(apiPrice),
           serviceCharge: Number(serviceCharge),
           commissionRate: Number(commissionRate),
         }),
@@ -812,7 +818,8 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
                 <th className="py-4 px-4">Category</th>
                 <th className="py-4 px-4">Provider API</th>
                 <th className="py-4 px-4 text-right">Cost Price</th>
-                <th className="py-4 px-4 text-right">Selling Fee</th>
+                <th className="py-4 px-4 text-right">Normal Price</th>
+                <th className="py-4 px-4 text-right text-indigo-700">API Price</th>
                 <th className="py-4 px-4 text-right">Service Charge</th>
                 <th className="py-4 px-4 text-center">Commission</th>
                 <th className="py-4 px-4 text-center">Status</th>
@@ -822,14 +829,14 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
             <tbody className="divide-y divide-[#E5E7EB] text-xs">
               {loading ? (
                 <tr>
-                  <td colSpan={10} className="py-12 text-center text-[#6B7280]">
+                  <td colSpan={11} className="py-12 text-center text-[#6B7280]">
                     <RefreshCw className="h-6 w-6 animate-spin mx-auto text-[#0F2D5C] mb-2" />
                     <span>Loading Services Catalog...</span>
                   </td>
                 </tr>
               ) : services.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-12 text-center text-[#6B7280]">
+                  <td colSpan={11} className="py-12 text-center text-[#6B7280]">
                     No services found matching filters.
                   </td>
                 </tr>
@@ -892,9 +899,14 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
                       ₦{(s.costPrice || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                     </td>
 
-                    {/* Selling Fee */}
+                    {/* Selling Fee (Normal Price) */}
                     <td className="py-3 px-4 text-right font-mono font-bold text-[#111827]">
                       ₦{(s.sellingFee || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    </td>
+
+                    {/* Independent API Price */}
+                    <td className="py-3 px-4 text-right font-mono font-bold text-indigo-700">
+                      ₦{(s.apiPrice ?? s.sellingFee ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                     </td>
 
                     {/* Service Charge */}
@@ -1032,7 +1044,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
                     type="text"
                     value={provider}
                     onChange={(e) => setProvider(e.target.value)}
-                    placeholder="e.g. Prembly NIN API"
+                    placeholder="e.g. Identro NIN API"
                     className="w-full bg-[#F9FAFB] border border-[#E5E7EB] rounded-xl px-3 py-2 text-[#111827] focus:outline-none focus:border-[#0F2D5C] focus:bg-white"
                   />
                 </div>
@@ -1054,7 +1066,7 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
                 <span className="text-[11px] font-bold text-[#111827] uppercase tracking-wider block">
                   Pricing, Fees & Commission Configuration
                 </span>
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
                   <div>
                     <label className="block text-[#6B7280] text-[10px] mb-1">Cost Price (₦)</label>
                     <input
@@ -1066,13 +1078,23 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
                     />
                   </div>
                   <div>
-                    <label className="block text-[#6B7280] text-[10px] mb-1">Selling Fee (₦)</label>
+                    <label className="block text-[#6B7280] text-[10px] mb-1">Normal Price (₦)</label>
                     <input
                       type="number"
                       step="0.01"
                       value={sellingFee}
                       onChange={(e) => setSellingFee(e.target.value)}
                       className="w-full bg-white border border-[#E5E7EB] rounded-xl px-2.5 py-1.5 text-[#0F2D5C] font-mono font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-indigo-700 text-[10px] mb-1 font-semibold">API Price (₦)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={apiPrice}
+                      onChange={(e) => setApiPrice(e.target.value)}
+                      className="w-full bg-indigo-50/50 border border-indigo-200 rounded-xl px-2.5 py-1.5 text-indigo-800 font-mono font-bold"
                     />
                   </div>
                   <div>
@@ -1174,15 +1196,28 @@ export function AdminServicesView({ session, onNavigate, initialTab = "services"
                 />
               </div>
 
-              <div>
-                <label className="block text-[#6B7280] mb-1 font-medium">Selling Fee (₦)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={sellingFee}
-                  onChange={(e) => setSellingFee(e.target.value)}
-                  className="w-full bg-[#F9FAFB] border border-[#E5E7EB] rounded-xl px-3 py-2 text-[#0F2D5C] font-mono font-bold focus:bg-white"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#6B7280] mb-1 font-medium">Normal Selling Price (₦)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={sellingFee}
+                    onChange={(e) => setSellingFee(e.target.value)}
+                    className="w-full bg-[#F9FAFB] border border-[#E5E7EB] rounded-xl px-3 py-2 text-[#0F2D5C] font-mono font-bold focus:bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-indigo-700 mb-1 font-semibold">Developer API Price (₦)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={apiPrice}
+                    onChange={(e) => setApiPrice(e.target.value)}
+                    className="w-full bg-indigo-50/50 border border-indigo-200 rounded-xl px-3 py-2 text-indigo-800 font-mono font-bold focus:bg-white"
+                  />
+                </div>
               </div>
 
               <div>

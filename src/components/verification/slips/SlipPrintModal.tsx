@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { FaviconLoader } from "../../ui/FaviconLoader";
 import {
   X,
@@ -467,7 +468,7 @@ export const SlipPrintModal: React.FC<SlipPrintModalProps> = ({
       if (res.success) {
         setEmailStatus({
           type: "success",
-          message: res.message || `Official verification certificate successfully dispatched to ${res.recipientEmails?.join(", ") || effectiveRegisteredEmail}.`,
+          message: res.message || `Verification slip successfully sent to ${res.recipientEmails?.join(", ") || effectiveRegisteredEmail}.`,
         });
       } else {
         setEmailStatus({
@@ -524,9 +525,9 @@ export const SlipPrintModal: React.FC<SlipPrintModalProps> = ({
     setTimeout(() => setCopiedSms(false), 2500);
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-[#111827]/80 backdrop-blur-xs animate-fade-in overflow-hidden print:p-0 print:bg-white print:static">
-      <div className="w-full max-w-4xl bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[82dvh] sm:max-h-[86vh] print:max-h-none print:shadow-none print:border-none print:rounded-none">
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-2 sm:p-4 bg-[#111827]/80 backdrop-blur-xs animate-fade-in overflow-y-auto print:p-0 print:bg-white print:static">
+      <div className="w-full max-w-4xl bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[82dvh] sm:max-h-[86vh] my-auto print:max-h-none print:shadow-none print:border-none print:rounded-none">
         {/* Modal Header Controls (Hidden during direct print) */}
         <div className="p-3 sm:p-4 border-b border-[#E5E7EB] dark:border-[#111827] flex flex-wrap items-center justify-between gap-2.5 bg-[#F5F7FA]/80 dark:bg-[#111827]/50 print:hidden shrink-0">
           <div className="flex items-center gap-2.5">
@@ -557,7 +558,7 @@ export const SlipPrintModal: React.FC<SlipPrintModalProps> = ({
                   ? "bg-[#0F2D5C] text-white shadow-md shadow-purple-600/20"
                   : "bg-blue-50 dark:bg-blue-950/50 text-[#0F2D5C] dark:text-blue-300 border border-slate-200 dark:border-slate-700 hover:bg-[#E5E7EB] dark:hover:bg-[#0F2D5C]/40"
               }`}
-              title="Email official verification slip"
+              title="Email verification slip"
             >
               <Mail className="h-3.5 w-3.5" />
               <span>Email Slip</span>
@@ -581,10 +582,10 @@ export const SlipPrintModal: React.FC<SlipPrintModalProps> = ({
               <div>
                 <h4 className="text-sm font-bold text-[#111827] dark:text-white flex items-center gap-2">
                   <Mail className="h-4 w-4 text-[#0F2D5C]" />
-                  <span>Send Official Certificate &amp; Verification Slip</span>
+                  <span>Send Verification Slip to Email</span>
                 </h4>
                 <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                  Sends an official digital verification slip with PDF download links directly to your registered email or customer.
+                  Sends your verification slip as a PDF attachment directly to your registered email or custom recipient.
                 </p>
               </div>
 
@@ -867,6 +868,7 @@ export const SlipPrintModal: React.FC<SlipPrintModalProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

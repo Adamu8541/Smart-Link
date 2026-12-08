@@ -584,8 +584,10 @@ export const AuthPortal: React.FC<AuthPortalProps>= ({
       if (useSupabase) {
         const supaUser = await SupabaseAuthService.getUser();
         if (supaUser && supaUser.email_confirmed_at) {
+          const supaSession = await SupabaseAuthService.getSession();
           const syncResult = await safeFetchJson("/api/auth/sync-supabase-user", {
             method: "POST",
+            headers: supaSession?.access_token ? { Authorization: `Bearer ${supaSession.access_token}` } : undefined,
             body: JSON.stringify({
               id: supaUser.id,
               uid: supaUser.id,
@@ -619,8 +621,10 @@ export const AuthPortal: React.FC<AuthPortalProps>= ({
 
       const currentUserObj = await SupabaseAuthService.getProfile();
       if (currentUserObj) {
+        const supaSession = await SupabaseAuthService.getSession();
         const syncResult = await safeFetchJson("/api/auth/sync-supabase-user", {
           method: "POST",
+          headers: supaSession?.access_token ? { Authorization: `Bearer ${supaSession.access_token}` } : undefined,
           body: JSON.stringify({
             uid: currentUserObj.id,
             email: currentUserObj.email,

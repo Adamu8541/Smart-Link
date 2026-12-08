@@ -1,34 +1,95 @@
 {
   "$schema": "https://modelcontextprotocol.io/schema.json",
   "name": "SmartLink NG Model Context Protocol (MCP)",
-  "version": "1.0.0",
-  "description": "Web Model Context Protocol (WebMCP) and Server MCP tools specification for SmartLink NG - Nigeria's premier identity verification, CAC registration, and utility billing platform.",
+  "version": "2.0.0",
+  "legalEntity": {
+    "registeredName": "Smart Link Computer Business",
+    "cacRegistrationNumber": "RC 9347502",
+    "tradeNames": ["SmartLink NG", "Smart Link Nigeria"],
+    "complianceUrl": "https://smartlinkng.com.ng/compliance",
+    "securityTxt": "https://smartlinkng.com.ng/.well-known/security.txt"
+  },
+  "description": "Public WebMCP and Server MCP tool definitions for SmartLink NG (https://smartlinkng.com.ng), operated by Smart Link Computer Business (CAC RC 9347502). Covers NIN & BVN verification, phone and demographic lookups, slip/CR80 card formatting, CAC/SCUML/TIN verification, Federal High Court affidavits, utility bill payments, VTU airtime & data, exam PINs, custom website design, and live API catalog discovery.",
   "homepage": "https://smartlinkng.com.ng",
   "documentation": "https://smartlinkng.com.ng/llms.txt",
   "knowledge_base": "https://smartlinkng.com.ng/llms-full.txt",
+  "openapi": "https://smartlinkng.com.ng/openapi.json",
   "tools": [
     {
+      "name": "explore_services",
+      "description": "Retrieve the live public service catalog and Naira pricing schedule across identity verification, NIN/BVN slips and plastic cards, CAC & SCUML filings, Federal High Court affidavits, utility bills, telecom data/airtime VTU, exam PINs, custom website creation, and developer APIs on SmartLink NG (GET /api/v1/services).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": ["all", "identity", "bvn", "cac_scuml", "affidavit_government", "bills", "telecom", "education", "ict_website", "api"],
+            "description": "Service category filter"
+          }
+        }
+      }
+    },
+    {
       "name": "verify_identity",
-      "description": "Verify Nigerian National Identity Number (NIN) or Bank Verification Number (BVN) and return verified demographic details with official slip download links.",
+      "description": "Verify Nigerian National Identity Number (NIN), 16-character Virtual NIN (vNIN), or Bank Verification Number (BVN), including NIN/BVN search by phone number, demographic search, retrieval, and printable regular, basic, standard, or premium plastic CR80 ID card slip formatting.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
-            "enum": ["nin", "bvn", "vnin"],
-            "description": "Type of identity record to verify"
+            "enum": ["nin", "vnin", "nin_phone", "nin_demography", "bvn", "bvn_phone", "bvn_retrieval"],
+            "description": "Identity lookup mode"
           },
           "identifier": {
             "type": "string",
-            "description": "11-digit NIN, 11-digit BVN, or 16-character virtual NIN (vNIN)"
+            "description": "11-digit NIN, 16-character vNIN, 11-digit BVN, 11-digit Nigerian phone number, or demographic query parameters"
+          },
+          "slipFormat": {
+            "type": "string",
+            "enum": ["regular", "basic", "standard", "premium", "bvn_slip", "bvn_card"],
+            "description": "Optional printable slip or plastic CR80 ID card output format"
           }
         },
         "required": ["type", "identifier"]
       }
     },
     {
+      "name": "verify_corporate_and_credentials",
+      "description": "Verify Nigerian Corporate Affairs Commission (CAC) registration (RC/BN/IT), FIRS/JTB Tax Identification Number (TIN), 10-digit NUBAN bank account holder, INEC Voter's Card (VIN), FRSC Driver's License, or Nigerian Passport record.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "service": {
+            "type": "string",
+            "enum": ["cac_verify", "tin_verify", "bank_nuban_resolve", "voters_card", "drivers_license", "passport_verify"],
+            "description": "Verification rail"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "RC/BN/IT number, TIN, NUBAN account number, VIN, license number, or passport number"
+          }
+        },
+        "required": ["service", "identifier"]
+      }
+    },
+    {
+      "name": "submit_cac_scuml_or_affidavit_request",
+      "description": "Discover requirements, timelines, and guided portal workflows for CAC Business Name (BN), Private Limited Company (LTD), NGO, Incorporated Trustees, CAC Annual Returns, SCUML registration, Federal High Court e-Affidavits, Police Loss Reports, and Nigerian International Passport bookings.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "serviceType": {
+            "type": "string",
+            "enum": ["cac_business_name", "cac_ltd_company", "cac_ngo", "cac_trustees", "cac_annual_returns", "scuml_registration", "high_court_affidavit", "police_loss_report", "passport_booking"],
+            "description": "Corporate, legal, or government filing type"
+          }
+        },
+        "required": ["serviceType"]
+      }
+    },
+    {
       "name": "verify_electricity_meter",
-      "description": "Validate a Nigerian electricity prepaid or postpaid meter number with the designated distribution company (Disco) before purchase.",
+      "description": "Validate a Nigerian electricity prepaid or postpaid meter number with any of the 12 distribution companies (Discos) before purchasing an STS token.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -52,7 +113,7 @@
     },
     {
       "name": "purchase_electricity_token",
-      "description": "Purchase instant STS 20-digit prepaid electricity meter tokens across all 11 Nigerian Discos with zero surcharge.",
+      "description": "Purchase instant STS 20-digit prepaid electricity meter tokens or settle postpaid bills across Nigerian Discos.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -70,47 +131,48 @@
           },
           "phone": {
             "type": "string",
-            "description": "11-digit recipient phone number to receive token"
+            "description": "11-digit recipient phone number"
           }
         },
         "required": ["disco", "meterNumber", "amount", "phone"]
       }
     },
     {
-      "name": "purchase_data_bundle",
-      "description": "Vending cheap wholesale SME, corporate, and gifting mobile data bundles for MTN, Airtel, Glo, and 9mobile in Nigeria.",
+      "name": "purchase_telecom_or_bills",
+      "description": "Purchase airtime VTU, wholesale SME/corporate data bundles (MTN, Airtel, Glo, 9mobile), Cable TV renewals (DStv, GOtv, StarTimes, Showmax), State Water Board bills, or WAEC/NECO/JAMB/NABTEB exam checker PINs.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "network": {
+          "service": {
             "type": "string",
-            "enum": ["mtn", "airtel", "glo", "9mobile"],
-            "description": "Mobile telecommunication network"
+            "enum": ["airtime_vtu", "data_bundle", "cable_tv", "water_bill", "exam_pin"],
+            "description": "Utility or telecom product type"
           },
-          "planId": {
+          "provider": {
             "type": "string",
-            "description": "Bundle identifier (e.g., mtn-sme-1gb, glo-data-2gb)"
+            "description": "Network, cable operator, or examination board (e.g. mtn, airtel, glo, 9mobile, dstv, gotv, startimes, waec, neco, jamb, nabteb)"
           },
-          "phone": {
+          "target": {
             "type": "string",
-            "description": "11-digit Nigerian recipient mobile number"
+            "description": "Phone number, smartcard/IUC number, or candidate profile code"
           }
         },
-        "required": ["network", "planId", "phone"]
+        "required": ["service", "provider", "target"]
       }
     },
     {
-      "name": "explore_services",
-      "description": "Retrieve the comprehensive list and pricing of all 25+ digital identity, compliance filing, and utility payment services available on SmartLink NG.",
+      "name": "request_custom_website_or_portal",
+      "description": "Request custom website creation and design, bill payment and VTU portals, school management systems, e-commerce websites, or mobile apps built by SmartLink NG.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "category": {
+          "projectType": {
             "type": "string",
-            "enum": ["all", "verification", "bills", "corporate", "api"],
-            "description": "Service category filter"
+            "enum": ["bill_payment_vtu_portal", "corporate_business_website", "school_management_portal", "ecommerce_store", "custom_web_saas", "mobile_app"],
+            "description": "Requested web or application category"
           }
-        }
+        },
+        "required": ["projectType"]
       }
     }
   ]

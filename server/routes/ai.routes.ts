@@ -36,6 +36,11 @@ const router = express.Router();
 const app = router;
 
 app.post("/api/ai/chat", async (req, res) => {
+  const authCheck = await verifyUserOrAdminSession(req, "", readDB());
+  if (!authCheck.authorized) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required to use AI Assistant." });
+  }
+
   const { message, history } = req.body;
   const ai = getAI();
 
@@ -65,7 +70,7 @@ app.post("/api/ai/chat", async (req, res) => {
         Always reference the SmartLink website sections and portal features when providing guidance:
         1. E-government & KYC Identity (NIN Enrollment, NIN Slip printing, BVN Linking, NIMC, biometric validation - accessible directly from the Identity Verification section).
         2. CAC Corporate Business Filing (Business registration, NGO/Church incorporation, SCUML - accessible in the CAC Services portal).
-        3. Scratch Cards (JAMB, WAEC, NECO tokens) & FinTech VTU systems (Airtime, Data, Electricity, Cable TV - accessible in the Bills & VTU Payment section).
+        3. Scratch Cards (JAMB, WAEC, NECO tokens) & FinTech VTU systems (Data, Electricity, Cable TV - accessible in the Bills & VTU Payment section).
         4. Wallet & Instant Funding (Automated dedicated virtual accounts, Monnify, Flutterwave, Paystack transfers - accessible in the Wallet section).
         5. Advanced ICT training, networking, Cybersecurity, and cloud migration (accessible under ICT Training & Solutions).
         6. Multi-vendor digital services marketplace.
@@ -110,6 +115,11 @@ app.post("/api/ai/chat", async (req, res) => {
 
 // AI Advisor Tool
 app.post("/api/ai/advisor", async (req, res) => {
+  const authCheck = await verifyUserOrAdminSession(req, "", readDB());
+  if (!authCheck.authorized) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required to use AI Advisor." });
+  }
+
   const { businessType, location, budget, query } = req.body;
   const ai = getAI();
 
@@ -149,6 +159,11 @@ app.post("/api/ai/advisor", async (req, res) => {
 
 // AI Document OCR Analyzer
 app.post("/api/ai/ocr", async (req, res) => {
+  const authCheck = await verifyUserOrAdminSession(req, "", readDB());
+  if (!authCheck.authorized) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required to use AI OCR." });
+  }
+
   const { base64Data, mimeType, docType } = req.body;
   const ai = getAI();
 
@@ -214,11 +229,27 @@ app.post("/api/ai/ocr", async (req, res) => {
 
 // AI Quote & Invoice Generator
 app.post("/api/ai/generator", async (req, res) => {
-  const { type, clientName, clientEmail, items, notes } = req.body;
-  const ai = getAI();
+  const authCheck = await verifyUserOrAdminSession(req, "", readDB());
+  if (!authCheck.authorized) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required to use AI Generator." });
+  }
 
+  const { type, clientName, clientEmail, items, notes } = req.body;
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: "items must be a non-empty array." });
+  }
+  const normalizedItems = items.map((it: any) => ({
+    ...it,
+    qty: Number(it?.qty),
+    unitPrice: Number(it?.unitPrice),
+  }));
+  if (normalizedItems.some((it) => !Number.isFinite(it.qty) || it.qty <= 0 || !Number.isFinite(it.unitPrice) || it.unitPrice < 0)) {
+    return res.status(400).json({ error: "Each item must have valid positive qty and non-negative unitPrice." });
+  }
+
+  const ai = getAI();
   const id = (type === "QUOTE" ? "QT-" : "INV-") + Math.floor(1000 + Math.random() * 9000);
-  const subtotal = items.reduce((sum: number, it: any) => sum + (it.qty * it.unitPrice), 0);
+  const subtotal = normalizedItems.reduce((sum: number, it: any) => sum + (it.qty * it.unitPrice), 0);
   const vat = Math.round(subtotal * 0.075 * 100) / 100; // 7.5% Nigerian VAT
   const total = subtotal + vat;
 

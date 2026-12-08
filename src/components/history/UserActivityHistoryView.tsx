@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import {
   History,
   Activity,
@@ -58,7 +59,6 @@ export function sanitizeUserDescription(text: string | null | undefined): string
   str = str.replace(/flutterwave/gi, "SmartLink Pay");
   str = str.replace(/vpay/gi, "SmartLink Account");
   str = str.replace(/subandgain/gi, "SmartLink Telecom");
-  str = str.replace(/vtpass/gi, "SmartLink Bills");
   str = str.replace(/shago/gi, "SmartLink Utility");
 
   const lower = str.toLowerCase();
@@ -446,7 +446,7 @@ export const UserActivityHistoryView: React.FC<UserActivityHistoryViewProps> = (
                 {vtuServicesList.length}
               </div>
               <div className={`text-[10px] mt-0.5 ${selectedCategory === "SERVICES" ? "text-blue-100" : "text-slate-500"}`}>
-                Airtime &amp; Data
+                Data &amp; Utility Bills
               </div>
             </button>
           </div>
@@ -844,11 +844,12 @@ export const UserActivityHistoryView: React.FC<UserActivityHistoryViewProps> = (
       </div>
 
       {/* FULL ACTIVITY HISTORY MODAL (SHOWS ALL RECORDS UPON CLICK) */}
-      {showAllModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-xs animate-fadeIn overflow-y-auto"
-          onClick={() => setShowAllModal(false)}
-        >
+      {showAllModal &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
+            onClick={() => setShowAllModal(false)}
+          >
           <div
             className="bg-white dark:bg-slate-900 w-full max-w-4xl max-h-[90vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800 animate-scaleIn text-left my-auto"
             onClick={(e) => e.stopPropagation()}
@@ -959,7 +960,8 @@ export const UserActivityHistoryView: React.FC<UserActivityHistoryViewProps> = (
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

@@ -6,6 +6,7 @@ import nodemailer from "nodemailer";
 import { readDB, writeDB, initializeDB, DB_DIR, DB_FILE, UPLOADS_DIR, SUPER_ADMIN_EMAIL, SUPER_ADMIN_PASSWORD, hashPassword, safeCompareHash, generateSalt, isMaskedValue } from "../db";
 import { verifyUserOrAdminSession, requireAdmin } from "../middleware/auth";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
+import { safeTimingCompare, secureRandomId, validateExternalUrlSafe } from "../services/securityUtils";
 import { getAI } from "../services/ai";
 import {
   DEFAULT_SERVICES_CATALOG,
@@ -72,7 +73,7 @@ function recordUnmatchedWebhookAttempt(db: any, params: {
   const ref = params.reference || payload.paymentReference || payload.reference || payload.orderNo || eventData.paymentReference || eventData.transactionReference || `UNAUTH_${Date.now()}`;
   const amt = params.amount || payload.amount || payload.amountPaid || eventData.amountPaid || eventData.amount || 0;
 
-  const recId = `rec_unauth_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+  const recId = secureRandomId("rec_unauth_", 6);
 
   const verificationResult = {
     verified: false,
@@ -202,20 +203,24 @@ app.post(
       account: eventData.account?.account_number || eventData.account_number || body.accountNumber,
     });
 
-    // 1. Detect Aspfiy dashboard test, ping, handshake, or health-check events
+    // 1. Detect Aspfiy dashboard test, ping, handshake, or health-check events (no amount/account transfer)
+    const parsedIncomingAmount = Number(eventData.amount || body.amount || 0);
     const isTestOrPing =
-      body.test === true ||
-      body.is_test === true ||
-      body.ping === true ||
-      eventName === "test" ||
-      eventName === "ping" ||
-      eventName === "pong" ||
-      eventName === "handshake" ||
-      eventName === "test_notification" ||
-      eventName === "webhook_test" ||
-      eventName === "verification" ||
-      Object.keys(body).length === 0 ||
-      (rawRef.toLowerCase().startsWith("test") && (!eventData.amount || eventData.amount === 0));
+      parsedIncomingAmount <= 0 &&
+      (
+        body.test === true ||
+        body.is_test === true ||
+        body.ping === true ||
+        eventName === "test" ||
+        eventName === "ping" ||
+        eventName === "pong" ||
+        eventName === "handshake" ||
+        eventName === "test_notification" ||
+        eventName === "webhook_test" ||
+        eventName === "verification" ||
+        Object.keys(body).length === 0 ||
+        rawRef.toLowerCase().startsWith("test")
+      );
 
     if (isTestOrPing) {
       console.log(`[Webhook] Handled Aspfiy test/ping event on ${req.originalUrl || req.url}`);
@@ -231,22 +236,63 @@ app.post(
       });
     }
 
-    // 2. Validate Provider & Webhook Signature with Active Fallback
+    // 2. Validate Provider & Webhook Signature (FAIL CLOSED — never credit on missing/invalid signature)
+    const webhookEventId = secureRandomId("whk_", 8);
+    const canonicalEventId = rawRef ? `ref_${rawRef}_${webhookEventId}` : webhookEventId;
+
     const sigResult = verifyPortalWebhookSignature(req, db);
     if (!sigResult.isValid) {
-      console.warn(`[Webhook] Signature notice on ${req.originalUrl || req.url}: ${sigResult.reason}. Initiating authoritative Turso pipeline...`);
+      console.warn(`[Webhook] REJECTED unauthorized webhook on ${req.originalUrl || req.url}: ${sigResult.reason}`);
+      recordUnmatchedWebhookAttempt(db, {
+        provider: "ASPFIY",
+        reason: sigResult.reason || "Invalid or missing webhook signature",
+        payload: body,
+        reference: rawRef,
+        amount: parsedIncomingAmount,
+      });
+      try {
+        await WebhookRepository.recordEvent({
+          id: webhookEventId,
+          event_id: canonicalEventId,
+          provider: "ASPFIY",
+          event_type: eventName || "unknown",
+          reference: rawRef || null,
+          signature:
+            (req.headers["x-wiaxy-signature"] as string) ||
+            (req.headers["x-aspfiy-signature"] as string) ||
+            (req.headers["x-signature"] as string) ||
+            null,
+          signature_valid: 0,
+          status: "FAILED",
+          payload: body,
+          ip_address: req.ip || null,
+          processed_at: null,
+          processing_error: sigResult.reason || "Invalid webhook signature",
+        });
+      } catch {}
+      try {
+        writeDB(db);
+      } catch {}
+      return res.status(401).json({
+        status: "FAILED",
+        success: false,
+        error: sigResult.reason || "Invalid webhook signature.",
+      });
     }
 
-    // 3. DIRECT TURSO WEBHOOK STAGING: Record raw event in Turso SQL webhook_events table immediately
-    const webhookEventId = `whk_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    // 3. DIRECT TURSO WEBHOOK STAGING: Record raw verified event in Turso SQL webhook_events table immediately
     try {
       await WebhookRepository.recordEvent({
         id: webhookEventId,
-        event_id: rawRef ? `ref_${rawRef}_${Date.now()}` : webhookEventId,
+        event_id: canonicalEventId,
         provider: "ASPFIY",
         event_type: eventName || "charge.success",
         reference: rawRef || null,
-        signature: (req.headers["x-aspfiy-signature"] as string) || (req.headers["x-signature"] as string) || null,
+        signature:
+          (req.headers["x-wiaxy-signature"] as string) ||
+          (req.headers["x-aspfiy-signature"] as string) ||
+          (req.headers["x-signature"] as string) ||
+          null,
         signature_valid: 1,
         status: "PENDING",
         payload: body,
@@ -258,7 +304,7 @@ app.post(
       console.warn(`[Webhook] Turso webhook_events staging note:`, whErr);
     }
 
-    // 4. DIRECT TURSO-NATIVE PIPELINE: Directly resolve virtual account and credit Turso SQL
+    // 4. DIRECT TURSO-NATIVE PIPELINE: Only fast-path verified success events with a real unique reference
     const rawAccountNum = String(
       eventData.account?.account_number ||
       eventData.account_number ||
@@ -268,8 +314,25 @@ app.post(
     ).replace(/\D/g, "");
 
     const parsedAmount = Number(eventData.amount || body.amount || 0);
+    const rawPayStatus = String(
+      eventData.status || body.status || eventData.paymentStatus || body.paymentStatus || eventName || "SUCCESS"
+    ).toUpperCase();
+    const isRejectedOrReversedStatus = ["FAIL", "REVERS", "REFUND", "CANCEL", "DISPUTE", "CHARGEBACK", "EXPIRE"].some(
+      (kw) => rawPayStatus.includes(kw)
+    );
+    const uniqueTxRef =
+      (rawRef && !rawRef.startsWith("SL-") ? rawRef : "") ||
+      String(
+        eventData.processorReference ||
+          eventData.session_id ||
+          eventData.sessionId ||
+          eventData.transaction_id ||
+          eventData.aspfiy_ref ||
+          body.aspfiy_ref ||
+          ""
+      ).trim();
 
-    if (rawAccountNum && parsedAmount > 0) {
+    if (rawAccountNum && !isNaN(parsedAmount) && parsedAmount > 0 && !isRejectedOrReversedStatus && uniqueTxRef) {
       try {
         const cleanPadded = rawAccountNum.length === 9 ? `0${rawAccountNum}` : rawAccountNum;
         const tursoVa =
@@ -279,28 +342,52 @@ app.post(
         if (tursoVa && tursoVa.user_id) {
           const tursoUser = await UserRepository.findByUid(tursoVa.user_id);
           if (tursoUser) {
+            // Check local and Turso duplicate guards first
+            const existingTx = await TransactionRepository.findByReference(uniqueTxRef).catch(() => null);
+            const alreadyProcessed =
+              existingTx ||
+              (Array.isArray(db.processed_payment_references) && db.processed_payment_references.includes(uniqueTxRef)) ||
+              (Array.isArray(db.processed_provider_tx_ids) && db.processed_provider_tx_ids.includes(uniqueTxRef));
+
+            if (alreadyProcessed) {
+              await WebhookRepository.updateStatus(canonicalEventId, "DUPLICATE").catch(() => {});
+              return res.status(200).json({
+                status: "SUCCESS",
+                success: true,
+                isDuplicate: true,
+                responseCode: "0",
+                responseMessage: "Payment reference already processed.",
+                reference: uniqueTxRef,
+              });
+            }
+
             console.log(`[Webhook] Direct Turso match found for user: ${tursoVa.user_id} (${tursoUser.email}). Executing atomic Turso SQL credit...`);
 
             const creditRes = await AtomicWalletOperations.creditWalletAtomic({
               userId: tursoVa.user_id,
               amount: parsedAmount,
-              reference: rawRef || `DEP_${tursoVa.user_id.slice(-6)}_${Date.now()}`,
-              idempotencyKey: rawRef || `DEP_${tursoVa.user_id.slice(-6)}_${Date.now()}`,
+              reference: uniqueTxRef,
+              idempotencyKey: uniqueTxRef,
               serviceName: "Automated Virtual Account Top-Up (Direct Turso)",
               provider: "Aspfiy Payment Portal",
               description: `Direct bank transfer deposit of ₦${parsedAmount.toLocaleString()} credited to wallet via Turso`,
               fee: 0,
               metadata: {
                 accountNumber: cleanPadded,
-                reference: rawRef,
+                reference: uniqueTxRef,
                 webhookEventId,
               },
             });
 
+            if (!db.processed_payment_references) db.processed_payment_references = [];
+            if (!db.processed_provider_tx_ids) db.processed_provider_tx_ids = [];
+            db.processed_payment_references.push(uniqueTxRef);
+            db.processed_provider_tx_ids.push(uniqueTxRef);
+
             console.log(`[Webhook] Direct Turso SQL credit SUCCESS: credited ₦${parsedAmount} to ${tursoUser.email}. New Turso balance: ₦${creditRes.newBalance}`);
 
             // Mark webhook event as PROCESSED in Turso
-            await WebhookRepository.updateStatus(rawRef ? `ref_${rawRef}_${Date.now()}` : webhookEventId, "PROCESSED").catch(() => {});
+            await WebhookRepository.updateStatus(canonicalEventId, "PROCESSED").catch(() => {});
 
             // Send real-time in-app notification
             try {
@@ -336,12 +423,24 @@ app.post(
               responseMessage: `Payment of ₦${parsedAmount.toLocaleString()} successfully credited directly to Turso wallet.`,
               walletBalance: creditRes.newBalance,
               userId: tursoVa.user_id,
-              reference: rawRef,
+              reference: uniqueTxRef,
             });
           }
         }
       } catch (tursoDirectErr: any) {
-        console.warn(`[Webhook] Direct Turso credit note, falling back to comprehensive reconciliation engine:`, tursoDirectErr?.message);
+        const msg = String(tursoDirectErr?.message || "");
+        if (msg.toLowerCase().includes("duplicate") || msg.toLowerCase().includes("unique constraint")) {
+          await WebhookRepository.updateStatus(canonicalEventId, "DUPLICATE").catch(() => {});
+          return res.status(200).json({
+            status: "SUCCESS",
+            success: true,
+            isDuplicate: true,
+            responseCode: "0",
+            responseMessage: "Payment already processed.",
+            reference: uniqueTxRef,
+          });
+        }
+        console.warn(`[Webhook] Direct Turso credit note, falling back to comprehensive reconciliation engine:`, msg);
       }
     }
 
@@ -359,7 +458,7 @@ app.post(
           `UPDATE wallets SET balance = ?, updated_at = ? WHERE user_id = ? OR wallet_id = ?;`,
           [result.walletBalance, new Date().toISOString(), result.userId, `wal_${result.userId}`]
         ).catch(() => {});
-        await WebhookRepository.updateStatus(rawRef ? `ref_${rawRef}_${Date.now()}` : webhookEventId, "PROCESSED").catch(() => {});
+        await WebhookRepository.updateStatus(canonicalEventId, "PROCESSED").catch(() => {});
       } catch {}
     }
 
@@ -436,8 +535,20 @@ app.post("/api/admin/unmatched-payments/reconcile", requireAdmin, async (req, re
   const paymentRef = record.paymentReference || record.id;
   const providerTxId = record.providerTransactionId;
 
-  // Duplicate protections removed: allow credit operation even if record was previously processed
-  console.log(`[AdminReconciliation] Reconciling payment ${paymentRef} (Duplicate protections removed - proceeding with wallet credit).`);
+  const existingTx = await TransactionRepository.findByReference(paymentRef).catch(() => null);
+  const isDuplicateRef =
+    record.status === "CREDITED" ||
+    db.processed_payment_references.includes(paymentRef) ||
+    (providerTxId && db.processed_provider_tx_ids.includes(providerTxId)) ||
+    Boolean(existingTx);
+
+  if (isDuplicateRef) {
+    return res.status(409).json({
+      success: false,
+      code: "DUPLICATE_PAYMENT",
+      message: `Payment '${paymentRef}' has already been reconciled and credited.`,
+    });
+  }
 
   // Locate target user
   let targetUser = (db.users || []).find((u: any) => u.uid === targetUserId || u.id === targetUserId || (u.email && u.email.toLowerCase() === targetUserId.toLowerCase()));
@@ -521,8 +632,15 @@ app.post("/api/admin/unmatched-payments/reconcile", requireAdmin, async (req, re
   }
 });
 
-// Standalone Payment Verification & Reconciliation Trigger Endpoint
-app.post(["/api/reconciliation/verify", "/api/reconciliation/verify/"], async (req, res) => {
+// Standalone Payment Verification & Reconciliation Trigger Endpoint (Admin or Internal Secret Only)
+app.post(["/api/reconciliation/verify", "/api/reconciliation/verify/"], async (req, res, next) => {
+  const internalHeader = String(req.headers["x-internal-secret"] || "");
+  const envInternalSecret = String(process.env.INTERNAL_API_SECRET || "");
+  if (envInternalSecret && internalHeader && safeTimingCompare(internalHeader, envInternalSecret)) {
+    return next();
+  }
+  return requireAdmin(req, res, next);
+}, async (req, res) => {
   const db = readDB();
   const payload = req.body?.payload || req.body || {};
   const result = await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(db, {
@@ -534,9 +652,8 @@ app.post(["/api/reconciliation/verify", "/api/reconciliation/verify/"], async (r
     expectedReference: req.body?.expectedReference,
   });
   writeDB(db);
-  // Always return HTTP 200 so Aspfiy or external callers do not get 400 Bad Request
-  res.status(200).json({
-    status: result.success ? "SUCCESS" : "ACKNOWLEDGED",
+  res.status(result.success ? 200 : 400).json({
+    status: result.success ? "SUCCESS" : "FAILED",
     ...result,
   });
 });
@@ -577,16 +694,18 @@ app.post("/api/admin/webhooks", requireAdmin, async (req, res) => {
     return res.status(400).json({ success: false, message: "Webhook Name, Event Type, and Webhook URL are required." });
   }
 
-  try {
-    new URL(url.trim());
-  } catch (e) {
-    return res.status(400).json({ success: false, message: "Invalid Webhook URL format. Must start with http:// or https://" });
+  const urlSafety = await validateExternalUrlSafe(url.trim(), { allowHttp: true });
+  if (!urlSafety.safe) {
+    return res.status(400).json({
+      success: false,
+      message: urlSafety.reason || "Invalid or unsafe Webhook URL target.",
+    });
   }
 
   if (!db.webhooks) db.webhooks = [];
 
   const newWebhook = {
-    id: "wh_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+    id: secureRandomId("wh_", 6),
     name: name.trim(),
     provider: provider ? provider.trim() : "All Providers",
     eventType: eventType.trim(),
@@ -649,10 +768,9 @@ app.put("/api/admin/webhooks/:id", requireAdmin, async (req, res) => {
     return res.status(400).json({ success: false, message: "Webhook Name, Event Type, and Webhook URL are required." });
   }
 
-  try {
-    new URL(url.trim());
-  } catch (e) {
-    return res.status(400).json({ success: false, message: "Invalid Webhook URL format." });
+  const editUrlSafety = await validateExternalUrlSafe(url.trim(), { allowHttp: true });
+  if (!editUrlSafety.safe) {
+    return res.status(400).json({ success: false, message: editUrlSafety.reason || "Invalid or unsafe Webhook URL target." });
   }
 
   db.webhooks[idx] = {
@@ -792,13 +910,9 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
 
   const webhook = db.webhooks[idx];
 
-  // Validate URL structure
-  try {
-    const parsedUrl = new URL(webhook.url);
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new Error("Protocol must be HTTP or HTTPS");
-    }
-  } catch (err: any) {
+  // Validate URL structure & guard against SSRF
+  const webhookUrlCheck = await validateExternalUrlSafe(webhook.url, { allowHttp: true });
+  if (!webhookUrlCheck.safe) {
     const responseTimeMs = Date.now() - startTime;
     db.webhooks[idx].lastTestedAt = new Date().toISOString();
     db.webhooks[idx].lastResult = "Invalid URL";
@@ -806,7 +920,7 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
 
     if (!db.webhookLogs) db.webhookLogs = [];
     db.webhookLogs.unshift({
-      id: "whlog_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+      id: secureRandomId("whlog_", 6),
       webhookId: webhook.id,
       webhookName: webhook.name,
       provider: webhook.provider,
@@ -815,7 +929,7 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
       resultStatus: "Invalid URL",
       statusCode: 0,
       responseTimeMs,
-      responseBody: "Invalid URL format or unsupported protocol.",
+      responseBody: webhookUrlCheck.reason || "Invalid or blocked URL target.",
       testedBy: adminUser.email || adminUid,
       timestamp: new Date().toISOString()
     });
@@ -827,7 +941,7 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
       resultStatus: "Invalid URL",
       statusCode: 0,
       responseTimeMs,
-      responseBody: "Invalid URL format or unsupported protocol.",
+      responseBody: webhookUrlCheck.reason || "Invalid or blocked URL target.",
       webhooks: db.webhooks,
       webhookLogs: db.webhookLogs
     });
@@ -875,14 +989,15 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
     const fetchOptions: any = {
       method,
       headers,
-      signal: controller.signal
+      signal: controller.signal,
+      redirect: "manual",
     };
 
     if (method !== "GET") {
       fetchOptions.body = JSON.stringify(simulatedPayload);
     }
 
-    const resObj = await fetch(webhook.url, fetchOptions);
+    const resObj = await fetch(webhookUrlCheck.url!.toString(), fetchOptions);
     clearTimeout(timeoutId);
 
     statusCode = resObj.status;
@@ -918,7 +1033,7 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
 
   if (!db.webhookLogs) db.webhookLogs = [];
   const newLog = {
-    id: "whlog_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+    id: secureRandomId("whlog_", 6),
     webhookId: webhook.id,
     webhookName: webhook.name,
     provider: webhook.provider,
@@ -958,8 +1073,8 @@ app.post("/api/admin/webhooks/:id/test", requireAdmin, async (req, res) => {
   });
 });
 
-// Generic Provider Execution Router
-app.post("/api/provider/execute", async (req, res) => {
+// Generic Provider Execution Router (Admin Only)
+app.post("/api/provider/execute", requireAdmin, async (req, res) => {
   const { userId, serviceName, requestData, category } = req.body;
   const db = readDB();
 

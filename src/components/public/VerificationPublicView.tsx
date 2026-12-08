@@ -26,9 +26,11 @@ import LandingFooter from "../landing/LandingFooter";
 interface VerificationPublicViewProps {
   onLogin: () => void;
   onRegister: () => void;
-  onGetStarted: () => void;
-  onNavigateHome: () => void;
+  onGetStarted?: () => void;
+  onNavigateHome: (targetSection?: string) => void;
   onNavigateLegal?: (docId?: string) => void;
+  onOpenApiDocs?: () => void;
+  onSelectService?: (serviceId: string) => void;
 }
 
 export const VerificationPublicView: React.FC<VerificationPublicViewProps> = ({
@@ -37,8 +39,18 @@ export const VerificationPublicView: React.FC<VerificationPublicViewProps> = ({
   onGetStarted,
   onNavigateHome,
   onNavigateLegal,
+  onOpenApiDocs,
 }) => {
   const [activeTab, setActiveTab] = useState<"nin" | "bvn" | "cac" | "scuml">("nin");
+  const triggerGetStarted = onGetStarted || onRegister;
+
+  const handleHeaderSection = (sectionId: string) => {
+    if ((sectionId === "api-section" || sectionId === "api") && onOpenApiDocs) {
+      onOpenApiDocs();
+      return;
+    }
+    onNavigateHome(sectionId);
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F9FAFB] font-sans text-[#111827] antialiased">
@@ -52,8 +64,9 @@ export const VerificationPublicView: React.FC<VerificationPublicViewProps> = ({
       <LandingHeader
         onLogin={onLogin}
         onRegister={onRegister}
-        onGetStarted={onGetStarted}
-        onNavigateSection={() => onNavigateHome()}
+        onGetStarted={triggerGetStarted}
+        onNavigateSection={handleHeaderSection}
+        onOpenApiDocs={onOpenApiDocs}
       />
 
       {/* Hero */}
@@ -270,7 +283,6 @@ export const VerificationPublicView: React.FC<VerificationPublicViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
               <div className="p-6 bg-purple-50/50 rounded-2xl border border-purple-200 space-y-3">
                 <div className="text-base font-black text-purple-950">Business Name Registration (BN)</div>
-                <div className="text-xl font-black text-purple-800">₦18,500 - ₦24,000</div>
                 <ul className="text-xs text-gray-700 space-y-1.5">
                   <li>• Name availability search &amp; reservation</li>
                   <li>• Official Certificate of Registration</li>
@@ -281,7 +293,6 @@ export const VerificationPublicView: React.FC<VerificationPublicViewProps> = ({
 
               <div className="p-6 bg-blue-50/50 rounded-2xl border border-blue-200 space-y-3">
                 <div className="text-base font-black text-blue-950">Private Limited Company (LTD)</div>
-                <div className="text-xl font-black text-[#0F2D5C]">₦48,000 - ₦65,000</div>
                 <ul className="text-xs text-gray-700 space-y-1.5">
                   <li>• 1 Million+ Share Capital Incorporation</li>
                   <li>• Memorandum &amp; Articles of Association (MEMART)</li>
@@ -344,10 +355,11 @@ export const VerificationPublicView: React.FC<VerificationPublicViewProps> = ({
 
       {/* Footer */}
       <LandingFooter
-        onNavigateSection={() => onNavigateHome()}
+        onNavigateSection={handleHeaderSection}
         onLogin={onLogin}
         onRegister={onRegister}
         onNavigateLegal={onNavigateLegal}
+        onOpenApiDocs={onOpenApiDocs}
         activeInfoTab={null}
         setActiveInfoTab={() => {}}
       />

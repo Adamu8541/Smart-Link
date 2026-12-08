@@ -1,13 +1,9 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
- * SmartLink NG Developer Hub - Complete API Documentation Portal
- * Enterprise Developer API Standards with SmartLink NG Navy & Royal Theme
- * API Keys Generation strictly gated to User Dashboard per security & KYC compliance guidelines
  */
 
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useCallback } from "react";
 import {
   Code,
   Terminal,
@@ -15,40 +11,29 @@ import {
   Webhook,
   Copy,
   Check,
-  Shield,
   ShieldCheck,
-  Zap,
   Server,
-  Sparkles,
   Play,
   RotateCcw,
   Search,
   Download,
   AlertTriangle,
-  CheckCircle2,
   Lock,
-  Globe,
   RefreshCw,
   Menu,
   X,
   CreditCard,
-  Phone,
-  Car,
-  Plane,
-  Home,
-  CheckCheck,
   Building2,
   Tv,
   Wifi,
-  ExternalLink,
   ChevronRight,
   Fingerprint,
-  GraduationCap,
-  FileCheck,
   BookOpen,
   ArrowRight,
-  Layers,
-  Cpu,
+  Eye,
+  EyeOff,
+  FileText,
+  Zap,
 } from "lucide-react";
 import SEOHead from "../landing/SEOHead";
 import { useSiteConfig } from "../../context/SiteConfigContext";
@@ -65,34 +50,683 @@ interface ApiDocsPublicViewProps {
   onNavigateLegal?: (docId?: string) => void;
 }
 
-export interface EndpointParameter {
+type EndpointCategory =
+  | "Catalog & System"
+  | "Wallet & Transactions"
+  | "Identity & KYC"
+  | "Telecom & VTU"
+  | "Utility Bills";
+
+interface EndpointParameter {
   name: string;
+  location: "body" | "query" | "path";
   type: string;
   required: boolean;
   description: string;
   example: string;
 }
 
-export interface ResponseField {
+interface ResponseField {
   name: string;
   type: string;
   description: string;
 }
 
-export interface EndpointDefinition {
+interface EndpointDefinition {
   id: string;
-  category: "Identity & KYC" | "Telecom & VTU" | "Utility Bills" | "Education Pins" | "Wallet & Banking";
+  servicePriceId?: string;
+  category: EndpointCategory;
   method: "GET" | "POST";
   path: string;
   title: string;
   shortDesc: string;
   description: string;
-  complianceNote?: string;
+  requiresAuth: boolean;
+  supportsIdempotency?: boolean;
+  billableNote?: string;
   parameters: EndpointParameter[];
-  responseFields?: ResponseField[];
+  responseFields: ResponseField[];
   defaultPayload?: Record<string, any>;
-  sampleResponse: Record<string, any>;
+  defaultPathParam?: string;
+  defaultQuery?: string;
 }
+
+interface LiveServiceEntry {
+  id: string;
+  name: string;
+  endpoint: string;
+  plansEndpoint?: string;
+  price?: number;
+  slipAddonFee?: number;
+  premiumSlipAddonFee?: number;
+  convenienceFee?: number;
+  minimumAmount?: number;
+  maximumAmount?: number;
+  minimumPlatformMarkup?: number;
+  pricingModel?: string;
+  active: boolean;
+}
+
+interface GatewayStatusEntry {
+  service: string;
+  label: string;
+  status: "OPERATIONAL" | "UNCONFIGURED";
+  activeGateways: number;
+  observedSuccessRate: string | null;
+  observedAvgLatencyMs: number | null;
+  sampleSize: number;
+}
+
+const PRODUCTION_BASE_URL = "https://smartlinkng.com.ng";
+
+const ENDPOINTS: EndpointDefinition[] = [
+  {
+    id: "services_list",
+    category: "Catalog & System",
+    method: "GET",
+    path: "/api/v1/services",
+    title: "List Active API Endpoints",
+    shortDesc: "Fetch supported service endpoints & status",
+    description:
+      "Public discovery endpoint returning active service endpoints, request paths, and operational availability status.",
+    requiresAuth: false,
+    parameters: [],
+    responseFields: [
+      { name: "currency", type: "string", description: "Settlement currency (NGN)" },
+      { name: "domain", type: "string", description: "Canonical production host (https://smartlinkng.com.ng)" },
+      { name: "services[]", type: "array", description: "Active endpoints and operational status flags" },
+    ],
+  },
+  {
+    id: "providers_status",
+    category: "Catalog & System",
+    method: "GET",
+    path: "/api/v1/providers/status",
+    title: "Gateway Health Monitor",
+    shortDesc: "Inspect active gateway availability",
+    description:
+      "Public endpoint returning configured gateway readiness and real observed query telemetry across identity, telecom, utility, and virtual account services.",
+    requiresAuth: false,
+    parameters: [],
+    responseFields: [
+      { name: "checkedAt", type: "string (ISO-8601)", description: "UTC timestamp of health inspection" },
+      { name: "gateways[]", type: "array", description: "Operational status and observed latency metrics per service group" },
+    ],
+  },
+  {
+    id: "wallet_balance",
+    category: "Wallet & Transactions",
+    method: "GET",
+    path: "/api/v1/wallet/balance",
+    title: "Query Wallet Balance",
+    shortDesc: "Read real-time NGN balance & funding accounts",
+    description:
+      "Returns the authoritative Naira wallet balance and attached virtual bank accounts for the authenticated developer key.",
+    requiresAuth: true,
+    parameters: [],
+    responseFields: [
+      { name: "data.availableBalance", type: "number", description: "Spendable NGN wallet balance" },
+      { name: "data.heldBalance", type: "number", description: "Amount currently reserved in pending holds" },
+      { name: "data.virtualAccounts[]", type: "array", description: "Dedicated bank accounts for instant wallet settlement" },
+    ],
+  },
+  {
+    id: "wallet_virtual_account",
+    category: "Wallet & Transactions",
+    method: "POST",
+    path: "/api/v1/wallet/virtual-account",
+    title: "Create Virtual Funding Account",
+    shortDesc: "Resolve or provision a NUBAN account",
+    description:
+      "Resolves existing virtual bank account numbers or provisions a dedicated NUBAN account for automated bank-transfer wallet top-up.",
+    requiresAuth: true,
+    parameters: [],
+    defaultPayload: {},
+    responseFields: [
+      { name: "data.bankName", type: "string", description: "Issuing bank name" },
+      { name: "data.accountNumber", type: "string", description: "10-digit NUBAN account number" },
+      { name: "data.accountName", type: "string", description: "Account beneficiary title" },
+    ],
+  },
+  {
+    id: "transaction_lookup",
+    category: "Wallet & Transactions",
+    method: "GET",
+    path: "/api/v1/transactions/:reference",
+    title: "Query Transaction by Reference",
+    shortDesc: "Requery final settlement state",
+    description:
+      "Retrieves status, amount debited, provider reference, and utility token (if applicable) for a transaction belonging to your developer account.",
+    requiresAuth: true,
+    defaultPathParam: "SL-API-EXAMPLE",
+    parameters: [
+      {
+        name: "reference",
+        location: "path",
+        type: "string",
+        required: true,
+        description: "SmartLink transaction reference returned by a POST request",
+        example: "SL-API-NIN-1A2B3C4D",
+      },
+    ],
+    responseFields: [
+      { name: "data.status", type: "string", description: "SUCCESS, PENDING, FAILED, or REVERSED" },
+      { name: "data.amount", type: "number", description: "Transaction amount in NGN" },
+      { name: "data.providerReference", type: "string", description: "Upstream reference identifier" },
+    ],
+  },
+  {
+    id: "nin_verify",
+    servicePriceId: "nin_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/nin/verify",
+    title: "Verify NIN",
+    shortDesc: "11-digit NIMC lookup & optional PDF slip",
+    description:
+      "Validates an 11-digit National Identity Number across configured failover rails. Automatically generates a cryptographically signed QR payload and optional official PDF slip.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits live NIN verification fee (+ optional slip surcharge). Automatically refunded if upstream registries cannot verify.",
+    defaultPayload: {
+      nin: "65406875569",
+      generateSlip: true,
+      format: "standard",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "nin", location: "body", type: "string", required: true, description: "11-digit National Identity Number", example: "65406875569" },
+      { name: "generateSlip", location: "body", type: "boolean", required: false, description: "Generates authenticated PDF download URL", example: "true" },
+      { name: "format", location: "body", type: "string", required: false, description: "regular, standard, or premium", example: "standard" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Return raw upstream registry fields in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "reference", type: "string", description: "Unique SmartLink audit reference" },
+      { name: "feeCharged", type: "number", description: "Total NGN debited from wallet" },
+      { name: "data.fullName", type: "string", description: "Legal full name registered with NIMC" },
+      { name: "data.slipId", type: "string (optional)", description: "Slip identifier when generateSlip=true" },
+      { name: "data.slipUrl", type: "string (optional)", description: "Authenticated PDF slip download URL (requires Bearer key)" },
+      { name: "data.signedQrPayload", type: "string", description: "Cryptographically signed offline QR string" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Sanitized full raw NIMC registry payload when includeRawData=true" },
+    ],
+  },
+  {
+    id: "vnin_verify",
+    servicePriceId: "vnin_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/vnin/verify",
+    title: "Verify Virtual NIN (vNIN)",
+    shortDesc: "16-character tokenized NIMC vNIN check",
+    description:
+      "Validates a 16-character tokenized Virtual NIN issued via the NIMC Mobile ID system with automatic failover and wallet refund protection.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits live vNIN verification fee. Auto-refunded on upstream failure.",
+    defaultPayload: {
+      vnin: "AB123456789012CD",
+      generateSlip: false,
+      format: "standard",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "vnin", location: "body", type: "string", required: true, description: "16-character alphanumeric Virtual NIN", example: "AB123456789012CD" },
+      { name: "generateSlip", location: "body", type: "boolean", required: false, description: "Generate downloadable PDF slip", example: "false" },
+      { name: "format", location: "body", type: "string", required: false, description: "regular, standard, or premium", example: "standard" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include sanitized raw registry payload in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.vnin", type: "string", description: "Verified 16-character vNIN token" },
+      { name: "data.fullName", type: "string", description: "Verified holder name" },
+      { name: "data.slipId", type: "string (optional)", description: "Slip identifier when generateSlip=true" },
+      { name: "data.signedQrPayload", type: "string", description: "Cryptographically signed QR verification string" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Sanitized raw registry payload when includeRawData=true" },
+    ],
+  },
+  {
+    id: "bvn_verify",
+    servicePriceId: "bvn_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/bvn/verify",
+    title: "Verify BVN",
+    shortDesc: "11-digit NIBSS Bank Verification lookup",
+    description:
+      "Confirms Bank Verification Number holder demographics, enrollment institution, watch-list status, and optional downloadable BVN PDF card or slip.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits live BVN verification fee (+ optional slip surcharge). Auto-refunded on failure.",
+    defaultPayload: {
+      bvn: "22465834435",
+      generateSlip: false,
+      format: "bvn_slip",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "bvn", location: "body", type: "string", required: true, description: "11-digit Bank Verification Number", example: "22465834435" },
+      { name: "generateSlip", location: "body", type: "boolean", required: false, description: "Generate downloadable BVN PDF", example: "false" },
+      { name: "format", location: "body", type: "string", required: false, description: "bvn_slip or bvn_card", example: "bvn_slip" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include sanitized raw NIBSS payload in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.fullName", type: "string", description: "Registered NIBSS account holder name" },
+      { name: "data.dateOfBirth", type: "string", description: "Registered birth date" },
+      { name: "data.enrollmentBank", type: "string", description: "Original BVN enrollment bank" },
+      { name: "data.watchListed", type: "boolean", description: "NIBSS watch-list status flag" },
+      { name: "data.slipId", type: "string (optional)", description: "Slip identifier when generateSlip=true" },
+      { name: "data.slipUrl", type: "string (optional)", description: "Authenticated PDF URL when generateSlip=true" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Sanitized raw NIBSS payload when includeRawData=true" },
+    ],
+  },
+  {
+    id: "cac_verify",
+    servicePriceId: "cac_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/cac/verify",
+    title: "Verify CAC Registration",
+    shortDesc: "Lookup RC, BN, or IT corporate entities",
+    description:
+      "Queries Corporate Affairs Commission registry records to confirm legal entity status, registration date, registered office address, and directors.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits CAC lookup fee. Auto-refunded on upstream failure.",
+    defaultPayload: {
+      rcNumber: "RC1234567",
+      companyType: "LTD",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "rcNumber", location: "body", type: "string", required: true, description: "CAC RC, BN, or IT number", example: "RC1234567" },
+      { name: "companyType", location: "body", type: "string", required: false, description: "LTD, BN, or IT", example: "LTD" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include full CAC registry JSON in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.companyName", type: "string", description: "Official registered business or company name" },
+      { name: "data.status", type: "string", description: "CAC registration status" },
+      { name: "data.address", type: "string", description: "Registered head office address" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Full sanitized CAC registry payload when includeRawData=true" },
+    ],
+  },
+  {
+    id: "tin_verify",
+    servicePriceId: "tin_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/tin/verify",
+    title: "Verify Tax ID (TIN)",
+    shortDesc: "Confirm FIRS / JTB taxpayer identity",
+    description:
+      "Validates a Federal Inland Revenue Service or Joint Tax Board Tax Identification Number for corporate KYB onboarding.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits TIN verification fee. Auto-refunded on failure.",
+    defaultPayload: {
+      tin: "12345678-0001",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "tin", location: "body", type: "string", required: true, description: "FIRS or JTB Tax Identification Number", example: "12345678-0001" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include full FIRS/JTB payload in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.taxpayerName", type: "string", description: "Registered entity or individual taxpayer name" },
+      { name: "data.taxOffice", type: "string", description: "Assigned FIRS tax office" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Full sanitized tax registry payload when includeRawData=true" },
+    ],
+  },
+  {
+    id: "bank_resolve",
+    servicePriceId: "bank_resolve",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/bank/resolve",
+    title: "Resolve NUBAN Bank Account",
+    shortDesc: "Verify Nigerian bank account holder name",
+    description:
+      "Resolves any 10-digit Nigerian NUBAN account number and 3-digit CBN bank code to verify the legal account holder name before payouts.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits bank resolution fee. Auto-refunded on failure.",
+    defaultPayload: {
+      accountNumber: "0123456789",
+      bankCode: "058",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "accountNumber", location: "body", type: "string", required: true, description: "10-digit NUBAN account number", example: "0123456789" },
+      { name: "bankCode", location: "body", type: "string", required: true, description: "CBN bank code (e.g. 058, 044, 011)", example: "058" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include raw banking gateway response in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.accountName", type: "string", description: "Verified bank account holder name" },
+      { name: "data.bankName", type: "string", description: "Issuing financial institution" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Sanitized raw response when includeRawData=true" },
+    ],
+  },
+  {
+    id: "voters_card_verify",
+    servicePriceId: "voters_card_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/voters-card/verify",
+    title: "Verify Voter's Card (VIN)",
+    shortDesc: "INEC PVC voter identification check",
+    description: "Validates an INEC Voter Identification Number (VIN) against configured national KYC providers.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits voter's card verification fee. Auto-refunded on failure.",
+    defaultPayload: {
+      vin: "90F5B12345678901234",
+      state: "Lagos",
+      lastName: "ADEBAYO",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "vin", location: "body", type: "string", required: true, description: "INEC Voter Identification Number", example: "90F5B12345678901234" },
+      { name: "state", location: "body", type: "string", required: false, description: "Registration state", example: "Lagos" },
+      { name: "lastName", location: "body", type: "string", required: false, description: "Holder surname", example: "ADEBAYO" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include raw INEC response in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.fullName", type: "string", description: "Registered voter name" },
+      { name: "data.pollingUnit", type: "string", description: "Registered INEC polling unit" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Sanitized raw response when includeRawData=true" },
+    ],
+  },
+  {
+    id: "drivers_license_verify",
+    servicePriceId: "drivers_license_verify",
+    category: "Identity & KYC",
+    method: "POST",
+    path: "/api/v1/drivers-license/verify",
+    title: "Verify Driver's License",
+    shortDesc: "FRSC driver's license status & expiry",
+    description: "Validates a Nigerian FRSC Driver's License number with optional date of birth confirmation.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits driver's license verification fee. Auto-refunded on failure.",
+    defaultPayload: {
+      licenseNumber: "ABC12345AA12",
+      dob: "1990-01-01",
+      includeRawData: false,
+    },
+    parameters: [
+      { name: "licenseNumber", location: "body", type: "string", required: true, description: "FRSC Driver's License number", example: "ABC12345AA12" },
+      { name: "dob", location: "body", type: "string", required: false, description: "YYYY-MM-DD date of birth", example: "1990-01-01" },
+      { name: "includeRawData", location: "body", type: "boolean", required: false, description: "Include raw FRSC response in data.rawProviderData", example: "false" },
+    ],
+    responseFields: [
+      { name: "data.fullName", type: "string", description: "License holder name" },
+      { name: "data.expiryDate", type: "string", description: "FRSC license expiration date" },
+      { name: "data.rawProviderData", type: "object (optional)", description: "Sanitized raw response when includeRawData=true" },
+    ],
+  },
+  {
+    id: "slip_pdf",
+    category: "Identity & KYC",
+    method: "GET",
+    path: "/api/v1/slips/:slipId/pdf",
+    title: "Download Official PDF Slip",
+    shortDesc: "Download generated NIN/BVN slip as PDF",
+    description:
+      "Downloads the cryptographically watermarked PDF slip or plastic card document generated during a NIN, vNIN, or BVN verification call. Strictly scoped to the API key owner who created the slip.",
+    requiresAuth: true,
+    defaultPathParam: "SLIP-EXAMPLE01",
+    parameters: [
+      {
+        name: "slipId",
+        location: "path",
+        type: "string",
+        required: true,
+        description: "Slip ID returned in data.slipId or data.slipUrl",
+        example: "SLIP-9F3A1B2C4D5E",
+      },
+    ],
+    responseFields: [
+      { name: "Content-Type", type: "application/pdf", description: "Binary PDF document stream ready for storage or printing" },
+    ],
+  },
+  {
+    id: "vtu_data_plans",
+    category: "Telecom & VTU",
+    method: "GET",
+    path: "/api/v1/vtu/data/plans",
+    title: "List Live Data Plans",
+    shortDesc: "Fetch active numeric planId values",
+    description:
+      "Retrieves active SME, Corporate Gifting, and Direct data bundle plan IDs required when calling POST /api/v1/vtu/data.",
+    requiresAuth: true,
+    defaultQuery: "network=MTN",
+    parameters: [
+      { name: "network", location: "query", type: "string", required: false, description: "MTN, AIRTEL, GLO, 9MOBILE, or ALL", example: "MTN" },
+    ],
+    responseFields: [
+      { name: "data[].planId", type: "number", description: "Numeric plan identifier required for purchase" },
+      { name: "data[].network", type: "string", description: "Telecom carrier code" },
+      { name: "data[].price", type: "number", description: "Account plan amount in NGN" },
+    ],
+  },
+  {
+    id: "vtu_data_purchase",
+    servicePriceId: "vtu_data",
+    category: "Telecom & VTU",
+    method: "POST",
+    path: "/api/v1/vtu/data",
+    title: "Purchase Data Bundle",
+    shortDesc: "Vend MTN, Airtel, Glo & 9mobile data",
+    description:
+      "Delivers an active data bundle to any valid 11-digit Nigerian mobile number using a live numeric planId from GET /api/v1/vtu/data/plans.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits exact live retail plan price. Automatically refunds 100% if carrier delivery fails.",
+    defaultPayload: {
+      network: "MTN",
+      phone: "08012345678",
+      planId: 20,
+    },
+    parameters: [
+      { name: "phone", location: "body", type: "string", required: true, description: "11-digit Nigerian phone number", example: "08012345678" },
+      { name: "planId", location: "body", type: "number", required: true, description: "Numeric planId from /api/v1/vtu/data/plans", example: "20" },
+      { name: "network", location: "body", type: "string", required: false, description: "MTN, AIRTEL, GLO, or 9MOBILE", example: "MTN" },
+    ],
+    responseFields: [
+      { name: "amountPaid", type: "number", description: "Exact retail Naira price charged" },
+      { name: "balanceRemaining", type: "number", description: "Wallet balance after settlement" },
+      { name: "data.deliveryStatus", type: "string", description: "DELIVERED upon telecom confirmation" },
+    ],
+  },
+  {
+    id: "electricity_verify",
+    servicePriceId: "electricity_verify",
+    category: "Utility Bills",
+    method: "POST",
+    path: "/api/v1/bills/electricity/verify",
+    title: "Verify Electricity Meter",
+    shortDesc: "Confirm DISCO customer name & address",
+    description:
+      "Validates a Nigerian prepaid or postpaid electricity meter across IKEDC, EKEDC, AEDC, IBEDC, KEDCO, EEDC, PHED, JEDC, KAEDCO, BEDC, and YEDC before vending.",
+    requiresAuth: true,
+    defaultPayload: {
+      disco: "IKEDC",
+      meterNumber: "45020102030",
+      meterType: "PREPAID",
+    },
+    parameters: [
+      { name: "disco", location: "body", type: "string", required: true, description: "DISCO code (e.g. IKEDC, EKEDC, AEDC)", example: "IKEDC" },
+      { name: "meterNumber", location: "body", type: "string", required: true, description: "Customer meter number", example: "45020102030" },
+      { name: "meterType", location: "body", type: "string", required: false, description: "PREPAID or POSTPAID", example: "PREPAID" },
+    ],
+    responseFields: [
+      { name: "data.customerName", type: "string", description: "Registered utility account name" },
+      { name: "data.minimumAmount", type: "number", description: "Minimum allowed vend amount (1000)" },
+      { name: "data.convenienceFee", type: "number", description: "Platform service fee charged per vend" },
+    ],
+  },
+  {
+    id: "electricity_pay",
+    servicePriceId: "electricity_pay",
+    category: "Utility Bills",
+    method: "POST",
+    path: "/api/v1/bills/electricity/pay",
+    title: "Pay Electricity & Vend Token",
+    shortDesc: "Generate 20-digit STS prepaid tokens",
+    description:
+      "Purchases electricity units for a verified meter within allowed DISCO bounds. Auto-refunds immediately on DISCO rejection.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits vend amount + utility convenience fee. 100% auto-refund on upstream failure.",
+    defaultPayload: {
+      disco: "IKEDC",
+      meterNumber: "45020102030",
+      meterType: "PREPAID",
+      amount: 1000,
+      phone: "08012345678",
+    },
+    parameters: [
+      { name: "disco", location: "body", type: "string", required: true, description: "DISCO code", example: "IKEDC" },
+      { name: "meterNumber", location: "body", type: "string", required: true, description: "Verified meter number", example: "45020102030" },
+      { name: "meterType", location: "body", type: "string", required: false, description: "PREPAID or POSTPAID", example: "PREPAID" },
+      { name: "amount", location: "body", type: "number", required: true, description: "Vend value in NGN (1000–500000)", example: "1000" },
+      { name: "phone", location: "body", type: "string", required: false, description: "Customer notification phone", example: "08012345678" },
+    ],
+    responseFields: [
+      { name: "vendAmount", type: "number", description: "Electricity value sent to meter" },
+      { name: "convenienceFee", type: "number", description: "Platform utility fee" },
+      { name: "totalDebited", type: "number", description: "Total wallet deduction" },
+      { name: "data.token", type: "string | null", description: "20-digit STS meter recharge token" },
+      { name: "data.units", type: "string | null", description: "Allocated kWh units" },
+    ],
+  },
+  {
+    id: "cable_plans",
+    category: "Utility Bills",
+    method: "GET",
+    path: "/api/v1/bills/cable/plans",
+    title: "List Cable TV Bouquets",
+    shortDesc: "Fetch DStv, GOtv & StarTimes package codes",
+    description:
+      "Lists supported Cable TV bouquet codes, package retail prices, and applicable convenience fees.",
+    requiresAuth: true,
+    defaultQuery: "provider=DSTV",
+    parameters: [
+      { name: "provider", location: "query", type: "string", required: false, description: "DSTV, GOTV, STARTIMES, or ALL", example: "DSTV" },
+    ],
+    responseFields: [
+      { name: "data[].packageCode", type: "string", description: "Package identifier required for cable payment" },
+      { name: "data[].packagePrice", type: "number", description: "Bouquet price in NGN" },
+      { name: "data[].totalPayable", type: "number", description: "Package price + convenience fee" },
+    ],
+  },
+  {
+    id: "cable_verify",
+    servicePriceId: "cable_verify",
+    category: "Utility Bills",
+    method: "POST",
+    path: "/api/v1/bills/cable/verify",
+    title: "Verify Cable Smartcard / IUC",
+    shortDesc: "Confirm DStv, GOtv & StarTimes subscriber",
+    description: "Validates subscriber name and active decoder plan before submitting renewal.",
+    requiresAuth: true,
+    defaultPayload: {
+      provider: "DSTV",
+      smartcardNumber: "1029384756",
+    },
+    parameters: [
+      { name: "provider", location: "body", type: "string", required: true, description: "DSTV, GOTV, STARTIMES, or SHOWMAX", example: "DSTV" },
+      { name: "smartcardNumber", location: "body", type: "string", required: true, description: "Decoder smartcard / IUC number", example: "1029384756" },
+    ],
+    responseFields: [
+      { name: "data.customerName", type: "string", description: "Registered subscriber full name" },
+      { name: "data.currentPlan", type: "string", description: "Current bouquet on smartcard" },
+    ],
+  },
+  {
+    id: "cable_pay",
+    servicePriceId: "cable_pay",
+    category: "Utility Bills",
+    method: "POST",
+    path: "/api/v1/bills/cable/pay",
+    title: "Pay Cable TV Subscription",
+    shortDesc: "Renew DStv, GOtv or StarTimes bouquet",
+    description:
+      "Submits an instant decoder renewal using a valid packageCode from GET /api/v1/bills/cable/plans plus configured convenience fee.",
+    requiresAuth: true,
+    supportsIdempotency: true,
+    billableNote: "Debits bouquet price + utility convenience fee. Auto-refunded on failure.",
+    defaultPayload: {
+      provider: "DSTV",
+      smartcardNumber: "1029384756",
+      packageCode: "dstv_padi",
+      phone: "08012345678",
+    },
+    parameters: [
+      { name: "provider", location: "body", type: "string", required: true, description: "DSTV, GOTV, STARTIMES, or SHOWMAX", example: "DSTV" },
+      { name: "smartcardNumber", location: "body", type: "string", required: true, description: "Subscriber smartcard / IUC", example: "1029384756" },
+      { name: "packageCode", location: "body", type: "string", required: true, description: "Package code from /api/v1/bills/cable/plans", example: "dstv_padi" },
+      { name: "phone", location: "body", type: "string", required: false, description: "Customer contact number", example: "08012345678" },
+    ],
+    responseFields: [
+      { name: "packagePrice", type: "number", description: "Bouquet tariff in NGN" },
+      { name: "convenienceFee", type: "number", description: "Platform convenience fee" },
+      { name: "totalDebited", type: "number", description: "Total wallet deduction" },
+      { name: "data.subscriptionStatus", type: "string", description: "ACTIVE when decoder activation succeeds" },
+    ],
+  },
+];
+
+const ERROR_CODES = [
+  { code: "200", symbol: "OK", meaning: "Request succeeded cleanly and settlement completed." },
+  { code: "400", symbol: "BAD_REQUEST", meaning: "Missing or malformed input (e.g., invalid NIN digits or invalid amount)." },
+  { code: "401", symbol: "UNAUTHORIZED", meaning: "Missing, invalid, or revoked Bearer sk_live_... API key." },
+  { code: "402", symbol: "INSUFFICIENT_BALANCE", meaning: "Wallet available balance is below the required service + fee total." },
+  { code: "403", symbol: "FORBIDDEN / IP_RESTRICTED", meaning: "Suspended account, IP not whitelisted, or accessing another account's resource." },
+  { code: "409", symbol: "IDEMPOTENCY_CONFLICT", meaning: "A request with the same X-Idempotency-Key is currently in flight." },
+  { code: "422", symbol: "UPSTREAM_FAILED", meaning: "External registry or utility rejected request; wallet is automatically refunded 100%." },
+  { code: "429", symbol: "RATE_LIMIT_EXCEEDED", meaning: "Exceeded 120 requests per minute on /api/v1/*." },
+];
+
+const DISCO_CODES = [
+  { code: "IKEDC", name: "Ikeja Electric" },
+  { code: "EKEDC", name: "Eko Electricity" },
+  { code: "AEDC", name: "Abuja Electricity" },
+  { code: "IBEDC", name: "Ibadan Electricity" },
+  { code: "KEDCO", name: "Kano Electricity" },
+  { code: "EEDC", name: "Enugu Electricity" },
+  { code: "PHED", name: "Port Harcourt Electricity" },
+  { code: "JEDC", name: "Jos Electricity" },
+  { code: "KAEDCO", name: "Kaduna Electric" },
+  { code: "BEDC", name: "Benin Electricity" },
+  { code: "YEDC", name: "Yola Electricity" },
+  { code: "ABEDC", name: "Aba Power" },
+];
+
+const BANK_CODES = [
+  { code: "058", name: "Guaranty Trust Bank (GTBank)" },
+  { code: "044", name: "Access Bank" },
+  { code: "011", name: "First Bank of Nigeria" },
+  { code: "057", name: "Zenith Bank" },
+  { code: "033", name: "United Bank for Africa (UBA)" },
+  { code: "035", name: "Wema Bank" },
+  { code: "232", name: "Sterling Bank" },
+  { code: "999992", name: "OPay Digital Services" },
+  { code: "999991", name: "PalmPay" },
+  { code: "50515", name: "Moniepoint MFB" },
+  { code: "50211", name: "Kuda Microfinance Bank" },
+];
+
+const WEBHOOK_EVENTS = [
+  { event: "test.ping", trigger: "Manual test delivery triggered from Developer API Keys settings" },
+  { event: "verification.completed", trigger: "NIN, vNIN, BVN, CAC, TIN, NUBAN, PVC, or Driver's License check succeeded" },
+  { event: "verification.failed_refunded", trigger: "Upstream KYC registry rejected lookup; wallet automatically refunded" },
+  { event: "vtu.data.completed", trigger: "Telecom data bundle delivered to recipient phone number" },
+  { event: "vtu.data.failed_refunded", trigger: "Carrier delivery failed; retail amount automatically refunded" },
+  { event: "bills.electricity.completed", trigger: "Electricity meter payment completed and STS token generated" },
+  { event: "bills.electricity.failed_refunded", trigger: "DISCO rejected vend; vend amount and convenience fee refunded" },
+  { event: "bills.cable.completed", trigger: "Cable TV smartcard renewal completed cleanly" },
+  { event: "bills.cable.failed_refunded", trigger: "Decoder renewal failed; bouquet fee and charge refunded" },
+  { event: "wallet.virtual_account.ready", trigger: "Dedicated NUBAN funding virtual account resolved or provisioned" },
+];
 
 export const ApiDocsPublicView: React.FC<ApiDocsPublicViewProps> = ({
   currentUser,
@@ -100,2376 +734,1156 @@ export const ApiDocsPublicView: React.FC<ApiDocsPublicViewProps> = ({
   onRegister,
   onNavigateHome,
   onNavigateToDashboardApiKeys,
+  onNavigateLegal,
 }) => {
   const { config, logoUrl: configuredLogoUrl, siteName } = useSiteConfig();
   const activeLogo =
-    config.branding?.logoUrl ||
-    config.branding?.lightLogoUrl ||
-    configuredLogoUrl ||
-    DEFAULT_LOGO_URL;
+    config.branding?.logoUrl || config.branding?.lightLogoUrl || configuredLogoUrl || DEFAULT_LOGO_URL;
 
-  // Navigation & Selection state
-  const [selectedItem, setSelectedItem] = useState<string>("nin_verify");
-  const [selectedLanguage, setSelectedLanguage] = useState<"curl" | "node" | "python" | "php">("curl");
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
-  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedEndpointId, setSelectedEndpointId] = useState<string>("nin_verify");
+  const [codeLang, setCodeLang] = useState<"curl" | "node" | "python" | "php" | "go">("curl");
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedResponse, setCopiedResponse] = useState(false);
 
-  // Environment state (Production vs Sandbox)
-  const [activeEnvironment, setActiveEnvironment] = useState<"sandbox" | "production">("sandbox");
+  // Live API Explorer State
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [payloadText, setPayloadText] = useState("");
+  const [pathParamInput, setPathParamInput] = useState("");
+  const [queryInput, setQueryInput] = useState("");
+  const [idempotencyKey, setIdempotencyKey] = useState("");
+  const [isExecuting, setIsExecuting] = useState(false);
+  const [liveResult, setLiveResult] = useState<{
+    status: number;
+    durationMs: number;
+    body: any;
+  } | null>(null);
+  const [downloadingSlip, setDownloadingSlip] = useState(false);
 
-  // Upstream Gateway SLA & health state
-  const [providerHealth, setProviderHealth] = useState<any>(null);
-  const [isFetchingProviders, setIsFetchingProviders] = useState<boolean>(false);
+  // Live Server Data Hydration
+  const [gatewayStatuses, setGatewayStatuses] = useState<GatewayStatusEntry[]>([]);
+  const [statusLoading, setStatusLoading] = useState(true);
 
-  // Interactive Sandbox console state (Trial Demo Key)
-  const [sandboxApiKey, setSandboxApiKey] = useState<string>("sk_sandbox_trial_node");
-  const [sandboxPayloadText, setSandboxPayloadText] = useState<string>("");
-  const [sandboxIsExecuting, setSandboxIsExecuting] = useState<boolean>(false);
-  const [sandboxResponse, setSandboxResponse] = useState<any>(null);
-  const [sandboxLatency, setSandboxLatency] = useState<number | null>(null);
-  const [sandboxStatusCode, setSandboxStatusCode] = useState<number | null>(null);
-  const [jsonValidationError, setJsonValidationError] = useState<string | null>(null);
+  const selectedEndpoint = useMemo(
+    () => ENDPOINTS.find((e) => e.id === selectedEndpointId) || ENDPOINTS[0],
+    [selectedEndpointId]
+  );
 
-  // Fetch provider health on mount
-  const fetchProviderHealth = async () => {
-    setIsFetchingProviders(true);
+  const loadLiveMetadata = useCallback(async () => {
+    setStatusLoading(true);
     try {
-      const res = await fetch("/api/v1/providers/status");
-      if (res.ok) {
-        const data = await res.json();
-        setProviderHealth(data);
+      const statRes = await fetch("/api/v1/providers/status");
+      if (statRes.ok) {
+        const statData = await statRes.json();
+        if (Array.isArray(statData?.gateways)) setGatewayStatuses(statData.gateways);
       }
     } catch {
-      // Fallback
+      // Non-fatal metadata fetch failure
     } finally {
-      setIsFetchingProviders(false);
+      setStatusLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchProviderHealth();
   }, []);
 
-  const handleCopy = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedField(id);
-    setTimeout(() => setCopiedField(null), 2000);
-  };
-
-  const handleDownloadFile = async (url: string, filename: string) => {
-    try {
-      const res = await fetch(url);
-      const blob = await res.blob();
-      const blobUrl = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.URL.revokeObjectURL(blobUrl);
-    } catch (e) {
-      console.warn("Download error:", e);
-    }
-  };
-
-  // =========================================================================
-  // COMPLETE PRODUCTION ENDPOINTS REGISTRY (28+ Endpoints)
-  // =========================================================================
-  const endpoints: EndpointDefinition[] = [
-    // -----------------------------------------------------------------------
-    // 1. IDENTITY & KYC VERIFICATION (National Identity Clearinghouse Standard)
-    // -----------------------------------------------------------------------
-    {
-      id: "nin_verify",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/nin/verify",
-      title: "Verify National Identity Number (NIN)",
-      shortDesc: "Statutory demographic query & official PDF slip retrieval via NIMC rails",
-      description: "Direct statutory verification against the National Identity Database (NIMC). Retrieves full legal demographics, biometric photo verification status, and an official verifiable PDF slip URL with QR code.",
-      complianceNote: "Compliant with NIMC Statutory Regulations and Nigeria Data Protection Act (NDPA 2023).",
-      parameters: [
-        { name: "nin", type: "string", required: true, description: "11-digit National Identity Number to look up", example: "12345678901" },
-        { name: "generateSlip", type: "boolean", required: false, description: "Whether to render and return official PDF slip document", example: "true" },
-        { name: "format", type: "string", required: false, description: "Slip style: 'standard' or 'premium'", example: "'standard'" },
-      ],
-      responseFields: [
-        { name: "nin", type: "string", description: "11-digit verified National Identity Number" },
-        { name: "firstname", type: "string", description: "First name on citizen NIMC record" },
-        { name: "surname", type: "string", description: "Surname on citizen NIMC record" },
-        { name: "middlename", type: "string", description: "Middle name if registered" },
-        { name: "dob", type: "string", description: "Date of birth in YYYY-MM-DD format" },
-        { name: "telephoneno", type: "string", description: "Registered mobile telephone number" },
-        { name: "state", type: "string", description: "State of origin recorded at enrollment" },
-        { name: "slipUrl", type: "string", description: "Direct secure URL to verified PDF document" },
-        { name: "matchStatus", type: "string", description: "Identity match validation code" },
-      ],
-      defaultPayload: {
-        nin: "12345678901",
-        generateSlip: true,
-        format: "standard",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "NIN Verification successful.",
-        reference: "SLN_NIN_1712638192",
-        data: {
-          nin: "12345678901",
-          firstname: "ABUBAKAR",
-          surname: "MUHAMMAD",
-          middlename: "SULEIMAN",
-          gender: "M",
-          dob: "1994-05-14",
-          telephoneno: "08085490982",
-          state: "Kano",
-          lga: "Nassarawa",
-          slipUrl: "https://smartlinkng.com.ng/slips/nin_72819201.pdf",
-          matchStatus: "VERIFIED_OFFICIAL",
-        },
-      },
-    },
-    {
-      id: "vnin_verify",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/vnin/verify",
-      title: "Verify Virtual NIN (vNIN)",
-      shortDesc: "Privacy-preserving 16-character virtual identity verification",
-      description: "Queries the 16-character Virtual NIN generated from the NIMC MWS Mobile ID App or USSD code. Ensures privacy compliance by retrieving verified demographics without exposing raw 11-digit NINs.",
-      complianceNote: "Mandatory standard for privacy-compliant Tier-3 customer onboarding under CBN guidelines.",
-      parameters: [
-        { name: "vnin", type: "string", required: true, description: "16-character vNIN alphanumeric code", example: "AB123456789012CD" },
-        { name: "generateSlip", type: "boolean", required: false, description: "Generates official printable document", example: "true" },
-      ],
-      responseFields: [
-        { name: "vnin", type: "string", description: "16-digit verified Virtual NIN" },
-        { name: "firstname", type: "string", description: "First name on citizen record" },
-        { name: "surname", type: "string", description: "Surname on citizen record" },
-        { name: "gender", type: "string", description: "Gender: 'M' or 'F'" },
-        { name: "dob", type: "string", description: "Date of birth in YYYY-MM-DD" },
-        { name: "slipUrl", type: "string", description: "Direct link to printable verification slip" },
-      ],
-      defaultPayload: {
-        vnin: "AB123456789012CD",
-        generateSlip: true,
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Virtual NIN verified successfully.",
-        data: {
-          vnin: "AB123456789012CD",
-          firstname: "FATIMA",
-          surname: "BELLO",
-          gender: "F",
-          dob: "1998-11-04",
-          slipUrl: "https://smartlinkng.com.ng/slips/vnin_1712638201.pdf",
-        },
-      },
-    },
-    {
-      id: "bvn_verify",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/bvn/verify",
-      title: "Validate Bank Verification Number (BVN)",
-      shortDesc: "Interbank biometric resolution & NIBSS database confirmation",
-      description: "Matches 11-digit BVN against NIBSS interbank rails, confirming citizen identity, enrollment bank, verified telephone, and optional NUBAN account name match validation.",
-      complianceNote: "Direct connection to Nigeria Inter-Bank Settlement System (NIBSS) portal.",
-      parameters: [
-        { name: "bvn", type: "string", required: true, description: "11-digit Bank Verification Number", example: "22334455667" },
-        { name: "accountNumber", type: "string", required: false, description: "10-digit NUBAN to verify account name match", example: "0123456789" },
-        { name: "bankCode", type: "string", required: false, description: "3-digit CBN bank code", example: "058" },
-      ],
-      responseFields: [
-        { name: "bvn", type: "string", description: "11-digit verified Bank Verification Number" },
-        { name: "accountName", type: "string", description: "Full customer name registered with BVN" },
-        { name: "phoneNumber", type: "string", description: "Phone number tied to banking record" },
-        { name: "enrollmentBank", type: "string", description: "Financial institution where BVN was enrolled" },
-        { name: "matchStatus", type: "string", description: "Validation match confirmation code" },
-      ],
-      defaultPayload: {
-        bvn: "22334455667",
-        accountNumber: "0123456789",
-        bankCode: "058",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "BVN query resolved against interbank rails.",
-        data: {
-          bvn: "22334455667",
-          accountName: "Abubakar Muhammad",
-          phoneNumber: "08085490982",
-          enrollmentBank: "GTBank (058)",
-          matchStatus: "MATCH_CONFIRMED",
-        },
-      },
-    },
-    {
-      id: "bvn_match",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/bvn/match",
-      title: "Match BVN with Account Number",
-      shortDesc: "Confirms biometric ownership between BVN and bank account",
-      description: "Performs strict two-way fuzzy matching between customer BVN and 10-digit NUBAN account records. Returns match confidence score and verified account names.",
-      parameters: [
-        { name: "bvn", type: "string", required: true, description: "11-digit Bank Verification Number", example: "22334455667" },
-        { name: "accountNumber", type: "string", required: true, description: "10-digit bank account number", example: "8085490982" },
-        { name: "bankCode", type: "string", required: false, description: "Bank CBN code (e.g. 035)", example: "035" },
-      ],
-      responseFields: [
-        { name: "bvnMatch", type: "boolean", description: "True if biometric BVN matches account record" },
-        { name: "matchConfidenceScore", type: "number", description: "Match percentage (0 - 100)" },
-      ],
-      defaultPayload: {
-        bvn: "22334455667",
-        accountNumber: "8085490982",
-        bankCode: "035",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "BVN matched successfully against NUBAN record.",
-        data: {
-          bvn: "22334455667",
-          accountNumber: "8085490982",
-          bankCode: "035",
-          accountName: "ABUBAKAR MUHAMMAD",
-          bvnMatch: true,
-          matchConfidenceScore: 98.5,
-          status: "VERIFIED_MATCH",
-        },
-      },
-    },
-    {
-      id: "bank_resolve",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/bank/resolve",
-      title: "Resolve NUBAN Bank Account Name",
-      shortDesc: "Sub-second account verification across all commercial banks and MFBs",
-      description: "Resolves verified account beneficiary name for any 10-digit Nigerian NUBAN account number across commercial banks, digital banks (Kuda, Moniepoint, OPay, Palmpay), and microfinance institutions.",
-      parameters: [
-        { name: "accountNumber", type: "string", required: true, description: "10-digit NUBAN account number", example: "8085490982" },
-        { name: "bankCode", type: "string", required: false, description: "3-digit or 6-digit CBN Bank code", example: "035" },
-      ],
-      responseFields: [
-        { name: "accountNumber", type: "string", description: "Validated 10-digit account number" },
-        { name: "accountName", type: "string", description: "Verified statutory name registered with the bank" },
-        { name: "bankName", type: "string", description: "Name of beneficiary institution" },
-        { name: "bvnMatched", type: "boolean", description: "Indicates whether BVN links to account" },
-      ],
-      defaultPayload: {
-        accountNumber: "8085490982",
-        bankCode: "035",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "NUBAN account name resolved via NIBSS rails.",
-        data: {
-          accountNumber: "8085490982",
-          accountName: "SMARTLINK ENTERPRISE COMMERCE",
-          bankCode: "035",
-          bankName: "Wema Bank / ALAT",
-          bvnMatched: true,
-          currency: "NGN",
-        },
-      },
-    },
-    {
-      id: "bank_list",
-      category: "Identity & KYC",
-      method: "GET",
-      path: "/api/v1/bank/list",
-      title: "Supported Nigerian Banks Directory",
-      shortDesc: "List all active commercial banks, digital banks, and CBN routing codes",
-      description: "Returns the official directory of all Nigerian financial institutions, CBN bank codes, and settlement slugs supported for account name validation and transfers.",
-      parameters: [],
-      responseFields: [
-        { name: "data", type: "array", description: "Array of financial institutions with name, code, and slug" },
-      ],
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        banksCount: 8,
-        data: [
-          { name: "Access Bank", code: "044", slug: "access-bank" },
-          { name: "Guaranty Trust Bank (GTBank)", code: "058", slug: "gtbank" },
-          { name: "United Bank for Africa (UBA)", code: "033", slug: "uba" },
-          { name: "Zenith Bank", code: "057", slug: "zenith-bank" },
-          { name: "Wema Bank / ALAT", code: "035", slug: "wema-bank" },
-          { name: "Moniepoint Microfinance Bank", code: "50515", slug: "moniepoint" },
-          { name: "OPay Digital Services", code: "999992", slug: "opay" },
-          { name: "Kuda Microfinance Bank", code: "50211", slug: "kuda" },
-        ],
-      },
-    },
-    {
-      id: "cac_verify",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/cac/verify",
-      title: "Verify CAC Corporate Business Entity",
-      shortDesc: "Statutory company registration lookup & verified RC number validation",
-      description: "Queries verified Corporate Affairs Commission records for registered Nigerian businesses, enterprises, and limited liability companies. Returns official RC/BN number, head office, and active status.",
-      parameters: [
-        { name: "rcNumber", type: "string", required: true, description: "CAC Registration Number (e.g. 'RC1234567' or 'BN9876543')", example: "RC1234567" },
-        { name: "companyType", type: "string", required: false, description: "Entity class: 'BUSINESS_NAME' or 'LIMITED_COMPANY'", example: "LIMITED_COMPANY" },
-      ],
-      responseFields: [
-        { name: "rcNumber", type: "string", description: "Official registration number" },
-        { name: "companyName", type: "string", description: "Registered legal business name" },
-        { name: "companyType", type: "string", description: "Statutory classification of incorporation" },
-        { name: "registrationDate", type: "string", description: "Date of CAC certificate issuance" },
-        { name: "status", type: "string", description: "Company operational status: ACTIVE or INACTIVE" },
-      ],
-      defaultPayload: {
-        rcNumber: "RC1234567",
-        companyType: "LIMITED_COMPANY",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Corporate Affairs Commission entity resolved.",
-        data: {
-          rcNumber: "RC1234567",
-          companyName: "SMART LINK DIGITAL TECH SOLUTIONS LTD",
-          companyType: "PRIVATE_COMPANY_LIMITED_BY_SHARES",
-          registrationDate: "2021-08-14",
-          status: "ACTIVE",
-          headOffice: "Kano Commercial District, Kano State, Nigeria",
-          directorsCount: 3,
-          shareCapital: 10000000,
-        },
-      },
-    },
-    {
-      id: "phone_lookup",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/phone/lookup",
-      title: "Verify Phone Number & SIM KYC",
-      shortDesc: "Telco subscriber verification & statutory NIN-SIM link confirmation",
-      description: "Validates 11-digit mobile subscriber phone numbers across Nigerian telecom operators (MTN, Airtel, Glo, 9mobile). Confirms carrier name, subscriber status, and statutory NIN-SIM linkage status.",
-      parameters: [
-        { name: "phone", type: "string", required: true, description: "11-digit Nigerian mobile number", example: "08085490982" },
-      ],
-      responseFields: [
-        { name: "telephone", type: "string", description: "Verified phone number" },
-        { name: "network", type: "string", description: "Telecommunications operator" },
-        { name: "ninLinked", type: "boolean", description: "Indicates active NIN-SIM statutory linkage" },
-        { name: "registeredName", type: "string", description: "Full name associated with subscriber record" },
-        { name: "status", type: "string", description: "Subscriber status code" },
-      ],
-      defaultPayload: {
-        phone: "08085490982",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Phone KYC validation successful.",
-        data: {
-          telephone: "08085490982",
-          network: "MTN Nigeria",
-          ninLinked: true,
-          registeredName: "ABUBAKAR MUHAMMAD",
-          status: "ACTIVE_SUBSCRIBER",
-          simRegistrationDate: "2018-03-12",
-        },
-      },
-    },
-    {
-      id: "drivers_license",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/drivers-license/verify",
-      title: "Verify FRSC Driver's License",
-      shortDesc: "Federal Road Safety Corps national license document verification",
-      description: "Validates Nigerian Driver's License credentials directly against Federal Road Safety Corps (FRSC) records. Confirms license validity, issue and expiration dates, and holder demographics.",
-      parameters: [
-        { name: "licenseNo", type: "string", required: true, description: "FRSC Driver's License number (e.g. 'ABC12345AA')", example: "ABC12345AA" },
-      ],
-      responseFields: [
-        { name: "licenseNo", type: "string", description: "License serial number" },
-        { name: "fullName", type: "string", description: "Full legal name of driver" },
-        { name: "issueDate", type: "string", description: "Original date of license issue" },
-        { name: "expiryDate", type: "string", description: "License expiration date" },
-        { name: "status", type: "string", description: "Validity state: VALID_ACTIVE or EXPIRED" },
-      ],
-      defaultPayload: {
-        licenseNo: "ABC12345AA",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "FRSC Driver's License verified successfully.",
-        data: {
-          licenseNo: "ABC12345AA",
-          fullName: "ABUBAKAR MUHAMMAD",
-          gender: "M",
-          dob: "1994-05-14",
-          issueDate: "2021-08-10",
-          expiryDate: "2026-08-09",
-          stateOfIssue: "Kano",
-          status: "VALID_ACTIVE",
-        },
-      },
-    },
-    {
-      id: "passport_verify",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/passport/verify",
-      title: "Validate NIS International Passport",
-      shortDesc: "Nigerian Immigration Service standard e-passport validation",
-      description: "Queries the Nigerian Immigration Service (NIS) database to confirm international travel passport validity, issuing authority, bio-data match, and unexpired status.",
-      parameters: [
-        { name: "passportNo", type: "string", required: true, description: "9-character passport number (e.g. 'A12345678')", example: "A12345678" },
-      ],
-      responseFields: [
-        { name: "passportNo", type: "string", description: "Verified passport number" },
-        { name: "surname", type: "string", description: "Surname on passport document" },
-        { name: "givenNames", type: "string", description: "Given names on passport document" },
-        { name: "nationality", type: "string", description: "Citizen nationality" },
-        { name: "expiryDate", type: "string", description: "Passport expiration date" },
-        { name: "status", type: "string", description: "Validity: VALID_UNEXPIRED" },
-      ],
-      defaultPayload: {
-        passportNo: "A12345678",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "NIS International Passport validated successfully.",
-        data: {
-          passportNo: "A12345678",
-          surname: "MUHAMMAD",
-          givenNames: "ABUBAKAR",
-          nationality: "NIGERIAN",
-          dob: "1994-05-14",
-          gender: "M",
-          issueDate: "2022-01-15",
-          expiryDate: "2032-01-14",
-          issuingAuthority: "NIS ABUJA",
-          status: "VALID_UNEXPIRED",
-        },
-      },
-    },
-    {
-      id: "voters_card",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/voters-card/verify",
-      title: "Verify Voter's Card (VIN / INEC)",
-      shortDesc: "Independent National Electoral Commission voter registry lookup",
-      description: "Validates 19-digit Voter Identification Numbers (VIN) against official INEC polling registers. Confirms voter registration status, polling unit, and resident LGA.",
-      parameters: [
-        { name: "vin", type: "string", required: true, description: "19-character alphanumeric Voter Identification Number", example: "90F5B12345678901234" },
-      ],
-      responseFields: [
-        { name: "vin", type: "string", description: "Verified Voter Identification Number" },
-        { name: "fullName", type: "string", description: "Registered voter full name" },
-        { name: "pollingUnit", type: "string", description: "Designated voting unit address" },
-        { name: "status", type: "string", description: "Voter status" },
-      ],
-      defaultPayload: {
-        vin: "90F5B12345678901234",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "INEC Voter Card verified.",
-        data: {
-          vin: "90F5B12345678901234",
-          fullName: "ABUBAKAR MUHAMMAD",
-          gender: "M",
-          dob: "1994-05-14",
-          state: "Kano",
-          lga: "Nassarawa",
-          pollingUnit: "004 Gwagwarwa Primary School",
-          status: "REGISTERED_VOTER",
-        },
-      },
-    },
-    {
-      id: "tin_verify",
-      category: "Identity & KYC",
-      method: "POST",
-      path: "/api/v1/tin/verify",
-      title: "Validate Joint Tax Board (JTB) TIN",
-      shortDesc: "Official Tax Identification Number validation for individuals & companies",
-      description: "Direct lookup against the Joint Tax Board (JTB) National Database. Validates personal and corporate Tax Identification Numbers, tax office assignment, and active taxpayer status.",
-      parameters: [
-        { name: "tin", type: "string", required: true, description: "10-digit or 12-digit Tax Identification Number", example: "1234567890" },
-      ],
-      responseFields: [
-        { name: "tin", type: "string", description: "Tax Identification Number" },
-        { name: "taxpayerName", type: "string", description: "Registered personal or corporate name" },
-        { name: "taxOffice", type: "string", description: "Assigned local tax office" },
-      ],
-      defaultPayload: {
-        tin: "1234567890",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Joint Tax Board TIN validated.",
-        data: {
-          tin: "1234567890",
-          taxpayerName: "SMART LINK DIGITAL TECH SOLUTIONS LTD",
-          taxOffice: "MSTO Kano",
-          taxpayerType: "CORPORATE",
-          phone: "08085490982",
-          status: "ACTIVE_TAXPAYER",
-        },
-      },
-    },
-
-    // -----------------------------------------------------------------------
-    // 2. TELECOMS & VTU AIRTIME / DATA
-    // -----------------------------------------------------------------------
-    {
-      id: "vtu_airtime",
-      category: "Telecom & VTU",
-      method: "POST",
-      path: "/api/v1/vtu/airtime",
-      title: "Automated Airtime Top-Up",
-      shortDesc: "Sub-second airtime vending across MTN, Airtel, Glo, and 9mobile",
-      description: "Executes automated VTU airtime recharge at developer wholesale discount pricing. Integrates automatic fallback across tier-1 telecom gateways with instant delivery confirmation.",
-      parameters: [
-        { name: "network", type: "string", required: true, description: "Network operator: 'MTN', 'AIRTEL', 'GLO', '9MOBILE'", example: "MTN" },
-        { name: "phone", type: "string", required: true, description: "11-digit recipient phone number", example: "08085490982" },
-        { name: "amount", type: "number", required: true, description: "Face value amount in NGN (Min: 50, Max: 50000)", example: "1000" },
-      ],
-      responseFields: [
-        { name: "reference", type: "string", description: "Unique transaction reference" },
-        { name: "network", type: "string", description: "Recipient telecom operator" },
-        { name: "amount", type: "number", description: "Amount credited to phone" },
-        { name: "cost", type: "number", description: "Discounted wholesale amount deducted from wallet" },
-        { name: "status", type: "string", description: "Delivery status: SUCCESS or PENDING" },
-      ],
-      defaultPayload: {
-        network: "MTN",
-        phone: "08085490982",
-        amount: 1000,
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Airtime vending successful.",
-        reference: "SLN_AIR_1712638255",
-        data: {
-          network: "MTN",
-          phone: "08085490982",
-          amount: 1000,
-          cost: 975.0,
-          discount: "2.5%",
-          status: "SUCCESS",
-        },
-      },
-    },
-    {
-      id: "vtu_data",
-      category: "Telecom & VTU",
-      method: "POST",
-      path: "/api/v1/vtu/data",
-      title: "Purchase Mobile SME & Direct Data",
-      shortDesc: "Instant SME, corporate gifting, and direct mobile data provisioning",
-      description: "Delivers SME, Corporate, or Direct mobile data bundles with real-time telco delivery validation and automatic retry logic across high-availability telecom carrier network rails.",
-      parameters: [
-        { name: "network", type: "string", required: true, description: "Network identifier: 'MTN', 'AIRTEL', 'GLO', '9MOBILE'", example: "MTN" },
-        { name: "phone", type: "string", required: true, description: "11-digit recipient phone number", example: "08085490982" },
-        { name: "planId", type: "string", required: true, description: "Plan variation ID from the Data Plans catalog", example: "MTN-SME-1GB" },
-      ],
-      responseFields: [
-        { name: "reference", type: "string", description: "Unique data transaction reference" },
-        { name: "dataSize", type: "string", description: "Provisioned volume (e.g. '1.0 GB SME Data')" },
-        { name: "validity", type: "string", description: "Bundle validity duration (e.g. '30 Days')" },
-        { name: "status", type: "string", description: "Delivery status: SUCCESS" },
-      ],
-      defaultPayload: {
-        network: "MTN",
-        phone: "08085490982",
-        planId: "MTN-SME-1GB",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Data bundle provisioned successfully.",
-        reference: "SLN_DAT_1712638290",
-        data: {
-          network: "MTN",
-          phone: "08085490982",
-          planId: "MTN-SME-1GB",
-          dataSize: "1.0 GB SME Data",
-          validity: "30 Days",
-          cost: 260.0,
-          status: "SUCCESS",
-        },
-      },
-    },
-    {
-      id: "vtu_data_plans",
-      category: "Telecom & VTU",
-      method: "GET",
-      path: "/api/v1/vtu/data/plans",
-      title: "Query Available Data Plans Catalog",
-      shortDesc: "Wholesale data plans, variations, sizes, and pricing catalog",
-      description: "Retrieves all currently active mobile data plans, variation plan IDs, sizes, validity periods, and developer wholesale costs across MTN, Airtel, Glo, and 9mobile.",
-      parameters: [
-        { name: "network", type: "string", required: false, description: "Filter by network: 'MTN', 'AIRTEL', 'GLO', '9MOBILE'", example: "MTN" },
-      ],
-      responseFields: [
-        { name: "plans", type: "array", description: "Array of available data variations with planId and wholesale price" },
-      ],
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        plansCount: 4,
-        plans: [
-          { planId: "MTN-SME-500MB", network: "MTN", size: "500 MB", validity: "30 Days", price: 135 },
-          { planId: "MTN-SME-1GB", network: "MTN", size: "1.0 GB", validity: "30 Days", price: 260 },
-          { planId: "MTN-SME-2GB", network: "MTN", size: "2.0 GB", validity: "30 Days", price: 520 },
-          { planId: "AIRTEL-CORP-1GB", network: "AIRTEL", size: "1.0 GB", validity: "30 Days", price: 285 },
-        ],
-      },
-    },
-    {
-      id: "vtu_airtime_to_cash",
-      category: "Telecom & VTU",
-      method: "POST",
-      path: "/api/v1/vtu/airtime-to-cash",
-      title: "Airtime-to-Cash Exchange",
-      shortDesc: "Automated airtime conversion with direct wallet cash payout",
-      description: "Generates destination transfer instructions for converting excess MTN, Airtel, or Glo airtime into cash credited directly to the developer node wallet.",
-      parameters: [
-        { name: "network", type: "string", required: true, description: "Network operator: 'MTN', 'AIRTEL', 'GLO'", example: "MTN" },
-        { name: "amount", type: "number", required: true, description: "Face value airtime amount (Min: 500)", example: "5000" },
-        { name: "senderPhone", type: "string", required: true, description: "Phone number sending the airtime", example: "08085490982" },
-      ],
-      responseFields: [
-        { name: "cashPayoutValue", type: "number", description: "Net cash amount credited to wallet" },
-        { name: "transferDestinationPhone", type: "string", description: "Dedicated SmartLink receiver phone number" },
-      ],
-      defaultPayload: {
-        network: "MTN",
-        amount: 5000,
-        senderPhone: "08085490982",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Airtime-to-cash transfer instructions generated.",
-        data: {
-          exchangeReference: "ATC_1712638330",
-          network: "MTN",
-          airtimeAmount: 5000,
-          cashPayoutValue: 4100,
-          discountRate: "18%",
-          transferDestinationPhone: "08085490982",
-          status: "AWAITING_AIRTIME_TRANSFER",
-        },
-      },
-    },
-
-    // -----------------------------------------------------------------------
-    // 3. UTILITIES & BILL PAYMENTS
-    // -----------------------------------------------------------------------
-    {
-      id: "bills_electricity_verify",
-      category: "Utility Bills",
-      method: "POST",
-      path: "/api/v1/bills/electricity/verify",
-      title: "Validate Electricity Meter Number",
-      shortDesc: "Instant meter query & customer name resolution across all Discos",
-      description: "Resolves customer account name, registered address, and meter validity across IKEDC, EKEDC, AEDC, IBEDC, KEDCO, and other electricity distribution companies prior to token purchase.",
-      parameters: [
-        { name: "disco", type: "string", required: true, description: "Disco provider: 'IKEDC', 'EKEDC', 'AEDC', 'KEDCO'", example: "IKEDC" },
-        { name: "meterNumber", type: "string", required: true, description: "Prepaid or Postpaid meter number", example: "01011234567" },
-        { name: "meterType", type: "string", required: true, description: "'prepaid' or 'postpaid'", example: "prepaid" },
-      ],
-      responseFields: [
-        { name: "customerName", type: "string", description: "Registered meter owner name" },
-        { name: "address", type: "string", description: "Physical property installation address" },
-        { name: "disco", type: "string", description: "Electricity distribution company" },
-      ],
-      defaultPayload: {
-        disco: "IKEDC",
-        meterNumber: "01011234567",
-        meterType: "prepaid",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Meter validated successfully.",
-        data: {
-          customerName: "ALHAJI IBRAHIM DANLADI",
-          address: "Plot 12 Ahmadu Bello Way, Kano",
-          meterNumber: "01011234567",
-          disco: "IKEDC",
-          meterType: "prepaid",
-          isValid: true,
-        },
-      },
-    },
-    {
-      id: "bills_electricity_pay",
-      category: "Utility Bills",
-      method: "POST",
-      path: "/api/v1/bills/electricity/pay",
-      title: "Purchase Electricity Token / Pay Bill",
-      shortDesc: "Vends 20-digit prepaid power tokens with sub-second generation",
-      description: "Purchases prepaid electricity tokens or settles postpaid utility invoices. Returns official 20-digit STS token code, unit volume, and official printable receipt.",
-      parameters: [
-        { name: "disco", type: "string", required: true, description: "Distribution company code", example: "IKEDC" },
-        { name: "meterNumber", type: "string", required: true, description: "Prepaid or postpaid meter number", example: "01011234567" },
-        { name: "amount", type: "number", required: true, description: "Purchase value in NGN", example: "5000" },
-        { name: "phone", type: "string", required: false, description: "SMS token recipient telephone", example: "08085490982" },
-      ],
-      responseFields: [
-        { name: "token", type: "string", description: "20-digit standard transfer specification (STS) recharge token" },
-        { name: "units", type: "string", description: "Electricity units credited (kWh)" },
-        { name: "receiptUrl", type: "string", description: "Direct link to printable official transaction slip" },
-      ],
-      defaultPayload: {
-        disco: "IKEDC",
-        meterNumber: "01011234567",
-        amount: 5000,
-        phone: "08085490982",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Electricity token vend successful.",
-        reference: "SLN_PWR_1712638312",
-        data: {
-          token: "4820-1928-3849-1029-4820",
-          units: "72.4 kWh",
-          amount: 5000,
-          disco: "IKEDC",
-          meterNumber: "01011234567",
-          customerName: "ALHAJI IBRAHIM DANLADI",
-          receiptUrl: "https://smartlinkng.com.ng/receipt/pwr_1712638312.pdf",
-        },
-      },
-    },
-    {
-      id: "bills_cable_verify",
-      category: "Utility Bills",
-      method: "POST",
-      path: "/api/v1/bills/cable/verify",
-      title: "Verify Cable TV Smartcard / IUC",
-      shortDesc: "Confirm customer name and current bouquet on DStv, GOtv, Startimes",
-      description: "Validates decoder smartcard or IUC numbers across MultiChoice DStv, GOtv, and Startimes, retrieving the subscriber account name, current package, and renewal due date.",
-      parameters: [
-        { name: "provider", type: "string", required: true, description: "'dstv', 'gotv', or 'startimes'", example: "gotv" },
-        { name: "smartcardNumber", type: "string", required: true, description: "10-digit Smartcard/IUC number", example: "2020123456" },
-      ],
-      responseFields: [
-        { name: "customerName", type: "string", description: "Registered decoder owner" },
-        { name: "currentPackage", type: "string", description: "Current active bouquet plan" },
-      ],
-      defaultPayload: {
-        provider: "gotv",
-        smartcardNumber: "2020123456",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Smartcard validated.",
-        data: {
-          customerName: "BELLO SULAIMAN",
-          smartcardNumber: "2020123456",
-          provider: "gotv",
-          currentPackage: "GOtv Jolli",
-          dueDate: "2026-11-01",
-        },
-      },
-    },
-    {
-      id: "bills_cable_pay",
-      category: "Utility Bills",
-      method: "POST",
-      path: "/api/v1/bills/cable/pay",
-      title: "Renew Cable TV Subscription",
-      shortDesc: "Instant bouquet activation and renewal across DStv, GOtv, Startimes",
-      description: "Submits payment to renew or upgrade cable TV subscriptions. Automatically restores channels within 2 minutes via direct MultiChoice / Startimes API gateways.",
-      parameters: [
-        { name: "provider", type: "string", required: true, description: "'dstv', 'gotv', 'startimes'", example: "gotv" },
-        { name: "smartcardNumber", type: "string", required: true, description: "10-digit Smartcard/IUC number", example: "2020123456" },
-        { name: "packageCode", type: "string", required: true, description: "Bouquet package code", example: "gotv-jolli" },
-      ],
-      responseFields: [
-        { name: "status", type: "string", description: "Subscription status: SUCCESS" },
-        { name: "renewalReference", type: "string", description: "Official operator transaction reference" },
-      ],
-      defaultPayload: {
-        provider: "gotv",
-        smartcardNumber: "2020123456",
-        packageCode: "gotv-jolli",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Cable subscription renewed successfully.",
-        reference: "SLN_CAB_1712638340",
-        data: {
-          provider: "gotv",
-          smartcardNumber: "2020123456",
-          packageName: "GOtv Jolli",
-          amount: 4850,
-          status: "SUCCESS",
-        },
-      },
-    },
-
-    // -----------------------------------------------------------------------
-    // 4. EDUCATION SCRATCH CARDS & EXAM PINS
-    // -----------------------------------------------------------------------
-    {
-      id: "education_waec",
-      category: "Education Pins",
-      method: "POST",
-      path: "/api/v1/education/waec",
-      title: "Purchase WAEC Result Checker PIN",
-      shortDesc: "Vends official West African Examinations Council scratch cards",
-      description: "Automated generation of official WAEC Result Checker PINs and serial numbers for candidate result verification on waecdirect.org.",
-      parameters: [
-        { name: "quantity", type: "number", required: false, description: "Number of PINs to purchase (Default: 1)", example: "1" },
-      ],
-      responseFields: [
-        { name: "cards", type: "array", description: "Array of serial numbers and PINs" },
-      ],
-      defaultPayload: {
-        quantity: 1,
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "WAEC Scratch Card PIN(s) purchased successfully.",
-        data: {
-          examType: "WAEC",
-          quantity: 1,
-          unitCost: 3500,
-          cards: [
-            { serialNumber: "WAEC1712638350", pin: "482019283849", instructions: "Visit https://www.waecdirect.org to check your result." },
-          ],
-        },
-      },
-    },
-    {
-      id: "education_neco",
-      category: "Education Pins",
-      method: "POST",
-      path: "/api/v1/education/neco",
-      title: "Purchase NECO Result Token PIN",
-      shortDesc: "National Examinations Council result verification tokens",
-      description: "Generates authentic NECO Result Checker tokens for SSCE (Internal & External) result lookup on result.neco.gov.ng.",
-      parameters: [
-        { name: "quantity", type: "number", required: false, description: "Number of tokens to purchase", example: "1" },
-      ],
-      responseFields: [
-        { name: "tokens", type: "array", description: "Array of generated NECO tokens" },
-      ],
-      defaultPayload: {
-        quantity: 1,
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "NECO Result Token(s) generated.",
-        data: {
-          examType: "NECO",
-          quantity: 1,
-          unitCost: 1200,
-          tokens: [
-            { token: "982019482012", instructions: "Visit https://result.neco.gov.ng to check your result." },
-          ],
-        },
-      },
-    },
-    {
-      id: "education_nabteb",
-      category: "Education Pins",
-      method: "POST",
-      path: "/api/v1/education/nabteb",
-      title: "Purchase NABTEB Scratch Card",
-      shortDesc: "National Business and Technical Examinations Board result card",
-      description: "Generates genuine NABTEB scratch card PIN and serial number for checking NBC/NTC examination results online.",
-      parameters: [],
-      responseFields: [
-        { name: "pin", type: "string", description: "Recharge PIN" },
-        { name: "serialNumber", type: "string", description: "Serial number" },
-      ],
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "NABTEB Scratch Card generated.",
-        data: {
-          examType: "NABTEB",
-          pin: "782910482910",
-          serialNumber: "NAB1712638360",
-          unitCost: 1500,
-        },
-      },
-    },
-    {
-      id: "education_jamb",
-      category: "Education Pins",
-      method: "POST",
-      path: "/api/v1/education/jamb",
-      title: "Validate JAMB Profile & Vend e-PIN",
-      shortDesc: "UTME / Direct Entry registration e-PIN vending via profile code",
-      description: "Validates 10-digit JAMB Profile Code, resolves candidate registration name, and vends official UTME or Direct Entry registration e-PIN directly.",
-      parameters: [
-        { name: "profileCode", type: "string", required: true, description: "10-digit candidate JAMB Profile Code", example: "1234567890" },
-      ],
-      responseFields: [
-        { name: "candidateName", type: "string", description: "Candidate legal name registered with JAMB" },
-        { name: "epin", type: "string", description: "Official UTME registration e-PIN" },
-      ],
-      defaultPayload: {
-        profileCode: "1234567890",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "JAMB e-PIN generated successfully.",
-        data: {
-          profileCode: "1234567890",
-          candidateName: "ABUBAKAR MUHAMMAD",
-          epin: "849201948201",
-          examType: "UTME_WITH_MOCK",
-          cost: 7700,
-        },
-      },
-    },
-
-    // -----------------------------------------------------------------------
-    // 5. WALLET, VIRTUAL ACCOUNTS & FINANCIAL RAILS
-    // -----------------------------------------------------------------------
-    {
-      id: "wallet_balance",
-      category: "Wallet & Banking",
-      method: "GET",
-      path: "/api/v1/wallet/balance",
-      title: "Query Developer Ledger Balance",
-      shortDesc: "Real-time ledger balance, currency, and overdraft limit",
-      description: "Retrieves the current available spendable balance, reserved balance, and automated auto-credit status of your developer node wallet.",
-      parameters: [],
-      responseFields: [
-        { name: "walletBalance", type: "number", description: "Available spendable balance in NGN" },
-        { name: "currency", type: "string", description: "Currency code (NGN)" },
-      ],
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        walletBalance: 250000.0,
-        currency: "NGN",
-        tier: "ENTERPRISE_DEVELOPER",
-        autoFundingActive: true,
-      },
-    },
-    {
-      id: "wallet_virtual_account",
-      category: "Wallet & Banking",
-      method: "POST",
-      path: "/api/v1/wallet/virtual-account",
-      title: "Generate Dedicated Virtual Funding Account",
-      shortDesc: "Automated instant ledger top-up via permanent Wema / Moniepoint NUBAN",
-      description: "Generates or retrieves a permanent dedicated NUBAN virtual bank account tied directly to your developer ledger. Any bank transfer sent to this account credits your developer balance instantly.",
-      parameters: [
-        { name: "name", type: "string", required: false, description: "Account label name", example: "FINTECH PAYMENTS NODE" },
-      ],
-      responseFields: [
-        { name: "bankName", type: "string", description: "Partner bank institution" },
-        { name: "accountNumber", type: "string", description: "10-digit dedicated NUBAN" },
-        { name: "accountName", type: "string", description: "Account name registered with NIBSS" },
-      ],
-      defaultPayload: {
-        name: "PRIMARY COMMERCE NODE",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Dedicated virtual account active.",
-        virtualAccount: {
-          bankName: "Wema Bank / Moniepoint MFB",
-          accountNumber: "8085490982",
-          accountName: "SMARTLINK / PRIMARY COMMERCE NODE",
-          currency: "NGN",
-          status: "ACTIVE",
-          settlementMode: "INSTANT_AUTO_CREDIT",
-        },
-      },
-    },
-    {
-      id: "transactions_verify",
-      category: "Wallet & Banking",
-      method: "GET",
-      path: "/api/v1/transactions/verify",
-      title: "Query & Verify Transaction Status",
-      shortDesc: "Idempotent status lookup using unique SmartLink transaction reference",
-      description: "Queries the complete execution lifecycle, telco delivery receipt, and upstream provider confirmation for any transaction using your reference.",
-      parameters: [
-        { name: "reference", type: "string", required: true, description: "Transaction reference string", example: "SLN_NIN_1712638192" },
-      ],
-      responseFields: [
-        { name: "status", type: "string", description: "Execution state: 'SUCCESS', 'PENDING', or 'FAILED'" },
-        { name: "amount", type: "number", description: "Transaction value" },
-        { name: "receiptUrl", type: "string", description: "Verifiable transaction receipt URL" },
-      ],
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        transaction: {
-          reference: "SLN_NIN_1712638192",
-          status: "SUCCESS",
-          type: "NIN_VERIFICATION",
-          amount: 150.0,
-          completedAt: "2026-10-10T08:15:20Z",
-          receiptUrl: "https://smartlinkng.com.ng/slips/nin_72819201.pdf",
-        },
-      },
-    },
-    {
-      id: "webhooks_test",
-      category: "Wallet & Banking",
-      method: "POST",
-      path: "/api/v1/webhooks/test",
-      title: "Webhook Event Delivery Test",
-      shortDesc: "Simulates test event dispatch with valid HMAC-SHA512 signature",
-      description: "Sends a sample webhook notification payload to your configured server endpoint to verify signature validation and server-side handling.",
-      parameters: [
-        { name: "event", type: "string", required: false, description: "Event type: 'charge.success', 'identity.verified'", example: "charge.success" },
-      ],
-      responseFields: [
-        { name: "dispatchedEvent", type: "object", description: "Full event payload sent to destination" },
-      ],
-      defaultPayload: {
-        event: "charge.success",
-      },
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        message: "Mock webhook test payload dispatched successfully.",
-        dispatchedEvent: {
-          event: "charge.success",
-          data: {
-            reference: "SLN_EVT_1712638380",
-            amount: 5000,
-            currency: "NGN",
-            status: "SUCCESS",
-          },
-        },
-      },
-    },
-    {
-      id: "providers_status",
-      category: "Wallet & Banking",
-      method: "GET",
-      path: "/api/v1/providers/status",
-      title: "Upstream Provider Gateway SLA & Health",
-      shortDesc: "Real-time latency, uptime, and operational health of all upstream rails",
-      description: "Public real-time SLA health, response latency (ms), and operational status across all upstream telco, identity, and payment rail providers.",
-      parameters: [],
-      sampleResponse: {
-        status: "success",
-        code: 200,
-        overallStatus: "ALL_SYSTEMS_OPERATIONAL",
-        uptimePercentage: 99.98,
-        providersCount: 7,
-        providers: [
-          { id: "rail_banking", name: "Direct Bank & Virtual Accounts Rail", status: "OPERATIONAL", latencyMs: 142, uptime: "99.99%" },
-          { id: "rail_vtu", name: "National Telecom & Data Network Rail", status: "OPERATIONAL", latencyMs: 240, uptime: "99.97%" },
-          { id: "rail_utilities", name: "National Power Discos & Cable TV Rail", status: "OPERATIONAL", latencyMs: 285, uptime: "99.96%" },
-          { id: "rail_nin", name: "National Identity (NIMC / NIN) Clearing Rail", status: "OPERATIONAL", latencyMs: 380, uptime: "99.92%" },
-          { id: "rail_bvn", name: "Banking & BVN Identity Clearing Rail", status: "OPERATIONAL", latencyMs: 340, uptime: "99.94%" },
-          { id: "rail_cac", name: "Corporate Affairs & Business Registry Rail", status: "OPERATIONAL", latencyMs: 295, uptime: "99.97%" },
-        ],
-      },
-    },
-  ];
-
-  // Guides definition
-  const guides = [
-    { id: "guide_overview", label: "Overview & Architecture", icon: Globe },
-    { id: "guide_auth", label: "Authentication & Security Protocols", icon: Lock },
-    { id: "guide_keys", label: "Dashboard API Keys & Sandbox Access", icon: KeyRound },
-    { id: "guide_webhooks", label: "Webhooks & HMAC Signatures", icon: Webhook },
-    { id: "guide_sdks", label: "SDKs & Code Libraries", icon: Code },
-    { id: "guide_errors", label: "Status Codes & Error Directory", icon: AlertTriangle },
-  ];
-
-  // Active endpoint calculation
-  const activeEndpoint = useMemo(() => {
-    return endpoints.find((ep) => ep.id === selectedItem) || endpoints[0];
-  }, [selectedItem, endpoints]);
-
-  const isGuideActive = selectedItem.startsWith("guide_");
-
-  // Keep sandbox payload text in sync when endpoint changes
   useEffect(() => {
-    if (!isGuideActive) {
-      if (activeEndpoint.defaultPayload) {
-        setSandboxPayloadText(JSON.stringify(activeEndpoint.defaultPayload, null, 2));
-      } else {
-        setSandboxPayloadText("{}");
-      }
-      setSandboxResponse(null);
-      setSandboxStatusCode(null);
-      setSandboxLatency(null);
-      setJsonValidationError(null);
+    loadLiveMetadata();
+  }, [loadLiveMetadata]);
+
+  useEffect(() => {
+    setPayloadText(selectedEndpoint.defaultPayload ? JSON.stringify(selectedEndpoint.defaultPayload, null, 2) : "{}");
+    setPathParamInput(selectedEndpoint.defaultPathParam || "");
+    setQueryInput(selectedEndpoint.defaultQuery || "");
+    setLiveResult(null);
+  }, [selectedEndpoint]);
+
+  const resolvedRelativeUrl = useMemo(() => {
+    let targetPath = selectedEndpoint.path;
+    if (targetPath.includes(":reference")) {
+      targetPath = targetPath.replace(":reference", encodeURIComponent(pathParamInput.trim() || "SL-REF-EXAMPLE"));
     }
-  }, [selectedItem, isGuideActive]);
-
-  // Execute Sandbox Request against `/api/v1/sandbox/execute`
-  const executeSandboxRequest = async () => {
-    setSandboxIsExecuting(true);
-    setSandboxResponse(null);
-    setSandboxStatusCode(null);
-    setJsonValidationError(null);
-    const start = performance.now();
-
-    try {
-      let parsedPayload = {};
-      try {
-        parsedPayload = JSON.parse(sandboxPayloadText || "{}");
-      } catch (err: any) {
-        setJsonValidationError("Invalid JSON: " + err.message);
-        setSandboxStatusCode(400);
-        setSandboxResponse({
-          status: "error",
-          code: 400,
-          error: "Malformed JSON payload: " + err.message,
-        });
-        setSandboxLatency(Math.round(performance.now() - start));
-        setSandboxIsExecuting(false);
-        return;
-      }
-
-      const res = await fetch("/api/v1/sandbox/execute", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          endpoint: activeEndpoint.path,
-          method: activeEndpoint.method,
-          headers: {
-            Authorization: `Bearer ${sandboxApiKey}`,
-          },
-          payload: parsedPayload,
-          mockMode: true,
-        }),
-      });
-
-      const data = await res.json();
-      const elapsed = Math.round(performance.now() - start);
-      setSandboxStatusCode(res.status);
-      setSandboxLatency(elapsed);
-      setSandboxResponse(data);
-    } catch (err: any) {
-      const elapsed = Math.round(performance.now() - start);
-      setSandboxStatusCode(500);
-      setSandboxLatency(elapsed);
-      setSandboxResponse({
-        status: "error",
-        code: 500,
-        error: "Sandbox execution network error: " + (err?.message || "Failed to contact local server"),
-      });
-    } finally {
-      setSandboxIsExecuting(false);
+    if (targetPath.includes(":slipId")) {
+      targetPath = targetPath.replace(":slipId", encodeURIComponent(pathParamInput.trim() || "SLIP-EXAMPLE01"));
     }
-  };
-
-  // Filtered Endpoints by search query
-  const filteredEndpoints = useMemo(() => {
-    if (!searchQuery.trim()) return endpoints;
-    const q = searchQuery.toLowerCase();
-    return endpoints.filter(
-      (ep) =>
-        ep.title.toLowerCase().includes(q) ||
-        ep.path.toLowerCase().includes(q) ||
-        ep.category.toLowerCase().includes(q) ||
-        ep.shortDesc.toLowerCase().includes(q) ||
-        ep.description.toLowerCase().includes(q)
-    );
-  }, [endpoints, searchQuery]);
-
-  // Code snippet generators
-  const getDynamicCurl = (ep: EndpointDefinition) => {
-    const payloadStr = ep.defaultPayload ? JSON.stringify(ep.defaultPayload, null, 2) : "{}";
-    const baseUrl = activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng";
-    const key = activeEnvironment === "production" ? "sk_live_your_secret_key" : sandboxApiKey;
-
-    if (ep.method === "GET") {
-      return `curl -X GET "${baseUrl}${ep.path}" \\
-  -H "Authorization: Bearer ${key}" \\
-  -H "Accept: application/json"`;
+    if (selectedEndpoint.method === "GET" && queryInput.trim()) {
+      targetPath += `?${queryInput.trim().replace(/^\?/, "")}`;
     }
-    return `curl -X POST "${baseUrl}${ep.path}" \\
-  -H "Authorization: Bearer ${key}" \\
-  -H "Content-Type: application/json" \\
-  -d '${payloadStr}'`;
-  };
+    return targetPath;
+  }, [selectedEndpoint, pathParamInput, queryInput]);
 
-  const getDynamicNode = (ep: EndpointDefinition) => {
-    const payloadStr = ep.defaultPayload ? JSON.stringify(ep.defaultPayload, null, 2) : "{}";
-    const baseUrl = activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng";
-    const key = activeEnvironment === "production" ? "sk_live_your_secret_key" : sandboxApiKey;
+  const filteredCategories = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const categories: EndpointCategory[] = [
+      "Catalog & System",
+      "Wallet & Transactions",
+      "Identity & KYC",
+      "Telecom & VTU",
+      "Utility Bills",
+    ];
+    return categories
+      .map((cat) => ({
+        category: cat,
+        items: ENDPOINTS.filter(
+          (ep) =>
+            ep.category === cat &&
+            (!q ||
+              ep.title.toLowerCase().includes(q) ||
+              ep.path.toLowerCase().includes(q) ||
+              ep.shortDesc.toLowerCase().includes(q))
+        ),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [searchQuery]);
 
-    if (ep.method === "GET") {
-      return `import axios from 'axios';
+  const codeSnippet = useMemo(() => {
+    const fullUrl = `${PRODUCTION_BASE_URL}${resolvedRelativeUrl}`;
+    const maskedKey = apiKeyInput.trim() ? apiKeyInput.trim() : "YOUR_API_KEY_HERE";
+    const idemHeader = selectedEndpoint.supportsIdempotency
+      ? idempotencyKey.trim() || "req_unique_001"
+      : "";
+    const rawBody = selectedEndpoint.method === "POST" ? payloadText : "";
 
-const response = await axios.get('${baseUrl}${ep.path}', {
-  headers: {
-    'Authorization': 'Bearer ${key}',
-    'Accept': 'application/json'
+    if (codeLang === "curl") {
+      const headers = [
+        selectedEndpoint.requiresAuth ? `  -H "Authorization: Bearer ${maskedKey}"` : null,
+        selectedEndpoint.method === "POST" ? `  -H "Content-Type: application/json"` : null,
+        idemHeader ? `  -H "X-Idempotency-Key: ${idemHeader}"` : null,
+      ]
+        .filter(Boolean)
+        .join(" \\\n");
+      const dataPart = selectedEndpoint.method === "POST" ? ` \\\n  -d '${rawBody}'` : "";
+      return `curl -X ${selectedEndpoint.method} "${fullUrl}"${headers ? ` \\\n${headers}` : ""}${dataPart}`;
+    }
+
+    if (codeLang === "node") {
+      const headersObj: Record<string, string> = {};
+      if (selectedEndpoint.requiresAuth) headersObj["Authorization"] = `Bearer ${maskedKey}`;
+      if (selectedEndpoint.method === "POST") headersObj["Content-Type"] = "application/json";
+      if (idemHeader) headersObj["X-Idempotency-Key"] = idemHeader;
+
+      return `const controller = new AbortController();
+setTimeout(() => controller.abort(), 30000);
+
+const response = await fetch("${fullUrl}", {
+  method: "${selectedEndpoint.method}",
+  headers: ${JSON.stringify(headersObj, null, 2)},${
+    selectedEndpoint.method === "POST" ? `\n  body: JSON.stringify(${rawBody}),` : ""
   }
+  signal: controller.signal
 });
 
-console.log('API Status:', response.data.status);
-console.log('Result:', response.data);`;
+const data = await response.json();
+console.log(data);`;
     }
-    return `import axios from 'axios';
 
-const payload = ${payloadStr};
-
-const response = await axios.post(
-  '${baseUrl}${ep.path}',
-  payload,
-  {
-    headers: {
-      'Authorization': 'Bearer ${key}',
-      'Content-Type': 'application/json'
-    }
-  }
-);
-
-console.log('API Status:', response.data.status);
-console.log('Result:', response.data);`;
-  };
-
-  const getDynamicPython = (ep: EndpointDefinition) => {
-    const payloadStr = ep.defaultPayload ? JSON.stringify(ep.defaultPayload, null, 2) : "{}";
-    const baseUrl = activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng";
-    const key = activeEnvironment === "production" ? "sk_live_your_secret_key" : sandboxApiKey;
-
-    if (ep.method === "GET") {
+    if (codeLang === "python") {
+      const headersLines = [
+        selectedEndpoint.requiresAuth ? `    "Authorization": "Bearer ${maskedKey}",` : null,
+        selectedEndpoint.method === "POST" ? `    "Content-Type": "application/json",` : null,
+        idemHeader ? `    "X-Idempotency-Key": "${idemHeader}",` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
       return `import requests
 
-url = "${baseUrl}${ep.path}"
 headers = {
-    "Authorization": "Bearer ${key}",
-    "Accept": "application/json"
+${headersLines}
 }
-
-response = requests.get(url, headers=headers)
-print(response.json())`;
+${
+  selectedEndpoint.method === "POST"
+    ? `payload = ${rawBody.replace(/\btrue\b/g, "True").replace(/\bfalse\b/g, "False").replace(/\bnull\b/g, "None")}\n\nresp = requests.post("${fullUrl}", json=payload, headers=headers, timeout=30)`
+    : `\nresp = requests.get("${fullUrl}", headers=headers, timeout=30)`
+}
+print(resp.status_code, resp.json())`;
     }
-    return `import requests
 
-url = "${baseUrl}${ep.path}"
-payload = ${payloadStr}
-headers = {
-    "Authorization": "Bearer ${key}",
-    "Content-Type": "application/json"
-}
-
-response = requests.post(url, json=payload, headers=headers)
-print(response.json())`;
-  };
-
-  const getDynamicPhp = (ep: EndpointDefinition) => {
-    const payloadStr = ep.defaultPayload ? JSON.stringify(ep.defaultPayload, null, 2) : "{}";
-    const baseUrl = activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng";
-    const key = activeEnvironment === "production" ? "sk_live_your_secret_key" : sandboxApiKey;
-
-    if (ep.method === "GET") {
+    if (codeLang === "php") {
       return `<?php
-$curl = curl_init();
-
-curl_setopt_array($curl, [
-  CURLOPT_URL => "${baseUrl}${ep.path}",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HTTPHEADER => [
-    "Authorization: Bearer ${key}",
-    "Accept: application/json"
-  ],
+$ch = curl_init("${fullUrl}");
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+curl_setopt($ch, CURLOPT_CUSTOMREQUEST, "${selectedEndpoint.method}");
+curl_setopt($ch, CURLOPT_HTTPHEADER, [
+  ${selectedEndpoint.requiresAuth ? `"Authorization: Bearer ${maskedKey}",` : ""}
+  ${selectedEndpoint.method === "POST" ? `"Content-Type: application/json",` : ""}
+  ${idemHeader ? `"X-Idempotency-Key: ${idemHeader}",` : ""}
 ]);
-
-$response = curl_exec($curl);
-curl_close($curl);
+${selectedEndpoint.method === "POST" ? `curl_setopt($ch, CURLOPT_POSTFIELDS, '${rawBody.replace(/'/g, "\\'")}');` : ""}
+$response = curl_exec($ch);
+curl_close($ch);
 echo $response;`;
     }
-    return `<?php
-$curl = curl_init();
-$payload = json_encode(${payloadStr});
 
-curl_setopt_array($curl, [
-  CURLOPT_URL => "${baseUrl}${ep.path}",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => $payload,
-  CURLOPT_HTTPHEADER => [
-    "Authorization: Bearer ${key}",
-    "Content-Type: application/json"
-  ],
-]);
+    return `package main
 
-$response = curl_exec($curl);
-curl_close($curl);
-echo $response;`;
+import (
+  "bytes"
+  "fmt"
+  "io"
+  "net/http"
+  "time"
+)
+
+func main() {
+  client := &http.Client{Timeout: 30 * time.Second}
+  ${
+    selectedEndpoint.method === "POST"
+      ? `body := []byte(\`${rawBody}\`)\n  req, _ := http.NewRequest("POST", "${fullUrl}", bytes.NewBuffer(body))`
+      : `req, _ := http.NewRequest("GET", "${fullUrl}", nil)`
+  }
+  ${selectedEndpoint.requiresAuth ? `req.Header.Set("Authorization", "Bearer ${maskedKey}")` : ""}
+  ${selectedEndpoint.method === "POST" ? `req.Header.Set("Content-Type", "application/json")` : ""}
+  ${idemHeader ? `req.Header.Set("X-Idempotency-Key", "${idemHeader}")` : ""}
+  resp, err := client.Do(req)
+  if err != nil { panic(err) }
+  defer resp.Body.Close()
+  out, _ := io.ReadAll(resp.Body)
+  fmt.Println(resp.StatusCode, string(out))
+}`;
+  }, [codeLang, resolvedRelativeUrl, selectedEndpoint, apiKeyInput, payloadText, idempotencyKey]);
+
+  const handleCopySnippet = async () => {
+    try {
+      await navigator.clipboard.writeText(codeSnippet);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {}
   };
 
-  const currentCodeSnippet = useMemo(() => {
-    switch (selectedLanguage) {
-      case "node":
-        return getDynamicNode(activeEndpoint);
-      case "python":
-        return getDynamicPython(activeEndpoint);
-      case "php":
-        return getDynamicPhp(activeEndpoint);
-      case "curl":
-      default:
-        return getDynamicCurl(activeEndpoint);
-    }
-  }, [activeEndpoint, selectedLanguage, sandboxApiKey, activeEnvironment]);
+  const handleCopyResponse = async () => {
+    if (!liveResult?.body) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(liveResult.body, null, 2));
+      setCopiedResponse(true);
+      setTimeout(() => setCopiedResponse(false), 1800);
+    } catch {}
+  };
 
-  const categories = ["Identity & KYC", "Telecom & VTU", "Utility Bills", "Education Pins", "Wallet & Banking"] as const;
+  const handleExecuteLiveRequest = async () => {
+    if (selectedEndpoint.requiresAuth && !apiKeyInput.trim()) {
+      setLiveResult({
+        status: 401,
+        durationMs: 0,
+        body: {
+          status: "error",
+          code: 401,
+          error: "Enter your live Bearer sk_live_... API key above to execute this endpoint.",
+          errorCode: "API_KEY_REQUIRED",
+        },
+      });
+      return;
+    }
+
+    let parsedBody: any = undefined;
+    if (selectedEndpoint.method === "POST") {
+      try {
+        parsedBody = JSON.parse(payloadText || "{}");
+      } catch (e: any) {
+        setLiveResult({
+          status: 400,
+          durationMs: 0,
+          body: {
+            status: "error",
+            code: 400,
+            error: `Invalid JSON request body: ${e?.message}`,
+            errorCode: "INVALID_JSON",
+          },
+        });
+        return;
+      }
+    }
+
+    setIsExecuting(true);
+    const start = performance.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
+
+    try {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+      if (selectedEndpoint.requiresAuth && apiKeyInput.trim()) {
+        headers["Authorization"] = `Bearer ${apiKeyInput.trim()}`;
+      }
+      if (selectedEndpoint.method === "POST") {
+        headers["Content-Type"] = "application/json";
+        if (idempotencyKey.trim()) {
+          headers["X-Idempotency-Key"] = idempotencyKey.trim();
+        }
+      }
+
+      const res = await fetch(resolvedRelativeUrl, {
+        method: selectedEndpoint.method,
+        headers,
+        body: selectedEndpoint.method === "POST" ? JSON.stringify(parsedBody) : undefined,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      const durationMs = Math.round(performance.now() - start);
+      const contentType = String(res.headers.get("content-type") || "").toLowerCase();
+      if (res.ok && contentType.includes("application/pdf")) {
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = `smartlink-slip-${Date.now()}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(objUrl);
+        setLiveResult({
+          status: res.status,
+          durationMs,
+          body: {
+            status: "success",
+            code: res.status,
+            contentType: "application/pdf",
+            bytes: blob.size,
+            message: "Official PDF slip downloaded.",
+          },
+        });
+        return;
+      }
+      const rawText = await res.text();
+      let parsedRes: any;
+      try {
+        parsedRes = JSON.parse(rawText);
+      } catch {
+        parsedRes = { rawText };
+      }
+      setLiveResult({ status: res.status, durationMs, body: parsedRes });
+    } catch (err: any) {
+      clearTimeout(timer);
+      setLiveResult({
+        status: 504,
+        durationMs: Math.round(performance.now() - start),
+        body: {
+          status: "error",
+          code: 504,
+          error: err?.name === "AbortError" ? "Request timed out after 35s." : err?.message || "Network request failed.",
+          errorCode: "REQUEST_TIMEOUT",
+        },
+      });
+    } finally {
+      setIsExecuting(false);
+    }
+  };
+
+  const handleDownloadSlip = async (slipUrl: string) => {
+    if (!slipUrl || !apiKeyInput.trim()) return;
+    setDownloadingSlip(true);
+    try {
+      const relUrl = slipUrl.replace(/^https?:\/\/[^/]+/, "");
+      const res = await fetch(relUrl, {
+        headers: { Authorization: `Bearer ${apiKeyInput.trim()}` },
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = `smartlink-slip-${Date.now()}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch {} finally {
+      setDownloadingSlip(false);
+    }
+  };
+
+  const returnedSlipUrl = liveResult?.body?.data?.slipUrl as string | undefined;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col font-sans selection:bg-[#0F2D5C] selection:text-white">
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans antialiased">
       <SEOHead
-        title="SmartLink NG Developer Hub | Official Identity Verification & Fintech APIs"
-        description="Comprehensive developer REST API documentation with interactive sandbox, live endpoint testing, OpenAPI 3.0 specs, and code snippets for NIN, BVN, VTU airtime, and electricity bills."
+        title={`Developer API Reference | ${siteName || "SmartLink NG"}`}
+        description="Production REST API documentation, OpenAPI 3.0 specification, and interactive API Explorer for SmartLink NG (smartlinkng.com.ng)."
         canonicalUrl="https://smartlinkng.com.ng/api-docs"
       />
 
-      {/* =========================================================================
-          TOP PERSISTENT DEVELOPER NAV HEADER (High Contrast & SmartLink Navy Theme)
-      ========================================================================= */}
-      <header className="sticky top-0 z-40 bg-white border-b border-[#CBD5E1] px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between shadow-xs">
-        {/* Left: Mobile Toggle & Brand Logo */}
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(!mobileSidebarOpen)}
-            className="lg:hidden p-1.5 rounded-lg text-[#0F2D5C] hover:bg-[#F1F5F9] cursor-pointer"
-            aria-label="Toggle navigation"
-          >
-            {mobileSidebarOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onNavigateHome}
-            className="flex items-center gap-3 text-left cursor-pointer group"
-          >
-            <img
-              src={activeLogo}
-              alt={siteName || "Smart Link NG"}
-              className="h-8 sm:h-9 w-auto object-contain"
-            />
-            <div className="hidden sm:block border-l border-[#CBD5E1] pl-3 py-0.5">
-              <div className="flex items-center gap-2">
-                <span className="font-extrabold text-sm tracking-tight text-[#0F2D5C] group-hover:text-[#17407E] transition-colors">
-                  Developer Portal
-                </span>
-                <span className="text-[10px] font-mono text-[#0F2D5C] bg-[#0F2D5C]/10 border border-[#0F2D5C]/30 px-1.5 py-0.2 rounded font-bold">
-                  v1.4.0
+      {/* Sticky Top Header */}
+      <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="lg:hidden p-2 rounded-md border border-slate-200 text-slate-700 hover:bg-slate-100"
+              aria-label="Toggle endpoint navigation"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+            <button
+              type="button"
+              onClick={onNavigateHome}
+              className="flex items-center gap-2.5 text-left group"
+            >
+              <img
+                src={activeLogo}
+                alt={siteName || "SmartLink NG"}
+                className="h-8 w-auto object-contain rounded-md"
+              />
+              <div className="hidden sm:flex items-center gap-2 border-l border-slate-200 pl-2.5">
+                <span className="font-semibold text-sm tracking-tight text-slate-900">Developer Hub</span>
+                <span className="px-1.5 py-0.5 text-[11px] font-mono font-semibold bg-slate-100 text-slate-700 border border-slate-200 rounded">
+                  v2.0
                 </span>
               </div>
-              <p className="text-[10.5px] text-[#475569] font-medium">
-                Enterprise Identity &amp; Financial Rails
-              </p>
-            </div>
-          </button>
-        </div>
-
-        {/* Center: Environment Toggle & Base URL */}
-        <div className="hidden md:flex items-center gap-3">
-          <div className="flex items-center bg-[#F1F5F9] p-1 rounded-lg border border-[#CBD5E1]">
-            <button
-              type="button"
-              onClick={() => setActiveEnvironment("sandbox")}
-              className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
-                activeEnvironment === "sandbox"
-                  ? "bg-[#0F2D5C] text-white shadow-xs"
-                  : "text-[#475569] hover:text-[#0F2D5C]"
-              }`}
-            >
-              Sandbox Testbed
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveEnvironment("production")}
-              className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
-                activeEnvironment === "production"
-                  ? "bg-[#0F2D5C] text-white shadow-xs"
-                  : "text-[#475569] hover:text-[#0F2D5C]"
-              }`}
-            >
-              Live Production
             </button>
           </div>
 
-          <div className="flex items-center gap-2 px-3 py-1 bg-[#F8FAFC] rounded-lg border border-[#CBD5E1] text-xs text-[#0F172A] font-mono font-medium">
-            <span className="text-[#475569] font-bold">Base:</span>
-            <span className="text-[#0F2D5C] font-extrabold">
-              {activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng"}
-            </span>
-            <button
-              type="button"
-              onClick={() => handleCopy(
-                activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng",
-                "base_url"
-              )}
-              className="text-[#475569] hover:text-[#0F2D5C] cursor-pointer ml-1"
-              title="Copy Base URL"
+          <div className="hidden md:flex items-center gap-5 text-xs font-medium text-slate-600">
+            <a href="#gateway-status" className="hover:text-slate-900 transition-colors">
+              Gateway Status
+            </a>
+            <a href="#security-webhooks" className="hover:text-slate-900 transition-colors">
+              Webhooks & Security
+            </a>
+            <a
+              href="/api/v1/openapi.json"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 text-blue-700 hover:text-blue-800"
             >
-              {copiedField === "base_url" ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-            </button>
+              <FileText className="w-3.5 h-3.5" />
+              OpenAPI JSON
+            </a>
+            <a
+              href="/api/v1/postman.json"
+              download="smartlink-postman-collection.json"
+              className="inline-flex items-center gap-1.5 text-blue-700 hover:text-blue-800"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Postman Collection
+            </a>
           </div>
-        </div>
 
-        {/* Right Action Controls */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              if (currentUser && onNavigateToDashboardApiKeys) {
-                onNavigateToDashboardApiKeys();
-              } else {
-                setSelectedItem("guide_keys");
-              }
-            }}
-            className="px-3 sm:px-3.5 py-1.5 bg-[#0F2D5C] hover:bg-[#17407E] text-white font-bold text-xs rounded-lg transition-all shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95"
-          >
-            <KeyRound className="h-3.5 w-3.5 text-amber-300" />
-            <span>{currentUser ? "My Dashboard Keys" : "Get API Keys"}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleDownloadFile("/openapi.json", "smartlink-openapi.json")}
-            className="hidden sm:flex px-3 py-1.5 bg-white hover:bg-[#F8FAFC] text-[#0F2D5C] font-bold text-xs rounded-lg border border-[#CBD5E1] transition-all items-center gap-1.5 cursor-pointer active:scale-95 shadow-2xs"
-          >
-            <Download className="h-3.5 w-3.5 text-[#0F2D5C]" />
-            <span>OpenAPI 3.0</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleDownloadFile("/api/v1/postman.json", "smartlink-postman-collection.json")}
-            className="hidden lg:flex px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-950 font-bold text-xs rounded-lg border border-amber-300 transition-all items-center gap-1.5 cursor-pointer active:scale-95 shadow-2xs"
-          >
-            <Download className="h-3.5 w-3.5 text-amber-700" />
-            <span>Postman</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onNavigateHome}
-            className="p-1.5 text-[#0F2D5C] hover:bg-[#F1F5F9] rounded-lg cursor-pointer transition-colors"
-            title="Return to Main Portal"
-          >
-            <Home className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2.5">
+            {currentUser ? (
+              <button
+                type="button"
+                onClick={onNavigateToDashboardApiKeys || onNavigateHome}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Manage API Keys
+              </button>
+            ) : (
+              <>
+                {onLogin && (
+                  <button
+                    type="button"
+                    onClick={onLogin}
+                    className="px-3 py-2 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-semibold transition-colors"
+                  >
+                    Sign In
+                  </button>
+                )}
+                {onRegister && (
+                  <button
+                    type="button"
+                    onClick={onRegister}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors"
+                  >
+                    Get API Key
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* =========================================================================
-          BODY 3-COLUMN WORKSPACE: LEFT NAV | CENTER DOCS | RIGHT CONSOLE
-      ========================================================================= */}
-      <div className="flex-1 flex max-w-[1920px] w-full mx-auto relative overflow-hidden">
-        
-        {/* ========================================================
-            COLUMN 1: LEFT SIDEBAR NAVIGATION
-        ======================================================== */}
+      {/* Main 3-Column Documentation Grid */}
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Navigation Sidebar */}
         <aside
-          className={`fixed inset-y-0 left-0 top-14 sm:top-16 z-30 w-72 sm:w-80 bg-white border-r border-[#CBD5E1] flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 shadow-xs ${
-            mobileSidebarOpen ? "translate-x-0" : "-translate-x-0 max-lg:-translate-x-full"
-          }`}
+          className={`${
+            mobileMenuOpen ? "block" : "hidden"
+          } lg:block lg:col-span-3 xl:col-span-2 lg:sticky lg:top-20 bg-white border border-slate-200 rounded-lg p-3.5 max-h-[calc(100vh-6rem)] overflow-y-auto`}
         >
-          {/* Search Bar Input */}
-          <div className="p-3.5 border-b border-[#CBD5E1] bg-[#F8FAFC]">
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-[#475569] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search NIN, BVN, VTU, Education..."
-                className="w-full bg-white text-xs text-[#0F172A] pl-8 pr-3 py-2 rounded-lg border border-[#CBD5E1] focus:outline-none focus:border-[#0F2D5C] focus:ring-1 focus:ring-[#0F2D5C] transition-colors placeholder:text-[#64748B] font-sans font-medium"
-              />
-            </div>
+          <div className="relative mb-3.5">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter endpoints..."
+              className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+            />
           </div>
 
-          {/* Navigation Items Scroll Container */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-5 text-xs select-none scrollbar-thin scrollbar-thumb-slate-300">
-            {/* Guides Section */}
-            <div>
-              <div className="px-2.5 pb-1.5 text-[11px] font-black text-[#0F2D5C] tracking-wider uppercase flex items-center justify-between">
-                <span>Guides &amp; Architecture</span>
-              </div>
-              <div className="space-y-0.5">
-                {guides.map((g) => {
-                  const Icon = g.icon;
-                  const isActive = selectedItem === g.id;
-                  return (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedItem(g.id);
-                        setMobileSidebarOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg transition-all text-left cursor-pointer font-semibold ${
-                        isActive
-                          ? "bg-[#0F2D5C] text-white shadow-xs"
-                          : "text-[#334155] hover:text-[#0F2D5C] hover:bg-[#F1F5F9]"
-                      }`}
-                    >
-                      <Icon className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-amber-300" : "text-[#475569]"}`} />
-                      <span className="truncate">{g.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Endpoints Grouped by Category */}
-            {categories.map((cat) => {
-              const catEndpoints = filteredEndpoints.filter((ep) => ep.category === cat);
-              if (catEndpoints.length === 0) return null;
-
-              return (
-                <div key={cat}>
-                  <div className="px-2.5 pb-1.5 text-[11px] font-black text-[#0F2D5C] tracking-wider uppercase flex items-center justify-between">
-                    <span>{cat}</span>
-                    <span className="text-[10px] text-[#475569] font-mono font-bold">
-                      {catEndpoints.length}
-                    </span>
-                  </div>
-                  <div className="space-y-0.5">
-                    {catEndpoints.map((ep) => {
-                      const isActive = selectedItem === ep.id;
-                      return (
-                        <button
-                          key={ep.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedItem(ep.id);
-                            setMobileSidebarOpen(false);
-                          }}
-                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-all text-left cursor-pointer ${
-                            isActive
-                              ? "bg-[#0F2D5C] text-white font-bold shadow-xs"
-                              : "text-[#334155] hover:text-[#0F2D5C] hover:bg-[#F1F5F9]"
+          <div className="space-y-4">
+            {filteredCategories.map((group) => (
+              <div key={group.category}>
+                <div className="px-2 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                  {group.category === "Identity & KYC" && <Fingerprint className="w-3 h-3 text-blue-600" />}
+                  {group.category === "Telecom & VTU" && <Wifi className="w-3 h-3 text-emerald-600" />}
+                  {group.category === "Utility Bills" && <Tv className="w-3 h-3 text-amber-600" />}
+                  {group.category === "Wallet & Transactions" && <CreditCard className="w-3 h-3 text-indigo-600" />}
+                  {group.category === "Catalog & System" && <Server className="w-3 h-3 text-slate-600" />}
+                  {group.category}
+                </div>
+                <div className="space-y-0.5">
+                  {group.items.map((ep) => {
+                    const active = ep.id === selectedEndpointId;
+                    return (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedEndpointId(ep.id);
+                          setMobileMenuOpen(false);
+                          document.getElementById("endpoint-reference")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                        }}
+                        className={`w-full text-left px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition-colors ${
+                          active
+                            ? "bg-blue-50 text-blue-800 font-semibold border border-blue-200"
+                            : "text-slate-700 hover:bg-slate-100 border border-transparent"
+                        }`}
+                      >
+                        <span className="truncate">{ep.title}</span>
+                        <span
+                          className={`shrink-0 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded ${
+                            ep.method === "GET"
+                              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              : "bg-blue-50 text-blue-700 border border-blue-200"
                           }`}
                         >
-                          <span className="truncate pr-2 font-medium">{ep.title}</span>
-                          <span
-                            className={`text-[9px] font-mono font-black px-1.5 py-0.2 rounded shrink-0 ${
-                              isActive
-                                ? "bg-white/20 text-white"
-                                : ep.method === "GET"
-                                ? "bg-blue-100 text-blue-900 border border-blue-300"
-                                : "bg-emerald-100 text-emerald-950 border border-emerald-300"
-                            }`}
-                          >
-                            {ep.method}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                          {ep.method}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </div>
-
-          {/* Left Sidebar Footer: SLA */}
-          <div className="p-3 border-t border-[#CBD5E1] bg-[#F8FAFC] text-[11px] text-[#334155] flex items-center justify-between font-semibold">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
-              <span className="text-[#0F2D5C] font-bold">SLA: 99.98%</span>
-            </span>
-            <span className="text-[#475569] font-mono">&lt;350ms p95</span>
+              </div>
+            ))}
           </div>
         </aside>
 
-        {/* Mobile Backdrop Overlay */}
-        {mobileSidebarOpen && (
-          <div
-            className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-20 lg:hidden"
-            onClick={() => setMobileSidebarOpen(false)}
-          />
-        )}
+        {/* Center Specification & Production Guide */}
+        <main className="lg:col-span-9 xl:col-span-5 space-y-6">
+          {/* Overview Card */}
+          <section className="bg-white border border-slate-200 rounded-lg p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 rounded">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Production REST API
+              </span>
+              <code className="text-xs font-mono text-slate-700 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded">
+                https://smartlinkng.com.ng
+              </code>
+            </div>
 
-        {/* ========================================================
-            COLUMN 2 & 3: MAIN DOCUMENTATION CANVAS & CONSOLE
-        ======================================================== */}
-        <main className="flex-1 overflow-y-auto flex flex-col xl:flex-row bg-[#F8FAFC]">
-          
-          {/* ========================================================
-              IF GUIDE SELECTED: RENDER SPECIFIC ARCHITECTURE GUIDE
-          ======================================================== */}
-          {isGuideActive ? (
-            <div className="flex-1 p-5 sm:p-8 max-w-5xl mx-auto space-y-8 animate-in fade-in duration-150">
-              
-              {/* Guide 1: Overview */}
-              {selectedItem === "guide_overview" && (
-                <div className="space-y-6">
-                  <div className="p-6 rounded-2xl bg-gradient-to-r from-[#0F2D5C] via-[#17407E] to-[#0F2D5C] text-white shadow-md space-y-3">
-                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 text-white text-xs font-semibold backdrop-blur-md border border-white/20">
-                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                      <span>SmartLink NG Developer Platform</span>
-                    </div>
-                    <h1 className="text-2xl sm:text-3xl font-black text-white">
-                      Digital Identity, KYC &amp; Fintech Automation Rails
-                    </h1>
-                    <p className="text-xs sm:text-sm text-slate-100 max-w-2xl leading-relaxed">
-                      Official REST JSON endpoints for instant Nigerian NIN/vNIN identity verification, BVN biometric lookup, corporate CAC entity search, automated VTU airtime &amp; SME data bundles, and electricity STS tokens with high-availability enterprise redundancy.
-                    </p>
-                  </div>
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 mb-2">
+              SmartLink NG Developer API
+            </h1>
+            <p className="text-sm text-slate-600 leading-relaxed mb-5">
+              Production API infrastructure for Nigerian Identity Verification (NIN, vNIN, BVN, CAC, TIN, NUBAN),
+              Telecom Data Bundles, Disco Electricity Tokens, Cable TV Subscriptions, and Virtual Wallet Funding.
+              Every billable request executes directly against live upstream gateways with automatic atomic wallet refunds on upstream failure.
+            </p>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="p-5 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-2.5">
-                      <div className="flex items-center justify-between text-xs font-bold text-[#0F2D5C]">
-                        <span className="text-sm font-extrabold text-[#0F2D5C]">Production Rails</span>
-                        <span className="text-emerald-800 font-mono text-[10px] bg-emerald-100 px-2 py-0.5 rounded border border-emerald-300 font-bold">
-                          Live Active
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#334155] leading-relaxed">
-                        Execute live customer KYC verification, debit your wholesale ledger balance, and retrieve official verifiable PDF slips.
-                      </p>
-                      <div className="p-2.5 bg-[#F1F5F9] rounded-xl border border-[#CBD5E1] font-mono text-xs text-[#0F2D5C] font-bold select-all">
-                        https://smartlinkng.com.ng/api/v1
-                      </div>
-                    </div>
-
-                    <div className="p-5 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-2.5">
-                      <div className="flex items-center justify-between text-xs font-bold text-[#0F2D5C]">
-                        <span className="text-sm font-extrabold text-[#0F2D5C]">Sandbox Testbed</span>
-                        <span className="text-amber-900 font-mono text-[10px] bg-amber-100 px-2 py-0.5 rounded border border-amber-300 font-bold">
-                          Zero Cost Simulation
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#334155] leading-relaxed">
-                        Simulate full request and response lifecycles, test mock responses, and verify webhook signatures without debiting your wallet balance.
-                      </p>
-                      <div className="p-2.5 bg-[#F1F5F9] rounded-xl border border-[#CBD5E1] font-mono text-xs text-[#0F2D5C] font-bold select-all">
-                        https://sandbox.smartlinkng.com.ng/api/v1
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="p-6 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-4">
-                    <h3 className="text-sm font-extrabold text-[#0F2D5C] flex items-center gap-2">
-                      <Zap className="h-4 w-4 text-amber-500" />
-                      <span>5-Step Developer Onboarding Roadmap</span>
-                    </h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-5 gap-3 text-xs">
-                      <div className="space-y-1.5 p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1]">
-                        <span className="text-[#0F2D5C] font-mono font-extrabold">01. Register</span>
-                        <p className="text-[#334155]">Create a free account in the SmartLink NG portal.</p>
-                      </div>
-                      <div className="space-y-1.5 p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1]">
-                        <span className="text-[#0F2D5C] font-mono font-extrabold">02. Dashboard Keys</span>
-                        <p className="text-[#334155]">Navigate to User Dashboard &gt; Security &gt; Developer API Keys.</p>
-                      </div>
-                      <div className="space-y-1.5 p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1]">
-                        <span className="text-[#0F2D5C] font-mono font-extrabold">03. Whitelist IP</span>
-                        <p className="text-[#334155]">Add your production server IP address for security.</p>
-                      </div>
-                      <div className="space-y-1.5 p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1]">
-                        <span className="text-[#0F2D5C] font-mono font-extrabold">04. Fund Ledger</span>
-                        <p className="text-[#334155]">Transfer to your dedicated virtual account NUBAN.</p>
-                      </div>
-                      <div className="space-y-1.5 p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1]">
-                        <span className="text-[#0F2D5C] font-mono font-extrabold">05. Go Live</span>
-                        <p className="text-[#334155]">Call production endpoints with your secret key.</p>
-                      </div>
-                    </div>
-                  </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 flex items-center gap-1.5 mb-1">
+                  <Lock className="w-3.5 h-3.5 text-blue-700" />
+                  Bearer Auth
                 </div>
-              )}
-
-              {/* Guide 2: Authentication */}
-              {selectedItem === "guide_auth" && (
-                <div className="space-y-6">
-                  <div>
-                    <div className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider mb-1">
-                      Security &amp; Protocols
-                    </div>
-                    <h1 className="text-2xl sm:text-3xl font-black text-[#0F2D5C]">Authentication &amp; Bearer Keys</h1>
-                    <p className="text-sm text-[#334155] mt-2 leading-relaxed max-w-3xl">
-                      Authenticate all HTTP requests to the SmartLink NG API using HTTP Bearer Tokens sent in the <code className="bg-[#F1F5F9] text-[#0F2D5C] px-1.5 py-0.5 rounded font-mono font-bold border border-[#CBD5E1]">Authorization</code> header.
-                    </p>
-                  </div>
-
-                  <div className="p-5 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-3">
-                    <div className="flex items-center justify-between text-xs text-[#475569]">
-                      <span className="font-bold text-[#0F2D5C]">Header Specification</span>
-                      <button
-                        type="button"
-                        onClick={() => handleCopy("Authorization: Bearer sk_live_your_secret_key", "auth_header")}
-                        className="text-[#0F2D5C] hover:text-[#17407E] font-bold flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedField === "auth_header" ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-                        <span>Copy Header</span>
-                      </button>
-                    </div>
-                    <pre className="text-xs font-mono text-[#0F2D5C] p-3 bg-[#F1F5F9] rounded-xl border border-[#CBD5E1] overflow-x-auto font-bold">
-Authorization: Bearer sk_live_your_secret_key
-                    </pre>
-                  </div>
-
-                  <div className="space-y-3">
-                    <h3 className="text-sm font-bold text-[#0F2D5C]">API Key Types &amp; Security Rules</h3>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                      <div className="p-4 rounded-xl bg-white border border-[#CBD5E1] shadow-2xs space-y-1.5">
-                        <span className="font-mono text-emerald-800 font-extrabold text-sm">sk_live_...</span>
-                        <p className="text-[#0F2D5C] font-extrabold">Live Production Secret Key</p>
-                        <p className="text-[#334155] leading-relaxed">
-                          Used on your backend server only. Never expose this key in client-side applications (React, Android APK, iOS, or frontend websites).
-                        </p>
-                      </div>
-                      <div className="p-4 rounded-xl bg-white border border-[#CBD5E1] shadow-2xs space-y-1.5">
-                        <span className="font-mono text-amber-800 font-extrabold text-sm">sk_sandbox_...</span>
-                        <p className="text-[#0F2D5C] font-extrabold">Sandbox Simulation Key</p>
-                        <p className="text-[#334155] leading-relaxed">
-                          Used during development and automated tests. Returns realistic identity and telecom mock data without debiting your wallet balance.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
+                <p className="text-slate-600">
+                  Authenticate every private call with <code className="font-mono text-[11px]">Authorization: Bearer sk_live_...</code>
+                </p>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 flex items-center gap-1.5 mb-1">
+                  <Zap className="w-3.5 h-3.5 text-emerald-700" />
+                  Auto-Refund Guarantee
                 </div>
-              )}
-
-              {/* Guide 3: Dashboard API Keys Gated Notice */}
-              {selectedItem === "guide_keys" && (
-                <div className="space-y-6">
-                  <div>
-                    <div className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider mb-1">
-                      Developer Credentials &amp; KYC Compliance
-                    </div>
-                    <h1 className="text-2xl sm:text-3xl font-black text-[#0F2D5C]">Dashboard API Key Management</h1>
-                    <p className="text-sm text-[#334155] mt-2 leading-relaxed max-w-3xl">
-                      In compliance with statutory NIMC, NIBSS, and CBN compliance standards, API keys (both Sandbox and Live Production) are issued exclusively within the authenticated User Dashboard. Users must register and log in before accessing credentials.
-                    </p>
-                  </div>
-
-                  {currentUser ? (
-                    /* User IS logged in: show direct portal access */
-                    <div className="p-6 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-4">
-                      <div className="flex items-center gap-3 text-emerald-800 font-bold text-sm bg-emerald-50 p-3 rounded-xl border border-emerald-300">
-                        <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
-                        <span>You are logged in as <strong className="text-[#0F2D5C]">{currentUser.email}</strong></span>
-                      </div>
-                      <p className="text-xs text-[#334155] leading-relaxed">
-                        Your developer keys, IP whitelisting rules, and webhook secrets are securely managed inside your User Security Center.
-                      </p>
-                      <div className="flex flex-wrap items-center gap-3 pt-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (onNavigateToDashboardApiKeys) {
-                              onNavigateToDashboardApiKeys();
-                            }
-                          }}
-                          className="px-4 py-2.5 bg-[#0F2D5C] hover:bg-[#17407E] text-white font-extrabold text-xs rounded-xl shadow-xs transition-all flex items-center gap-2 cursor-pointer active:scale-95"
-                        >
-                          <KeyRound className="h-4 w-4 text-amber-300" />
-                          <span>Open Developer API Keys in Dashboard</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    /* User is NOT logged in: show register / login gate */
-                    <div className="p-6 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-5">
-                      <div className="flex items-start gap-3 p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-950">
-                        <Lock className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                        <div>
-                          <h3 className="font-extrabold text-sm text-[#0F2D5C]">Registration Required for API Keys</h3>
-                          <p className="text-xs text-[#334155] mt-1 leading-relaxed">
-                            To protect statutory citizen identity data and prevent unauthorized automated queries, every developer must register an account and generate their credentials inside their user dashboard.
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                        <button
-                          type="button"
-                          onClick={onRegister}
-                          className="p-4 rounded-xl bg-[#0F2D5C] hover:bg-[#17407E] text-white text-left transition-all cursor-pointer shadow-md shadow-[#0F2D5C]/20 space-y-1 active:scale-98"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-extrabold text-sm">Register Free Developer Account</span>
-                            <ArrowRight className="h-4 w-4 text-amber-300" />
-                          </div>
-                          <p className="text-xs text-slate-200">
-                            Instant onboarding. Generate sandbox &amp; live keys in 60 seconds.
-                          </p>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={onLogin}
-                          className="p-4 rounded-xl bg-white hover:bg-[#F8FAFC] text-[#0F2D5C] border border-[#CBD5E1] text-left transition-all cursor-pointer shadow-2xs space-y-1 active:scale-98"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-extrabold text-sm">Log In to Existing Account</span>
-                            <ArrowRight className="h-4 w-4 text-[#0F2D5C]" />
-                          </div>
-                          <p className="text-xs text-[#475569]">
-                            Already registered? Access your existing production keys immediately.
-                          </p>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="p-5 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-3">
-                    <h3 className="text-sm font-extrabold text-[#0F2D5C]">Why Keys Are Protected Inside User Dashboards:</h3>
-                    <ul className="text-xs text-[#334155] space-y-2 list-disc pl-5 leading-relaxed">
-                      <li><strong>Statutory NIMC &amp; CBN Compliance:</strong> Mandatory accountability for biometric &amp; identity verifications.</li>
-                      <li><strong>Granular IP Whitelisting:</strong> Restrict API calls strictly to your designated production server IPs.</li>
-                      <li><strong>Instant Key Rotation:</strong> Rotate compromised keys with zero system downtime.</li>
-                      <li><strong>Dedicated Dedicated Webhook Secrets:</strong> Unique HMAC-SHA512 secrets per developer node.</li>
-                    </ul>
-                  </div>
+                <p className="text-slate-600">
+                  Pre-debited funds are immediately credited back on any <code className="font-mono text-[11px]">422</code> upstream rejection.
+                </p>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 flex items-center gap-1.5 mb-1">
+                  <Webhook className="w-3.5 h-3.5 text-indigo-700" />
+                  HMAC-SHA512 Webhooks
                 </div>
-              )}
+                <p className="text-slate-600">
+                  Verify asynchronous notifications via <code className="font-mono text-[11px]">X-SmartLink-Signature</code>.
+                </p>
+              </div>
+            </div>
+          </section>
 
-              {/* Guide 4: Webhooks */}
-              {selectedItem === "guide_webhooks" && (
-                <div className="space-y-6">
-                  <div>
-                    <div className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider mb-1">
-                      Real-Time Callbacks
-                    </div>
-                    <h1 className="text-2xl sm:text-3xl font-black text-[#0F2D5C]">Webhooks &amp; HMAC-SHA512 Signatures</h1>
-                    <p className="text-sm text-[#334155] mt-2 leading-relaxed max-w-3xl">
-                      Receive real-time HTTP POST notifications on your server when transactions succeed, identity slips are generated, or virtual account credits settle.
-                    </p>
-                  </div>
+          {/* Active Endpoint Reference */}
+          <section id="endpoint-reference" className="bg-white border border-slate-200 rounded-lg p-6 scroll-mt-20">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200 mb-4">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`px-2 py-0.5 text-xs font-mono font-bold rounded ${
+                    selectedEndpoint.method === "GET"
+                      ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                      : "bg-blue-50 text-blue-800 border border-blue-200"
+                  }`}
+                >
+                  {selectedEndpoint.method}
+                </span>
+                <code className="text-sm font-mono font-semibold text-slate-900">{selectedEndpoint.path}</code>
+              </div>
 
-                  <div className="p-5 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-3">
-                    <h3 className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider">Node.js Signature Verification Example</h3>
-                    <pre className="text-xs font-mono text-[#0F2D5C] p-3.5 bg-[#F1F5F9] rounded-xl border border-[#CBD5E1] overflow-x-auto leading-relaxed font-bold">
-{`const crypto = require('crypto');
+              <div className="flex items-center gap-2">
+                {selectedEndpoint.requiresAuth ? (
+                  <span className="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 rounded">
+                    Bearer Key Required
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 rounded">
+                    Public Endpoint
+                  </span>
+                )}
+              </div>
+            </div>
 
-function verifySmartLinkSignature(rawBody, signatureHeader, secret) {
-  const hash = crypto
-    .createHmac('sha512', secret)
-    .update(rawBody)
-    .digest('hex');
-  return hash === signatureHeader;
-}`}
-                    </pre>
-                  </div>
+            <h2 className="text-xl font-bold text-slate-900 mb-2">{selectedEndpoint.title}</h2>
+            <p className="text-sm text-slate-600 leading-relaxed mb-4">{selectedEndpoint.description}</p>
+
+            {selectedEndpoint.billableNote && (
+              <div className="mb-5 p-3 bg-amber-50 border border-amber-200 rounded-md flex items-start gap-2.5 text-xs text-amber-900">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>{selectedEndpoint.billableNote}</span>
+              </div>
+            )}
+
+            {/* Request Parameters Table */}
+            <div className="mb-6">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2.5">
+                Request Parameters
+              </h3>
+              {selectedEndpoint.parameters.length === 0 ? (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-600">
+                  No body or query parameters required for this endpoint.
                 </div>
-              )}
-
-              {/* Guide 5: SDKs & Libraries */}
-              {selectedItem === "guide_sdks" && (
-                <div className="space-y-6">
-                  <div>
-                    <div className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider mb-1">
-                      Official Client Libraries
-                    </div>
-                    <h1 className="text-2xl sm:text-3xl font-black text-[#0F2D5C]">SDKs &amp; Code Libraries</h1>
-                    <p className="text-sm text-[#334155] mt-2 leading-relaxed max-w-3xl">
-                      Accelerate your integration using ready-to-run code samples and lightweight wrappers for Node.js (TypeScript), Python, and PHP.
-                    </p>
-                  </div>
-
-                  <div className="p-5 rounded-2xl bg-white border border-[#CBD5E1] shadow-2xs space-y-3">
-                    <h3 className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider">Node.js / TypeScript Wrapper</h3>
-                    <pre className="text-xs font-mono text-[#0F2D5C] p-3.5 bg-[#F1F5F9] rounded-xl border border-[#CBD5E1] overflow-x-auto leading-relaxed font-bold">
-{`import axios from 'axios';
-
-export class SmartLinkClient {
-  constructor(private apiKey: string, private baseUrl = 'https://smartlinkng.com.ng') {}
-
-  async verifyNIN(nin: string) {
-    const res = await axios.post(\`\${this.baseUrl}/api/v1/nin/verify\`, { nin }, {
-      headers: { Authorization: \`Bearer \${this.apiKey}\` }
-    });
-    return res.data;
-  }
-
-  async verifyBVN(bvn: string) {
-    const res = await axios.post(\`\${this.baseUrl}/api/v1/bvn/verify\`, { bvn }, {
-      headers: { Authorization: \`Bearer \${this.apiKey}\` }
-    });
-    return res.data;
-  }
-}`}
-                    </pre>
-                  </div>
-                </div>
-              )}
-
-              {/* Guide 6: Status Codes & Error Standard */}
-              {selectedItem === "guide_errors" && (
-                <div className="space-y-6">
-                  <div>
-                    <div className="text-xs font-bold text-[#0F2D5C] uppercase tracking-wider mb-1">
-                      Response Standards
-                    </div>
-                    <h1 className="text-2xl sm:text-3xl font-black text-[#0F2D5C]">HTTP Status Codes &amp; Errors</h1>
-                    <p className="text-sm text-[#334155] mt-2 leading-relaxed max-w-3xl">
-                      SmartLink NG returns standard HTTP status codes along with a consistent JSON envelope on every response.
-                    </p>
-                  </div>
-
-                  <div className="overflow-x-auto rounded-2xl border border-[#CBD5E1] bg-white shadow-2xs">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#EEF2F6] text-[#0F2D5C] font-extrabold border-b border-[#CBD5E1]">
-                        <tr>
-                          <th className="p-3">HTTP Code</th>
-                          <th className="p-3">Status Name</th>
-                          <th className="p-3">Meaning &amp; Troubleshooting</th>
+              ) : (
+                <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="py-2 px-3 font-semibold">Field</th>
+                        <th className="py-2 px-3 font-semibold">Type</th>
+                        <th className="py-2 px-3 font-semibold">Description</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {selectedEndpoint.parameters.map((p) => (
+                        <tr key={p.name}>
+                          <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 align-top">
+                            {p.name}
+                            {p.required && (
+                              <span className="ml-1.5 text-[10px] font-sans font-semibold text-red-600">required</span>
+                            )}
+                            <div className="text-[10px] font-sans text-slate-400 uppercase mt-0.5">{p.location}</div>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-600 align-top">{p.type}</td>
+                          <td className="py-2.5 px-3 text-slate-600 align-top">
+                            {p.description}
+                            <div className="mt-1 font-mono text-[11px] text-slate-500">Example: {p.example}</div>
+                          </td>
                         </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#CBD5E1] text-[#1E293B]">
-                        <tr>
-                          <td className="p-3 font-mono text-emerald-700 font-extrabold">200</td>
-                          <td className="p-3 font-bold text-[#0F2D5C]">OK / Success</td>
-                          <td className="p-3 text-[#334155]">Request completed successfully; response payload populated.</td>
-                        </tr>
-                        <tr>
-                          <td className="p-3 font-mono text-amber-700 font-extrabold">400</td>
-                          <td className="p-3 font-bold text-[#0F2D5C]">Bad Request</td>
-                          <td className="p-3 text-[#334155]">Missing required fields or malformed payload JSON.</td>
-                        </tr>
-                        <tr>
-                          <td className="p-3 font-mono text-rose-700 font-extrabold">401</td>
-                          <td className="p-3 font-bold text-[#0F2D5C]">Unauthorized</td>
-                          <td className="p-3 text-[#334155]">Missing, invalid, or expired Bearer API token.</td>
-                        </tr>
-                        <tr>
-                          <td className="p-3 font-mono text-rose-700 font-extrabold">402</td>
-                          <td className="p-3 font-bold text-[#0F2D5C]">Payment Required</td>
-                          <td className="p-3 text-[#334155]">Developer node ledger balance is insufficient for transaction cost.</td>
-                        </tr>
-                        <tr>
-                          <td className="p-3 font-mono text-amber-700 font-extrabold">422</td>
-                          <td className="p-3 font-bold text-[#0F2D5C]">Unprocessable Entity</td>
-                          <td className="p-3 text-[#334155]">Record not found in government database (e.g. invalid NIN or BVN).</td>
-                        </tr>
-                        <tr>
-                          <td className="p-3 font-mono text-rose-700 font-extrabold">502</td>
-                          <td className="p-3 font-bold text-[#0F2D5C]">Bad Gateway</td>
-                          <td className="p-3 text-[#334155]">Upstream statutory NIMC/NIBSS rail downtime or network timeout.</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
-          ) : (
-            /* ========================================================
-               ENDPOINT VIEW: 2-PANE (CENTER SPECS + RIGHT CODE & SANDBOX)
-            ======================================================== */
-            <>
-              {/* CENTER COLUMN: ENDPOINT SPECIFICATION & SCHEMA */}
-              <div className="flex-1 p-5 sm:p-8 max-w-3xl space-y-6 animate-in fade-in duration-150">
-                {/* Endpoint Header & Breadcrumb */}
-                <div>
-                  <div className="flex items-center gap-1.5 text-xs text-[#475569] mb-2 font-bold">
-                    <span>SmartLink Docs</span>
-                    <ChevronRight className="h-3 w-3" />
-                    <span>{activeEndpoint.category}</span>
-                    <ChevronRight className="h-3 w-3" />
-                    <span className="text-[#0F2D5C] font-extrabold">{activeEndpoint.title}</span>
+
+            {/* Response Schema Table */}
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2.5">
+                Response Schema Fields
+              </h3>
+              <div className="border border-slate-200 rounded-md overflow-hidden">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="py-2 px-3 font-semibold">Property</th>
+                      <th className="py-2 px-3 font-semibold">Type</th>
+                      <th className="py-2 px-3 font-semibold">Description</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {selectedEndpoint.responseFields.map((rf) => (
+                      <tr key={rf.name}>
+                        <td className="py-2 px-3 font-mono font-semibold text-slate-900">{rf.name}</td>
+                        <td className="py-2 px-3 font-mono text-slate-600">{rf.type}</td>
+                        <td className="py-2 px-3 text-slate-600">{rf.description}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          {/* Gateway Health Status */}
+          <section id="gateway-status" className="bg-white border border-slate-200 rounded-lg p-6 scroll-mt-20">
+            <div className="flex items-center justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Real Gateway Availability</h2>
+                <p className="text-xs text-slate-600">
+                  Live telemetry reported by <code className="font-mono">/api/v1/providers/status</code>.
+                </p>
+              </div>
+              {statusLoading && <span className="text-xs text-slate-500">Checking rails...</span>}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {gatewayStatuses.map((gw) => (
+                <div key={gw.service} className="p-3.5 border border-slate-200 rounded-md bg-slate-50/50">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-xs font-semibold text-slate-900">{gw.label}</span>
+                    <span
+                      className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded border ${
+                        gw.status === "OPERATIONAL"
+                          ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                          : "bg-amber-50 text-amber-800 border-amber-200"
+                      }`}
+                    >
+                      {gw.status}
+                    </span>
                   </div>
-                  <h1 className="text-xl sm:text-2xl font-black text-[#0F2D5C]">{activeEndpoint.title}</h1>
-                  <p className="text-xs sm:text-sm text-[#334155] mt-2 leading-relaxed font-medium">
-                    {activeEndpoint.description}
-                  </p>
-                  {activeEndpoint.complianceNote && (
-                    <div className="mt-3 p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-[#0F2D5C] font-semibold flex items-center gap-2">
-                      <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
-                      <span>{activeEndpoint.complianceNote}</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* HTTP Method & Route Bar */}
-                <div className="flex items-center gap-2 p-3 rounded-xl bg-white border border-[#CBD5E1] text-xs font-mono shadow-2xs">
-                  <span
-                    className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
-                      activeEndpoint.method === "GET"
-                        ? "bg-blue-100 text-blue-900 border border-blue-300"
-                        : "bg-emerald-100 text-emerald-950 border border-emerald-300"
-                    }`}
-                  >
-                    {activeEndpoint.method}
-                  </span>
-                  <span className="text-[#0F2D5C] font-extrabold select-all break-all">
-                    {activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng"}
-                    {activeEndpoint.path}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(
-                      `${activeEnvironment === "production" ? "https://smartlinkng.com.ng" : "https://sandbox.smartlinkng.com.ng"}${activeEndpoint.path}`,
-                      "ep_url"
-                    )}
-                    className="ml-auto text-[#475569] hover:text-[#0F2D5C] cursor-pointer shrink-0"
-                    title="Copy Endpoint URL"
-                  >
-                    {copiedField === "ep_url" ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                  </button>
-                </div>
-
-                {/* Required Headers Table */}
-                <div className="space-y-2">
-                  <h3 className="text-xs font-extrabold text-[#0F2D5C] uppercase tracking-wider">Required Headers</h3>
-                  <div className="overflow-x-auto rounded-xl border border-[#CBD5E1] bg-white shadow-2xs">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#EEF2F6] text-[#0F2D5C] font-extrabold border-b border-[#CBD5E1]">
-                        <tr>
-                          <th className="p-2.5">Header</th>
-                          <th className="p-2.5">Type</th>
-                          <th className="p-2.5">Description</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#CBD5E1] text-[#1E293B]">
-                        <tr>
-                          <td className="p-2.5 font-mono text-[#0F2D5C] font-bold">Authorization</td>
-                          <td className="p-2.5 font-mono text-[#475569] font-semibold">string</td>
-                          <td className="p-2.5 text-[#1E293B]">
-                            Required. Format: <code className="bg-[#F1F5F9] text-[#0F2D5C] px-1.5 py-0.5 rounded font-mono font-bold border border-[#CBD5E1]">Bearer sk_live_...</code>
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="p-2.5 font-mono text-[#0F2D5C] font-bold">Content-Type</td>
-                          <td className="p-2.5 font-mono text-[#475569] font-semibold">string</td>
-                          <td className="p-2.5 text-[#1E293B]">
-                            Required for POST requests: <code className="bg-[#F1F5F9] text-[#0F2D5C] px-1.5 py-0.5 rounded font-mono font-bold border border-[#CBD5E1]">application/json</code>
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="p-2.5 font-mono text-[#334155] font-bold">X-Idempotency-Key</td>
-                          <td className="p-2.5 font-mono text-[#475569] font-semibold">string</td>
-                          <td className="p-2.5 text-[#475569]">Optional UUID string to prevent duplicate billing charges.</td>
-                        </tr>
-                      </tbody>
-                    </table>
+                  <div className="flex items-center justify-between text-[11px] text-slate-600 tabular-nums">
+                    <span>Active gateways: {gw.activeGateways}</span>
+                    <span>
+                      {gw.observedAvgLatencyMs !== null
+                        ? `${gw.observedAvgLatencyMs}ms (${gw.observedSuccessRate})`
+                        : "Ready (no recent calls)"}
+                    </span>
                   </div>
                 </div>
+              ))}
+            </div>
+          </section>
 
-                {/* Parameters & Request Body Table */}
-                <div className="space-y-2">
-                  <h3 className="text-xs font-extrabold text-[#0F2D5C] uppercase tracking-wider">
-                    {activeEndpoint.method === "GET" ? "Query Parameters" : "Request Body Schema"}
-                  </h3>
-                  {activeEndpoint.parameters.length > 0 ? (
-                    <div className="overflow-x-auto rounded-xl border border-[#CBD5E1] bg-white shadow-2xs">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-[#EEF2F6] text-[#0F2D5C] font-extrabold border-b border-[#CBD5E1]">
-                          <tr>
-                            <th className="p-2.5">Parameter</th>
-                            <th className="p-2.5">Type</th>
-                            <th className="p-2.5">Requirement</th>
-                            <th className="p-2.5">Description</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#CBD5E1] text-[#1E293B]">
-                          {activeEndpoint.parameters.map((param) => (
-                            <tr key={param.name}>
-                              <td className="p-2.5 font-mono font-extrabold text-[#0F2D5C]">{param.name}</td>
-                              <td className="p-2.5 font-mono text-[#475569] font-semibold">{param.type}</td>
-                              <td className="p-2.5">
-                                {param.required ? (
-                                  <span className="text-[10px] font-bold text-rose-800 bg-rose-100 px-1.5 py-0.2 rounded border border-rose-300">
-                                    required
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] text-[#475569] font-bold">optional</span>
-                                )}
-                              </td>
-                              <td className="p-2.5 text-[#1E293B]">
-                                <div>{param.description}</div>
-                                {param.example && (
-                                  <div className="text-[11px] text-[#475569] font-mono mt-0.5">
-                                    Example: <code className="bg-[#F1F5F9] text-[#0F2D5C] font-bold px-1 rounded">{param.example}</code>
-                                  </div>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-[#334155] p-3 rounded-xl bg-white border border-[#CBD5E1]">
-                      This endpoint does not require any additional request parameters or payload body.
-                    </p>
-                  )}
-                </div>
+          {/* Security, Idempotency & Webhooks */}
+          <section id="security-webhooks" className="bg-white border border-slate-200 rounded-lg p-6 space-y-5 scroll-mt-20">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 mb-1">Security, Idempotency & Webhooks</h2>
+              <p className="text-xs text-slate-600">
+                Production hardening guidelines for integrating reliably with SmartLink NG.
+              </p>
+            </div>
 
-                {/* Response Schema Breakdown */}
-                {activeEndpoint.responseFields && activeEndpoint.responseFields.length > 0 && (
-                  <div className="space-y-2">
-                    <h3 className="text-xs font-extrabold text-[#0F2D5C] uppercase tracking-wider">Response Attributes (data object)</h3>
-                    <div className="overflow-x-auto rounded-xl border border-[#CBD5E1] bg-white shadow-2xs">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-[#EEF2F6] text-[#0F2D5C] font-extrabold border-b border-[#CBD5E1]">
-                          <tr>
-                            <th className="p-2.5">Field</th>
-                            <th className="p-2.5">Type</th>
-                            <th className="p-2.5">Description</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#CBD5E1] text-[#1E293B]">
-                          {activeEndpoint.responseFields.map((field) => (
-                            <tr key={field.name}>
-                              <td className="p-2.5 font-mono font-extrabold text-[#0F2D5C]">{field.name}</td>
-                              <td className="p-2.5 font-mono text-[#475569] font-semibold">{field.type}</td>
-                              <td className="p-2.5 text-[#1E293B] font-medium">{field.description}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
+            <div className="space-y-3 text-xs text-slate-700 leading-relaxed">
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 mb-1">1. Per-User API Keys & Account Isolation</div>
+                <p>
+                  Sign in to your SmartLink NG account and open <strong>Account Dashboard → Developer API Keys</strong> to view or rotate your personal{" "}
+                  <code className="font-mono bg-white px-1 py-0.5 border border-slate-200 rounded">sk_live_...</code> key and{" "}
+                  <code className="font-mono bg-white px-1 py-0.5 border border-slate-200 rounded">whsec_...</code> secret. Every key is strictly scoped to its owner's wallet balance, NUBAN funding accounts, transaction lookups, and PDF slips—cross-account access is rejected with HTTP <code className="font-mono">403 FORBIDDEN</code>.
+                </p>
               </div>
 
-              {/* RIGHT COLUMN: SMARTLINK NAVY TERMINAL & LIVE TESTBED CONSOLE */}
-              <div className="w-full xl:w-[480px] 2xl:w-[540px] bg-[#07152B] border-t xl:border-t-0 xl:border-l border-[#17407E] p-4 sm:p-6 flex flex-col space-y-6 text-slate-100 shadow-xl">
-                
-                {/* 1. Code Snippets Window */}
-                <div className="rounded-2xl border border-[#17407E] bg-[#030B17] overflow-hidden shadow-inner">
-                  {/* Language Switcher */}
-                  <div className="flex items-center justify-between px-3 py-2 bg-[#020710] border-b border-[#17407E] text-xs">
-                    <div className="flex items-center gap-1">
-                      {(["curl", "node", "python", "php"] as const).map((lang) => (
-                        <button
-                          key={lang}
-                          type="button"
-                          onClick={() => setSelectedLanguage(lang)}
-                          className={`px-2.5 py-1 rounded text-xs font-bold cursor-pointer transition-colors ${
-                            selectedLanguage === lang
-                              ? "bg-[#0F2D5C] text-white shadow-xs"
-                              : "text-slate-200 hover:text-white"
-                          }`}
-                        >
-                          {lang === "curl" ? "cURL" : lang === "node" ? "Node.js" : lang === "python" ? "Python" : "PHP"}
-                        </button>
-                      ))}
-                    </div>
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 mb-1">2. Idempotency Protection (X-Idempotency-Key)</div>
+                <p>
+                  Pass a unique <code className="font-mono bg-white px-1 py-0.5 border border-slate-200 rounded">X-Idempotency-Key</code> header (1–128 alphanumeric/dash characters) on all billable{" "}
+                  <code className="font-mono">POST</code> requests. Safe retries with the same key return the stored transaction result instead of creating duplicate debits.
+                </p>
+              </div>
 
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 mb-1">3. HMAC-SHA512 Webhook Verification</div>
+                <p className="mb-2">
+                  When configured in your Developer Dashboard, SmartLink delivers signed HTTPS{" "}
+                  <code className="font-mono">POST</code> webhooks containing{" "}
+                  <code className="font-mono">X-SmartLink-Signature</code> and{" "}
+                  <code className="font-mono">X-SmartLink-Event</code> headers. Verify signatures using your{" "}
+                  <code className="font-mono">whsec_...</code> secret with constant-time comparison:
+                </p>
+                <pre className="p-3 rounded bg-slate-900 text-slate-100 font-mono text-[11px] overflow-x-auto">
+{`const crypto = require("crypto");
+const expected = crypto
+  .createHmac("sha512", process.env.SMARTLINK_WEBHOOK_SECRET)
+  .update(rawRequestBody, "utf8")
+  .digest("hex");
+
+const valid = crypto.timingSafeEqual(
+  Buffer.from(req.headers["x-smartlink-signature"], "utf8"),
+  Buffer.from(expected, "utf8")
+);`}
+                </pre>
+              </div>
+
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 mb-1">4. Rate Limits & Client Timeouts</div>
+                <p>
+                  All <code className="font-mono">/api/v1/*</code> routes allow up to <strong>120 requests per minute</strong> per client IP (standard <code className="font-mono">RateLimit-*</code> headers returned). Configure HTTP client timeouts to at least <strong>30 seconds</strong> for upstream NIMC/NIBSS/DISCO latency and automatic cold-start wakeups.
+                </p>
+              </div>
+
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md">
+                <div className="font-semibold text-slate-900 mb-1">5. Raw Registry Forwarding & Overlaid PDF Slips</div>
+                <p className="mb-1.5">
+                  By default, all identity and KYB endpoints (<code className="font-mono">NIN</code>, <code className="font-mono">vNIN</code>, <code className="font-mono">BVN</code>, <code className="font-mono">CAC</code>, <code className="font-mono">TIN</code>, <code className="font-mono">NUBAN</code>, <code className="font-mono">Voter's Card</code>, <code className="font-mono">Driver's License</code>) return clean normalized JSON fields. Pass{" "}
+                  <code className="font-mono bg-white px-1 py-0.5 border border-slate-200 rounded">"includeRawData": true</code> in your POST body to also receive the full sanitized upstream registry response inside{" "}
+                  <code className="font-mono bg-white px-1 py-0.5 border border-slate-200 rounded">data.rawProviderData</code>.
+                </p>
+                <p>
+                  When <code className="font-mono bg-white px-1 py-0.5 border border-slate-200 rounded">"generateSlip": true</code> is passed for NIN, vNIN, or BVN, the API stores a persistent slip record and returns <code className="font-mono">data.slipUrl</code>. Requesting{" "}
+                  <code className="font-mono">GET /api/v1/slips/:slipId/pdf</code> dynamically overlays the verified portrait, demographics, formatted ID numbers, diagonal security watermark, and verifiable QR code onto the official slip/card template before streaming <code className="font-mono">application/pdf</code>.
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2.5">
+                Webhook Events (X-SmartLink-Event)
+              </h3>
+              <div className="border border-slate-200 rounded-md overflow-hidden">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="py-2 px-3 font-semibold">Event Name</th>
+                      <th className="py-2 px-3 font-semibold">Trigger Condition</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {WEBHOOK_EVENTS.map((ev) => (
+                      <tr key={ev.event}>
+                        <td className="py-2 px-3 font-mono font-semibold text-slate-900">{ev.event}</td>
+                        <td className="py-2 px-3 text-slate-600">{ev.trigger}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2.5">
+                  Supported DISCO Codes
+                </h3>
+                <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="py-2 px-3 font-semibold">Code</th>
+                        <th className="py-2 px-3 font-semibold">Distribution Company</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {DISCO_CODES.map((d) => (
+                        <tr key={d.code}>
+                          <td className="py-1.5 px-3 font-mono font-semibold text-slate-900">{d.code}</td>
+                          <td className="py-1.5 px-3 text-slate-600">{d.name}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2.5">
+                  Common CBN Bank Codes
+                </h3>
+                <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="py-2 px-3 font-semibold">Code</th>
+                        <th className="py-2 px-3 font-semibold">Financial Institution</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {BANK_CODES.map((b) => (
+                        <tr key={b.code}>
+                          <td className="py-1.5 px-3 font-mono font-semibold text-slate-900 tabular-nums">{b.code}</td>
+                          <td className="py-1.5 px-3 text-slate-600">{b.name}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2.5">
+                Standard HTTP Status & Error Codes
+              </h3>
+              <div className="border border-slate-200 rounded-md overflow-hidden">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="py-2 px-3 font-semibold">Code</th>
+                      <th className="py-2 px-3 font-semibold">Error Symbol</th>
+                      <th className="py-2 px-3 font-semibold">Resolution</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {ERROR_CODES.map((ec) => (
+                      <tr key={ec.code}>
+                        <td className="py-2 px-3 font-mono font-bold text-slate-900 tabular-nums">{ec.code}</td>
+                        <td className="py-2 px-3 font-mono text-slate-700">{ec.symbol}</td>
+                        <td className="py-2 px-3 text-slate-600">{ec.meaning}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        {/* Right Sticky Code & Live API Explorer */}
+        <aside className="lg:col-span-12 xl:col-span-5 xl:sticky xl:top-20 space-y-4">
+          {/* Code Examples Terminal */}
+          <div className="bg-[#0B1120] text-slate-100 border border-slate-800 rounded-lg overflow-hidden shadow-sm">
+            <div className="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                {(["curl", "node", "python", "php", "go"] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    onClick={() => setCodeLang(lang)}
+                    className={`px-2.5 py-1 text-[11px] font-mono font-semibold rounded transition-colors ${
+                      codeLang === lang
+                        ? "bg-blue-600 text-white"
+                        : "text-slate-400 hover:text-slate-200 hover:bg-slate-800"
+                    }`}
+                  >
+                    {lang === "curl" ? "cURL" : lang === "node" ? "Node.js" : lang.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleCopySnippet}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 rounded border border-slate-700 shrink-0"
+              >
+                {copiedCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                {copiedCode ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <pre className="p-4 text-[12px] font-mono leading-relaxed text-slate-200 overflow-x-auto max-h-72">
+              {codeSnippet}
+            </pre>
+          </div>
+
+          {/* Live API Explorer */}
+          <div className="bg-[#0B1120] text-slate-100 border border-slate-800 rounded-lg overflow-hidden shadow-sm">
+            <div className="px-4 py-3 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Terminal className="w-4 h-4 text-emerald-400" />
+                <span className="text-xs font-semibold tracking-tight text-white">Live API Explorer</span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-400">https://smartlinkng.com.ng</span>
+            </div>
+
+            <div className="p-4 space-y-3.5 text-xs">
+              {/* API Key Input */}
+              {selectedEndpoint.requiresAuth && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="font-medium text-slate-300">Authorization Bearer Key</label>
+                    {onNavigateToDashboardApiKeys && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToDashboardApiKeys}
+                        className="text-[11px] text-blue-400 hover:text-blue-300"
+                      >
+                        Open Dashboard Keys
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showApiKey ? "text" : "password"}
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder="sk_live_..."
+                      autoComplete="off"
+                      className="w-full pr-9 pl-3 py-2 bg-slate-900 border border-slate-700 rounded-md font-mono text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+                    />
                     <button
                       type="button"
-                      onClick={() => handleCopy(currentCodeSnippet, "code_snippet")}
-                      className="text-slate-100 hover:text-white flex items-center gap-1 cursor-pointer text-xs font-bold"
-                      title="Copy Code"
+                      onClick={() => setShowApiKey((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                      aria-label={showApiKey ? "Hide API key" : "Show API key"}
                     >
-                      {copiedField === "code_snippet" ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                      <span>{copiedField === "code_snippet" ? "Copied" : "Copy"}</span>
+                      {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Path / Query Inputs */}
+              {(selectedEndpoint.path.includes(":reference") || selectedEndpoint.path.includes(":slipId")) && (
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1.5">
+                    {selectedEndpoint.path.includes(":slipId") ? "Path Parameter (:slipId)" : "Path Parameter (:reference)"}
+                  </label>
+                  <input
+                    type="text"
+                    value={pathParamInput}
+                    onChange={(e) => setPathParamInput(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-md font-mono text-xs text-white focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              )}
+
+              {selectedEndpoint.method === "GET" && selectedEndpoint.parameters.some((p) => p.location === "query") && (
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1.5">Query String</label>
+                  <input
+                    type="text"
+                    value={queryInput}
+                    onChange={(e) => setQueryInput(e.target.value)}
+                    placeholder="network=MTN"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-md font-mono text-xs text-white focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              )}
+
+              {/* Optional Idempotency Key */}
+              {selectedEndpoint.supportsIdempotency && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="font-medium text-slate-300">X-Idempotency-Key (Optional)</label>
+                    <button
+                      type="button"
+                      onClick={() => setIdempotencyKey(`req_${Date.now().toString(36)}`)}
+                      className="text-[11px] text-blue-400 hover:text-blue-300"
+                    >
+                      Generate
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={idempotencyKey}
+                    onChange={(e) => setIdempotencyKey(e.target.value)}
+                    placeholder="e.g. order_987654"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-md font-mono text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              )}
+
+              {/* Request Body */}
+              {selectedEndpoint.method === "POST" && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="font-medium text-slate-300">JSON Request Body</label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPayloadText(
+                          selectedEndpoint.defaultPayload ? JSON.stringify(selectedEndpoint.defaultPayload, null, 2) : "{}"
+                        )
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Reset
+                    </button>
+                  </div>
+                  <textarea
+                    rows={6}
+                    value={payloadText}
+                    onChange={(e) => setPayloadText(e.target.value)}
+                    spellCheck={false}
+                    className="w-full p-3 bg-slate-900 border border-slate-700 rounded-md font-mono text-xs text-emerald-300 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={isExecuting}
+                onClick={handleExecuteLiveRequest}
+                className="w-full py-2.5 px-4 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold text-xs inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Play className="w-3.5 h-3.5" />
+                {isExecuting
+                  ? "Sending Request..."
+                  : selectedEndpoint.method === "POST" && selectedEndpoint.billableNote
+                  ? "Send Live Billable Request"
+                  : `Send ${selectedEndpoint.method} Request`}
+              </button>
+
+              {/* Live Response Viewer */}
+              {liveResult && (
+                <div className="pt-2 border-t border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px] tabular-nums">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 font-mono font-bold rounded border ${
+                          liveResult.status >= 200 && liveResult.status < 300
+                            ? "bg-emerald-950/70 text-emerald-300 border-emerald-700"
+                            : "bg-red-950/70 text-red-300 border-red-700"
+                        }`}
+                      >
+                        HTTP {liveResult.status}
+                      </span>
+                      <span className="text-slate-400">{liveResult.durationMs}ms</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyResponse}
+                      className="inline-flex items-center gap-1 text-slate-300 hover:text-white"
+                    >
+                      {copiedResponse ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedResponse ? "Copied" : "Copy JSON"}
                     </button>
                   </div>
 
-                  {/* Code Block */}
-                  <pre className="p-4 text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed max-h-60 select-all font-semibold">
-                    {currentCodeSnippet}
-                  </pre>
-                </div>
-
-                {/* 2. Embedded Interactive Sandbox ("Try It Out" Console) */}
-                <div className="rounded-2xl border border-[#17407E] bg-[#030B17] p-4 space-y-4 shadow-md">
-                  <div className="flex items-center justify-between border-b border-[#17407E] pb-3">
-                    <div className="flex items-center gap-2">
-                      <Play className="h-3.5 w-3.5 text-emerald-400" />
-                      <h3 className="text-xs font-extrabold text-white uppercase tracking-wider">
-                        Interactive Testbed (Try It Out)
-                      </h3>
-                    </div>
-                    <span className="text-[10px] font-mono text-amber-300 bg-amber-500/20 px-2 py-0.5 rounded border border-amber-500/40 font-bold">
-                      Trial Simulation Mode
-                    </span>
-                  </div>
-
-                  {/* API Key Input */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-xs text-slate-100 font-semibold">
-                      <span>Sandbox Authorization Key</span>
-                      <span className="text-[10px] text-amber-300">
-                        {currentUser ? "Registered Node" : "Trial Mode"}
-                      </span>
-                    </div>
-                    <input
-                      type="text"
-                      value={sandboxApiKey}
-                      onChange={(e) => setSandboxApiKey(e.target.value)}
-                      placeholder="sk_sandbox_..."
-                      className="w-full bg-[#020710] text-xs text-white font-mono px-3 py-2 rounded-lg border border-[#17407E] focus:outline-none focus:border-[#2563EB]"
-                    />
-                    {!currentUser && (
-                      <p className="text-[10.5px] text-slate-300 pt-0.5">
-                        Permanent keys are managed in your User Dashboard.{" "}
-                        <button
-                          type="button"
-                          onClick={onRegister}
-                          className="text-amber-300 hover:underline font-bold cursor-pointer"
-                        >
-                          Register Free
-                        </button>
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Request Payload Editor (for POST endpoints) */}
-                  {activeEndpoint.method === "POST" && (
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-xs text-slate-100 font-semibold">
-                        <span>Payload JSON</span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              try {
-                                const parsed = JSON.parse(sandboxPayloadText);
-                                setSandboxPayloadText(JSON.stringify(parsed, null, 2));
-                                setJsonValidationError(null);
-                              } catch (e: any) {
-                                setJsonValidationError("Format error: " + e.message);
-                              }
-                            }}
-                            className="text-[10px] text-blue-300 hover:text-white cursor-pointer font-bold"
-                          >
-                            Beautify
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (activeEndpoint.defaultPayload) {
-                                setSandboxPayloadText(JSON.stringify(activeEndpoint.defaultPayload, null, 2));
-                                setJsonValidationError(null);
-                              }
-                            }}
-                            className="text-[10px] text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer font-bold"
-                          >
-                            <RotateCcw className="h-2.5 w-2.5" />
-                            <span>Reset</span>
-                          </button>
-                        </div>
-                      </div>
-                      <textarea
-                        rows={6}
-                        value={sandboxPayloadText}
-                        onChange={(e) => {
-                          setSandboxPayloadText(e.target.value);
-                          if (jsonValidationError) setJsonValidationError(null);
-                        }}
-                        className="w-full bg-[#020710] text-xs font-mono text-slate-100 p-3 rounded-lg border border-[#17407E] focus:outline-none focus:border-[#2563EB] resize-none leading-relaxed"
-                        spellCheck={false}
-                      />
-                      {jsonValidationError && (
-                        <p className="text-[11px] text-rose-400 font-mono font-bold">{jsonValidationError}</p>
-                      )}
-                    </div>
+                  {returnedSlipUrl && (
+                    <button
+                      type="button"
+                      disabled={downloadingSlip}
+                      onClick={() => handleDownloadSlip(returnedSlipUrl)}
+                      className="w-full py-2 px-3 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {downloadingSlip ? "Downloading PDF..." : "Download Official PDF Slip"}
+                    </button>
                   )}
 
-                  {/* Send Request Button */}
-                  <button
-                    type="button"
-                    disabled={sandboxIsExecuting}
-                    onClick={executeSandboxRequest}
-                    className="w-full py-2.5 bg-[#0F2D5C] hover:bg-[#17407E] disabled:opacity-50 text-white font-extrabold text-xs rounded-xl transition-all cursor-pointer shadow-md shadow-[#0F2D5C]/30 flex items-center justify-center gap-2 active:scale-98 border border-blue-400/20"
-                  >
-                    {sandboxIsExecuting ? (
-                      <>
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                        <span>Executing Request Against Rails...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Play className="h-3.5 w-3.5 fill-white text-white" />
-                        <span>Send Request ({activeEndpoint.method})</span>
-                      </>
-                    )}
-                  </button>
-
-                  {/* Response Execution Output */}
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between text-xs text-slate-100 font-semibold">
-                      <div className="flex items-center gap-2">
-                        <span>Response Output</span>
-                        {sandboxStatusCode && (
-                          <span
-                            className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold ${
-                              sandboxStatusCode >= 200 && sandboxStatusCode < 300
-                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                                : "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                            }`}
-                          >
-                            HTTP {sandboxStatusCode}
-                          </span>
-                        )}
-                        {sandboxLatency !== null && (
-                          <span className="text-[10px] font-mono text-emerald-300">⚡ {sandboxLatency}ms</span>
-                        )}
-                      </div>
-
-                      {sandboxResponse && (
-                        <div className="flex items-center gap-2">
-                          {sandboxResponse?.data?.slipUrl && (
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadFile(sandboxResponse.data.slipUrl, "official-slip.pdf")}
-                              className="text-[11px] text-amber-300 hover:text-amber-200 flex items-center gap-1 cursor-pointer font-bold"
-                            >
-                              <Download className="h-3 w-3" />
-                              <span>Slip PDF</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleCopy(JSON.stringify(sandboxResponse, null, 2), "res_output")}
-                            className="text-[11px] text-slate-100 hover:text-white flex items-center gap-1 cursor-pointer font-bold"
-                          >
-                            {copiedField === "res_output" ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                            <span>Copy</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="w-full h-52 bg-[#020710] text-xs font-mono p-3 rounded-xl border border-[#17407E] overflow-y-auto leading-relaxed">
-                      {sandboxResponse ? (
-                        <pre className="text-emerald-300 whitespace-pre-wrap font-medium">
-                          {JSON.stringify(sandboxResponse, null, 2)}
-                        </pre>
-                      ) : (
-                        <div className="h-full flex flex-col items-center justify-center text-slate-300 text-center space-y-1">
-                          <Terminal className="h-6 w-6 text-slate-400" />
-                          <p className="text-[11px] text-slate-200 font-medium">Click &quot;Send Request&quot; to test against live engine</p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                  <pre className="p-3 bg-slate-950 border border-slate-800 rounded-md font-mono text-[11px] text-slate-200 overflow-x-auto max-h-80">
+                    {JSON.stringify(liveResult.body, null, 2)}
+                  </pre>
                 </div>
-              </div>
-            </>
-          )}
-        </main>
+              )}
+            </div>
+          </div>
+        </aside>
       </div>
+
+      {/* Footer */}
+      <footer className="border-t border-slate-200 bg-white mt-12 py-6">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
+          <div className="flex items-center gap-2">
+            <Building2 className="w-4 h-4 text-slate-400" />
+            <span>Smart Link Computer Business Solutions Ltd · https://smartlinkng.com.ng</span>
+          </div>
+          <div className="flex items-center gap-4">
+            <a href="/api/v1/openapi.json" className="hover:text-slate-900">
+              OpenAPI Spec
+            </a>
+            <a href="/api/v1/postman.json" className="hover:text-slate-900">
+              Postman Collection
+            </a>
+            {onNavigateLegal && (
+              <button type="button" onClick={() => onNavigateLegal("privacy")} className="hover:text-slate-900">
+                Privacy & Terms
+              </button>
+            )}
+          </div>
+        </div>
+      </footer>
     </div>
   );
 };

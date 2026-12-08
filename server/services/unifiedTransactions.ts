@@ -275,29 +275,29 @@ export async function syncAuthoritativeWalletBalance(db: any, userId: string): P
 
   let authoritativeBal: number | null = null;
 
-  // 1. Check Turso SQL users table
+  // 1. Check Turso SQL wallets table (primary authoritative ledger)
   try {
-    const userRes = await executeTurso(`SELECT wallet_balance FROM users WHERE uid = ? OR id = ? LIMIT 1;`, [userId, userId]);
-    if (userRes.rows && userRes.rows.length > 0) {
-      const raw = (userRes.rows[0] as any).wallet_balance;
+    const walRes = await executeTurso(`SELECT balance FROM wallets WHERE user_id = ? OR wallet_id = ? LIMIT 1;`, [userId, `wal_${userId}`]);
+    if (walRes.rows && walRes.rows.length > 0) {
+      const raw = (walRes.rows[0] as any).balance;
       if (typeof raw === "number" && !isNaN(raw)) {
         authoritativeBal = raw;
       }
     }
   } catch {}
 
-  // 2. Check Turso SQL wallets table
-  try {
-    const walRes = await executeTurso(`SELECT balance FROM wallets WHERE user_id = ? OR wallet_id = ? LIMIT 1;`, [userId, `wal_${userId}`]);
-    if (walRes.rows && walRes.rows.length > 0) {
-      const raw = (walRes.rows[0] as any).balance;
-      if (typeof raw === "number" && !isNaN(raw)) {
-        if (authoritativeBal === null || raw > authoritativeBal) {
+  // 2. Fallback to Turso SQL users table only if wallet row doesn't exist
+  if (authoritativeBal === null) {
+    try {
+      const userRes = await executeTurso(`SELECT wallet_balance FROM users WHERE uid = ? OR id = ? LIMIT 1;`, [userId, userId]);
+      if (userRes.rows && userRes.rows.length > 0) {
+        const raw = (userRes.rows[0] as any).wallet_balance;
+        if (typeof raw === "number" && !isNaN(raw)) {
           authoritativeBal = raw;
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   // 3. Check memory & walletsStore
   if (authoritativeBal === null) {

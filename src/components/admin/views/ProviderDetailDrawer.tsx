@@ -703,7 +703,7 @@ export function ProviderDetailDrawer({
                           className="w-full bg-white border border-emerald-300 rounded-xl px-3 py-2 text-xs font-mono text-[#111827] focus:outline-none focus:ring-2 focus:ring-emerald-500"
                         />
                         <span className="text-[10px] text-emerald-700 mt-0.5 block">
-                          Required by Bigisub API v2 to authorize live purchases of Airtime, Data, Electricity, and Cable TV.
+                          Required by Bigisub API v2 to authorize live purchases of Data, Electricity, and Cable TV.
                         </span>
                       </div>
                     </div>

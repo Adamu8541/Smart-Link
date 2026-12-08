@@ -72,7 +72,6 @@ export class WebMCPService {
             { id: "cac-business", name: "CAC Business Name Registration", fee: "₦18,500", turnaround: "48-72 Hours" },
             { id: "electricity-disco", name: "Electricity Prepaid Meter Token", fee: "₦0 Extra Fee", turnaround: "Instant STS Token" },
             { id: "sme-data", name: "SME Mobile Data Bundles (MTN, Glo, Airtel, 9mobile)", fee: "From ₦240/GB", turnaround: "Instant" },
-            { id: "vtu-airtime", name: "VTU Airtime Recharge", fee: "Up to 4% Discount", turnaround: "Instant" },
             { id: "waec-pin", name: "WAEC Result Checker PIN", fee: "₦3,800", turnaround: "Instant" },
             { id: "neco-token", name: "NECO Result Token", fee: "₦1,200", turnaround: "Instant" }
           ]
@@ -187,12 +186,13 @@ export class WebMCPService {
       handler: async () => {
         return {
           platformName: "Smart Link NG",
-          entity: "Smart Link Computer Business Solutions Ltd (RC: 1849204)",
-          compliance: "NDPA 2023 Compliant, CAC Accredited Filing Agent",
-          sla: "99.98% High Availability Uptime",
-          supportEmail: "support@smartlinkng.com.ng",
+          entity: "Smart Link Computer Business (CAC RC 9347502)",
+          compliance: "NDPA 2023 Aligned, CAC RC 9347502 Registered Enterprise",
+          sla: "99.9% Core Operational Availability Target",
+          supportEmail: "Smartlinkcomputerbusiness@gmail.com",
           supportPhone: "+234 808 549 0982",
           whatsapp: "+234 904 773 8212",
+          androidApp: "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
           apiDocumentation: "https://smartlinkng.com.ng/api-docs",
           llmKnowledgeBase: "https://smartlinkng.com.ng/llms.txt"
         };

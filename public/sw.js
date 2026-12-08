@@ -1,4 +1,4 @@
-const CACHE_NAME = "smartlink-v2";
+const CACHE_NAME = "smartlink-v3";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",
@@ -30,15 +30,19 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// Fetch: Stale-While-Revalidate for static assets, network-first for navigation, bypass for API
+// Fetch: Stale-While-Revalidate for static assets, network-first for navigation, bypass for API & Vite dev modules
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Bypass API, auth endpoints, and non-GET requests
+  // Bypass API, auth endpoints, Vite dev module URLs, and non-GET requests
   if (
     request.method !== "GET" ||
     url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/node_modules/") ||
+    url.pathname.startsWith("/src/") ||
+    url.pathname.startsWith("/@") ||
+    url.searchParams.has("v") ||
     url.hostname.includes("supabase.co") ||
     url.hostname.includes("turso.io")
   ) {

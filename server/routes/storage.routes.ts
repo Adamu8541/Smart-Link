@@ -40,7 +40,6 @@ const ALLOWED_MIME_TYPES = new Set([
   "image/jpg",
   "image/webp",
   "image/gif",
-  "image/svg+xml",
   "application/pdf",
   "text/plain",
   "text/csv",
@@ -93,11 +92,21 @@ app.post("/api/storage/upload", requireAuth, async (req, res) => {
     }
 
     const cleanMimeType = (mimeType || "application/octet-stream").toLowerCase().trim();
-    if (cleanMimeType.includes("javascript") || cleanMimeType.includes("html") || cleanMimeType.includes("executable") || cleanMimeType.includes("x-sh") || cleanMimeType.includes("x-msdownload")) {
+    const lowerFileName = String(fileName || "").toLowerCase();
+    if (
+      cleanMimeType.includes("svg") ||
+      lowerFileName.endsWith(".svg") ||
+      cleanMimeType.includes("javascript") ||
+      cleanMimeType.includes("html") ||
+      cleanMimeType.includes("xml") ||
+      cleanMimeType.includes("executable") ||
+      cleanMimeType.includes("x-sh") ||
+      cleanMimeType.includes("x-msdownload")
+    ) {
       return res.status(400).json({ error: "Invalid or dangerous file type detected." });
     }
 
-    if (!ALLOWED_MIME_TYPES.has(cleanMimeType) && !cleanMimeType.startsWith("image/")) {
+    if (!ALLOWED_MIME_TYPES.has(cleanMimeType)) {
       return res.status(400).json({ error: `File MIME type '${cleanMimeType}' is not supported.` });
     }
 
@@ -194,12 +203,26 @@ app.get("/api/storage/file/:savedFileName", async (req, res) => {
     }
   }
 
-  const filePath = path.join(UPLOADS_DIR, savedFileName);
+  const resolvedUploadsDir = path.resolve(UPLOADS_DIR);
+  const filePath = path.resolve(resolvedUploadsDir, savedFileName);
+  if (!filePath.startsWith(resolvedUploadsDir + path.sep)) {
+    return res.status(400).json({ error: "Invalid file path." });
+  }
 
   // Serve from object storage / local uploads directory
   if (fs.existsSync(filePath)) {
-    if (fileMetadata?.mimeType) {
-      res.setHeader("Content-Type", fileMetadata.mimeType);
+    const safeDownloadName = String(fileMetadata?.originalName || savedFileName).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safeRasterTypes = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+    const servedMime = fileMetadata?.mimeType && ALLOWED_MIME_TYPES.has(fileMetadata.mimeType)
+      ? fileMetadata.mimeType
+      : "application/octet-stream";
+
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Type", servedMime);
+    if (safeRasterTypes.has(servedMime)) {
+      res.setHeader("Content-Disposition", `inline; filename="${safeDownloadName}"`);
+    } else {
+      res.setHeader("Content-Disposition", `attachment; filename="${safeDownloadName}"`);
     }
     return res.sendFile(filePath);
   }
@@ -271,8 +294,9 @@ app.delete("/api/storage/file/:savedFileName", async (req, res) => {
   }
 
   // Delete local file
-  const filePath = path.join(UPLOADS_DIR, savedFileName);
-  if (fs.existsSync(filePath)) {
+  const resolvedUploadsDirDel = path.resolve(UPLOADS_DIR);
+  const filePath = path.resolve(resolvedUploadsDirDel, savedFileName);
+  if (filePath.startsWith(resolvedUploadsDirDel + path.sep) && fs.existsSync(filePath)) {
     try {
       fs.unlinkSync(filePath);
     } catch (e) {
@@ -346,8 +370,13 @@ app.post("/api/functions/execute", requireAdmin, async (req, res) => {
 
       case "triggerBackup": {
         const backupFileName = `db_backup_${Date.now()}.json`;
-        const backupPath = path.join(DB_DIR, backupFileName);
-        fs.writeFileSync(backupPath, JSON.stringify(db, null, 2), "utf8");
+        const backupPath = path.resolve(DB_DIR, backupFileName);
+        const sanitizedSnapshot = {
+          ...db,
+          users: (db.users || []).map(({ passwordHash, salt, transactionPinHash, ...u }: any) => u),
+          api_providers: (db.api_providers || []).map(({ secretKey, apiKey, apiToken, privateKey, webhookSecret, webhookSigningSecret, encryptionKey, pin, transactionPin, ...p }: any) => p),
+        };
+        fs.writeFileSync(backupPath, JSON.stringify(sanitizedSnapshot, null, 2), "utf8");
         result = {
           backupStatus: "SNAPSHOT_CREATED",
           backupFile: backupFileName,

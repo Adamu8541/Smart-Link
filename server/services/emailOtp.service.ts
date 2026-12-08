@@ -255,7 +255,7 @@ export class EmailOtpService {
       console.error("[EmailOtpService] SMTP dispatch error:", mailErr);
     }
 
-    console.log(`[EmailOtpService] OTP code generated for ${cleanEmail} (${actionTitle}): ${rawOtp}`);
+    console.log(`[EmailOtpService] OTP code generated and dispatched to ${maskEmail(cleanEmail)} (${actionTitle}).`);
 
     return {
       success: true,
@@ -279,9 +279,15 @@ export class EmailOtpService {
     status?: number;
     error?: string;
   } {
-    // Project-wide OTP requirement removed - automatically approve
-    return { success: true };
     const { userId, purpose, otp, targetValue } = params;
+    if (!otp || typeof otp !== "string" || !otp.trim()) {
+      return {
+        success: false,
+        status: 400,
+        error: "Verification code is required.",
+      };
+    }
+
     const storeKey = `${userId}:${purpose}`;
     const record = otpMemoryStore.get(storeKey);
 
@@ -321,7 +327,14 @@ export class EmailOtpService {
     }
 
     // Target value binding check (if target value was bound)
-    if (record.targetValueHash && targetValue) {
+    if (record.targetValueHash) {
+      if (!targetValue) {
+        return {
+          success: false,
+          status: 400,
+          error: "Missing target value verification parameter.",
+        };
+      }
       const currentTargetHash = hashTargetValue(targetValue);
       if (currentTargetHash !== record.targetValueHash) {
         return {
@@ -334,10 +347,9 @@ export class EmailOtpService {
 
     // Compare hash with timing-safe comparison
     const candidateHash = hashOtp(otp, record.salt);
-    const isValid = crypto.timingSafeEqual(
-      Buffer.from(candidateHash, "hex"),
-      Buffer.from(record.otpHash, "hex")
-    );
+    const bufCandidate = Buffer.from(candidateHash, "hex");
+    const bufStored = Buffer.from(record.otpHash, "hex");
+    const isValid = bufCandidate.length === bufStored.length && crypto.timingSafeEqual(bufCandidate, bufStored);
 
     if (!isValid) {
       record.attempts += 1;
@@ -464,10 +476,7 @@ export class EmailOtpService {
     purpose: SensitiveOtpPurpose;
     targetValue?: string;
   }): { valid: boolean; reason?: string; requiresVerification?: boolean; status?: number; purpose: SensitiveOtpPurpose } {
-    const { purpose } = params;
-    // Project-wide OTP requirements removed - all high-risk actions are authorized directly
-    return { valid: true, purpose };
-    const { req, userId, targetValue } = params;
+    const { req, userId, purpose, targetValue } = params;
 
     const ticket = (
       req.headers["x-high-risk-ticket"] ||

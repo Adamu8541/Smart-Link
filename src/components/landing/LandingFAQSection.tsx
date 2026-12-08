@@ -74,8 +74,8 @@ export const LandingFAQSection: React.FC<{ onContactSupport?: () => void; onGetS
       icon: Zap,
       question: "How fast are electricity tokens and SME data bundles delivered?",
       answer:
-        "All utility payments, electricity meter tokens (for all Nigerian Discos including IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, etc.), and VTU airtime/data bundles (MTN, Airtel, Glo, 9mobile) are dispatched via automated direct telecom switches within 1 to 3 seconds.",
-      keywords: "electricity token disco prepaid meter SME data airtime VTU instant",
+        "All utility payments, electricity meter tokens (for all Nigerian Discos including IKEDC, EKEDC, AEDC, IBEDC, KAEDCO, etc.), and SME data bundles (MTN, Airtel, Glo, 9mobile) are dispatched via automated direct switches within 1 to 3 seconds.",
+      keywords: "electricity token disco prepaid meter SME data VTU instant",
     },
   ];
 

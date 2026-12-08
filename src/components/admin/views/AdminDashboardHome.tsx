@@ -184,7 +184,7 @@ export default function AdminDashboardHome({
     {
       label: "Bill Payments Volume",
       value: `₦${stats.billPaymentVolume.toLocaleString()}`,
-      sub: "Airtime, Data, Power, Cable",
+      sub: "Data, Power, Cable, Exam PINs",
       icon: Receipt,
       color: "text-[#0F2D5C]",
       path: "/admin/transactions",

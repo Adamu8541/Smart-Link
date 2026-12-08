@@ -77,6 +77,7 @@ export interface IncomingPaymentParams {
   expectedAccount?: string;
   expectedAmount?: number;
   expectedReference?: string;
+  internalTrustedReconcile?: boolean;
 }
 
 export class PaymentVerificationReconciliationEngine {
@@ -143,7 +144,7 @@ export class PaymentVerificationReconciliationEngine {
       activeProvider = {
         id: "prov_aspfiy",
         name: "Aspfiy Payment Portal",
-        webhookSignatureMethod: "NONE",
+        webhookSignatureMethod: "MD5_OF_SECRET",
         supportsTxVerification: true,
         status: "Active",
         isActive: true,
@@ -337,12 +338,14 @@ export class PaymentVerificationReconciliationEngine {
         "SUCCESS"
     ).toUpperCase();
 
-    // Signature verification with graceful Aspfiy server-to-server fallback
-    let signatureVerified = true;
-    if (activeProvider && !isAspfiy) {
-      const sigCheck = verifyWebhookSignature(activeProvider, JSON.stringify(params.payload), params.headers || {});
+    // Signature verification (ALWAYS enforced unless explicitly invoked by trusted internal reconciliation worker)
+    let signatureVerified = Boolean(params.internalTrustedReconcile);
+    let signatureFailureReason: string | undefined = undefined;
+    if (!params.internalTrustedReconcile) {
+      const sigCheck = verifyWebhookSignature(activeProvider, JSON.stringify(params.payload || {}), params.headers || {});
+      signatureVerified = sigCheck.isValid;
       if (!sigCheck.isValid) {
-        signatureVerified = false;
+        signatureFailureReason = sigCheck.reason || "Invalid webhook signature.";
       }
     }
 
@@ -351,25 +354,50 @@ export class PaymentVerificationReconciliationEngine {
     if (!db.processed_provider_tx_ids) db.processed_provider_tx_ids = [];
     if (!db.reconciliation_records) db.reconciliation_records = [];
 
-    // If rawReference is a virtual account reservation reference (starts with "SL-"),
-    // subsequent deposits will have the same reservation reference!
-    // We construct a truly unique transaction key from providerTransactionId, session ID, or composite.
     const isVirtualAccRef = rawReference.startsWith("SL-") || rawReference === virtualAccountReservationRef;
+    const txTime = eventData.paid_at || eventData.created_at || eventData.timestamp || eventData.date || "";
 
     let uniquePaymentKey = "";
     if (!isVirtualAccRef && rawReference) {
       uniquePaymentKey = rawReference;
-    } else if (providerTransactionId && providerTransactionId !== rawReference) {
+    } else if (providerTransactionId && providerTransactionId !== rawReference && !providerTransactionId.startsWith("SL-")) {
       uniquePaymentKey = providerTransactionId;
-    } else {
-      const txTime = eventData.paid_at || eventData.created_at || eventData.timestamp || eventData.date || Date.now();
+    } else if (txTime) {
       uniquePaymentKey = `${rawReference || "DEP"}_${cleanAccPadded || "ACC"}_${amount}_${txTime}`;
+    } else {
+      return {
+        success: false,
+        code: "MISSING_UNIQUE_TRANSACTION_REF",
+        message: "Payment payload lacks a unique provider transaction reference.",
+      };
     }
 
     const effectiveRef = rawReference || uniquePaymentKey;
 
-    // Duplicate protections removed: duplicate transfers and repeated attempts are credited and added to wallet balance
-    console.log(`[ReconciliationEngine] Processing payment transfer key: ${uniquePaymentKey} (Duplicate protections removed - proceeding with wallet credit).`);
+    if (!signatureVerified) {
+      return {
+        success: false,
+        code: "INVALID_SIGNATURE",
+        message: signatureFailureReason || "Webhook signature verification failed.",
+      };
+    }
+
+    // Strict duplicate payment protection (memory + Turso)
+    const existingTursoTx = await TransactionRepository.findByReference(uniquePaymentKey).catch(() => null);
+    const isDuplicate =
+      db.processed_provider_tx_ids.includes(uniquePaymentKey) ||
+      db.processed_payment_references.includes(uniquePaymentKey) ||
+      (!isVirtualAccRef && effectiveRef && db.processed_payment_references.includes(effectiveRef)) ||
+      Boolean(existingTursoTx);
+
+    if (isDuplicate) {
+      return {
+        success: false,
+        isDuplicate: true,
+        code: "DUPLICATE_PAYMENT",
+        message: `Duplicate payment ignored (${uniquePaymentKey}).`,
+      };
+    }
 
     // 4. Validate Status and Server-to-Server Verification (Requirement 3)
     const isSuccessfulStatus = [
@@ -408,18 +436,24 @@ export class PaymentVerificationReconciliationEngine {
     let verifiedAmount = amount;
     let apiVerificationFailureReason: string | undefined = undefined;
 
-    // Direct Server-to-Server Verification with Aspfiy if secret key is available
-    if (isAspfiy && (rawReference || providerTransactionId)) {
+    // Direct Server-to-Server Verification with Aspfiy when non-VA transaction reference is available
+    const verifiableRef = (!isVirtualAccRef && rawReference) ? rawReference : (providerTransactionId && !providerTransactionId.startsWith("SL-") ? providerTransactionId : "");
+    if (isAspfiy && verifiableRef) {
       try {
         const resolved = getActiveProviderAndAdapter(db);
         if (resolved && resolved.adapter && typeof resolved.adapter.verifyTransaction === "function") {
-          const queryRef = providerTransactionId || rawReference;
-          const verifiedData = await resolved.adapter.verifyTransaction(db, queryRef, resolved.provider || activeProvider);
+          const verifiedData = await resolved.adapter.verifyTransaction(db, verifiableRef, resolved.provider || activeProvider);
           if (verifiedData && verifiedData.verified) {
-            verifiedAmount = Number(verifiedData.amountPaid || amount);
-            signatureVerified = true;
-          } else if (verifiedData && (verifiedData.paymentStatus === "FAILED" || verifiedData.paymentStatus === "CANCELLED")) {
+            const gatewayAmt = Number(verifiedData.amountPaid || 0);
+            if (isNaN(gatewayAmt) || gatewayAmt <= 0) {
+              apiVerificationFailureReason = "Aspfiy verification returned invalid payment amount.";
+            } else {
+              verifiedAmount = gatewayAmt;
+            }
+          } else if (verifiedData && (verifiedData.paymentStatus === "FAILED" || verifiedData.paymentStatus === "CANCELLED" || verifiedData.paymentStatus === "REVERSED")) {
             apiVerificationFailureReason = `Aspfiy reported transaction status as ${verifiedData.paymentStatus}`;
+          } else if (params.internalTrustedReconcile && (!verifiedData || !verifiedData.verified)) {
+            apiVerificationFailureReason = verifiedData?.error || "Aspfiy transaction could not be confirmed.";
           }
         }
       } catch (err: any) {
@@ -428,7 +462,9 @@ export class PaymentVerificationReconciliationEngine {
     }
 
     const amountMatch =
-      (params.expectedAmount === undefined || params.expectedAmount === null || Math.abs(amount - params.expectedAmount) < 0.01) &&
+      !isNaN(verifiedAmount) &&
+      verifiedAmount > 0 &&
+      (params.expectedAmount === undefined || params.expectedAmount === null || Math.abs(verifiedAmount - params.expectedAmount) < 0.01) &&
       !apiVerificationFailureReason;
 
     const referenceMatch =
@@ -460,7 +496,7 @@ export class PaymentVerificationReconciliationEngine {
     let state: PaymentState = "PENDING";
     if (isReversedStatus) {
       state = "REVERSED";
-    } else if (isNaN(amount) || amount <= 0 || !statusMatch || !amountMatch || apiVerificationFailureReason) {
+    } else if (!signatureVerified || isNaN(verifiedAmount) || verifiedAmount <= 0 || !statusMatch || !amountMatch || apiVerificationFailureReason) {
       state = apiVerificationFailureReason ? "UNMATCHED" : "FAILED";
     } else {
       state = "VERIFIED";
@@ -531,20 +567,6 @@ export class PaymentVerificationReconciliationEngine {
             (await usersStore.getUserById(matchedAccount.userId)) ||
             (await usersStore.getUserByUid(matchedAccount.userId)) ||
             (matchedAccount.userEmail ? await usersStore.getUserByEmail(matchedAccount.userEmail) : null);
-
-          if (!matchedUser) {
-            const fallbackUser = {
-              id: matchedAccount.userId,
-              uid: matchedAccount.userId,
-              email: matchedAccount.userEmail || `${matchedAccount.userId}@smartlinkng.com.ng`,
-              fullName: matchedAccount.accountName || matchedAccount.userName || "SmartLink Customer",
-              role: "USER",
-              walletBalance: 0,
-              status: "ACTIVE",
-            };
-            await usersStore.updateUser(matchedAccount.userId, fallbackUser).catch(() => {});
-            matchedUser = fallbackUser;
-          }
         }
       }
 
@@ -577,20 +599,6 @@ export class PaymentVerificationReconciliationEngine {
             (await usersStore.getUserById(extractedUid)) ||
             (await usersStore.getUserByUid(extractedUid)) ||
             (await UserRepository.findByUid(extractedUid));
-
-          if (!matchedUser) {
-            const fallbackUser = {
-              id: extractedUid,
-              uid: extractedUid,
-              email: `${extractedUid}@smartlinkng.com.ng`,
-              fullName: "SmartLink Customer",
-              role: "USER",
-              walletBalance: 0,
-              status: "ACTIVE",
-            };
-            await usersStore.updateUser(extractedUid, fallbackUser).catch(() => {});
-            matchedUser = fallbackUser;
-          }
         }
       }
 
@@ -746,12 +754,12 @@ export class PaymentVerificationReconciliationEngine {
       };
     }
 
-    // 6. Valid & Verified: Credit Wallet via ServerWalletEngine
+    // 6. Valid & Verified: Credit Wallet via ServerWalletEngine using authoritative verifiedAmount
     let creditResult: any;
     try {
       creditResult = await ServerWalletEngine.creditWallet(db, {
         userId: matchedUser.uid,
-        amount,
+        amount: verifiedAmount,
         serviceName: "Automated Virtual Account Top-Up",
         provider: providerName,
         description: `Verified deposit received via ${providerName} (Ref: ${uniquePaymentKey})`,
@@ -799,18 +807,18 @@ export class PaymentVerificationReconciliationEngine {
       await createNotification({
         userId: matchedUser.uid,
         title: "Wallet Credited Successfully",
-        message: `Your bank transfer deposit of ${formatNaira(amount, true)} has been verified and credited to your wallet balance.`,
+        message: `Your bank transfer deposit of ${formatNaira(verifiedAmount, true)} has been verified and credited to your wallet balance.`,
         type: "WALLET_FUNDING",
         read: false,
       });
     } catch {}
 
-    const newBalance = creditResult.wallet?.balance ?? creditResult.wallet?.currentBalance ?? amount;
+    const newBalance = creditResult.wallet?.balance ?? creditResult.wallet?.currentBalance ?? verifiedAmount;
 
     return {
       success: true,
       code: "PAYMENT_VERIFIED_AND_CREDITED",
-      message: `Successfully verified payment and credited ${formatNaira(amount, true)} to wallet.`,
+      message: `Successfully verified payment and credited ${formatNaira(verifiedAmount, true)} to wallet.`,
       record: reconciliationRecord,
       userId: matchedUser.uid,
       userEmail: matchedUser.email,

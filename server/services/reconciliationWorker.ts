@@ -104,6 +104,10 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
     const isRefMatch = itemRef && itemRef.startsWith("SL-") && (itemRef.includes(userId) || Array.from(targetIds).some(id => itemRef.includes(id)));
 
     if (isAccountMatch || isEmailMatch || isPhoneMatch || isRefMatch) {
+      if (item.userId === "UNAUTHENTICATED") {
+        remainingUnmatched.push(item);
+        continue;
+      }
       console.log(`[ReconciliationWorker] Auto-reconciling deposit for user ${userId}: Ref ${itemRef}, Amount: ₦${item.amount}`);
 
       const result = await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(db, {
@@ -115,6 +119,7 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
           status: "SUCCESS",
         },
         providerOverride: "Aspfiy Payment Portal",
+        internalTrustedReconcile: true,
       });
 
       if (result.success || result.isDuplicate) {
@@ -242,6 +247,10 @@ export async function runBackgroundReconciliationCycle() {
       let resolvedCount = 0;
 
       for (const item of db.unmatched_payments) {
+        if (item.userId === "UNAUTHENTICATED") {
+          remaining.push(item);
+          continue;
+        }
         const rawAcc = String(item.accountNumber || "").replace(/\D/g, "");
         const paddedAcc = rawAcc.length === 9 ? `0${rawAcc}` : rawAcc;
         const ref = String(item.paymentReference || item.providerTransactionId || "");
@@ -293,6 +302,7 @@ export async function runBackgroundReconciliationCycle() {
               status: "SUCCESS",
             },
             providerOverride: "Aspfiy Payment Portal",
+            internalTrustedReconcile: true,
           });
 
           if (res.success || res.isDuplicate) {

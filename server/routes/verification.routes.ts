@@ -37,6 +37,7 @@ import * as notificationsStore from "../../src/services/notificationsStore";
 import { signQRPayload } from "../services/qrSecurity";
 import { generateIdentitySlipPdf, type IdentitySlipData } from "../../identitySlipPdfOverlay";
 import { ServicePriceRepository, AuditLogRepository } from "../turso/repositories";
+import { escapeHtml, sanitizeHttpUrl, secureRandomId, validateExternalUrlSafe } from "../services/securityUtils";
 
 
 const router = express.Router();
@@ -165,19 +166,30 @@ app.post("/api/verify/identity", async (req, res) => {
   } catch (tpErr: any) {
     console.warn("[Verification] Turso fee check note:", tpErr?.message);
   }
-  const reference = `SML-VER-${type}-${Math.floor(100000 + Math.random() * 900000)}`;
+  const txRefType = String(type || "NIN").toUpperCase();
+  const reference = secureRandomId(`SML-VER-${txRefType}-`, 6);
   const txType = type === "NIN" ? "NIN_VERIFICATION" : "BVN_VERIFICATION";
 
-  // Pre-execution solvency check: Verify wallet balance before consuming 3rd party provider credits
+  // Pre-execution atomic debit BEFORE consuming 3rd party provider credits
   const userRecord = await usersStore.getUserById(effectiveUserId);
   if (!userRecord) return res.status(404).json({ error: "User account not found." });
   if (userRecord.status === "SUSPENDED") return res.status(403).json({ error: "Account is suspended." });
-  const userBal = Number(userRecord.walletBalance) || 0;
-  if (userBal < verificationFee) {
-    return res.status(400).json({
-      error: `Insufficient wallet balance. Fee: ₦${verificationFee.toLocaleString()}, Available: ₦${userBal.toLocaleString()}`,
-      errorCode: "INSUFFICIENT_FUNDS"
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: verificationFee,
+      serviceName: `${type} Identity Verification`,
+      provider: "Identity Verification Portal",
+      description: `KYC Identity Verification: ${type} Lookup`,
+      reference,
+      recipientDetails: `${type}: ${idNumber}`,
+      type: txType,
+      providerReference: `PENDING_${reference}`,
     });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || "Insufficient wallet balance for identity verification." });
   }
 
   // 1. Call real identity verification provider based on the service rendered
@@ -192,38 +204,33 @@ app.post("/api/verify/identity", async (req, res) => {
   });
 
   if (!portalResult.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: verificationFee,
+        serviceName: `${type} Verification Refund`,
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed ${type} verification`,
+        reference: `REFUND-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[verify/identity] Refund error:", refundErr);
+    }
+
     const isNoProvider = portalResult.error?.includes("No active provider configured") || portalResult.error?.includes("not configured");
     return res.status(isNoProvider ? 400 : 422).json({
       error: isNoProvider
         ? "Identity verification provider not configured."
         : (portalResult.error || "Verification provider could not confirm this record."),
       errorCode: isNoProvider ? "PROVIDER_NOT_CONFIGURED" : "PROVIDER_FAILED",
-      details: portalResult.error,
       wasFailedOver: portalResult.wasFailedOver,
       failoverChain: portalResult.failoverChain,
     });
   }
 
   const resolvedProviderName = portalResult.providerName || "Identity Verification Portal";
-
-  // 2. Debit wallet only after provider verification succeeds
-  let debitRes;
-  try {
-    debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: verificationFee,
-      serviceName: `${type} Identity Verification`,
-      provider: resolvedProviderName,
-      description: `KYC Identity Verification: ${type} Lookup`,
-      reference,
-      recipientDetails: `${type}: ${idNumber}`,
-      type: txType,
-      providerReference: portalResult.providerReference || portalResult.transactionId,
-      rawResponse: portalResult.data,
-    });
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || "Identity verification payment failed" });
-  }
 
   // 3. Map verified data directly from provider's real response
   const rawData = portalResult.data || {};
@@ -483,15 +490,27 @@ async function extractVerifiedIdentityFields(rawData: any, extraFields: any = {}
   let resolvedPhotoUrl = normalizePhotoUrl(rawPhoto);
   if (resolvedPhotoUrl && (resolvedPhotoUrl.startsWith("http://") || resolvedPhotoUrl.startsWith("https://"))) {
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 6000);
-      const photoFetch = await fetch(resolvedPhotoUrl, { signal: controller.signal });
-      clearTimeout(timeout);
-      if (photoFetch.ok) {
-        const contentType = photoFetch.headers.get("content-type") || "image/jpeg";
-        const ab = await photoFetch.arrayBuffer();
-        const b64 = Buffer.from(ab).toString("base64");
-        resolvedPhotoUrl = `data:${contentType.includes("png") ? "image/png" : "image/jpeg"};base64,${b64}`;
+      const ssrfCheck = await validateExternalUrlSafe(resolvedPhotoUrl, { allowHttp: true });
+      if (!ssrfCheck.safe) {
+        resolvedPhotoUrl = "";
+      } else {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 6000);
+        const photoFetch = await fetch(ssrfCheck.url!.toString(), {
+          signal: controller.signal,
+          redirect: "manual",
+        });
+        clearTimeout(timeout);
+        const contentType = (photoFetch.headers.get("content-type") || "").toLowerCase();
+        if (photoFetch.ok && contentType.startsWith("image/")) {
+          const ab = await photoFetch.arrayBuffer();
+          if (ab.byteLength <= 5 * 1024 * 1024) {
+            const b64 = Buffer.from(ab).toString("base64");
+            resolvedPhotoUrl = `data:${contentType.includes("png") ? "image/png" : "image/jpeg"};base64,${b64}`;
+          } else {
+            resolvedPhotoUrl = "";
+          }
+        }
       }
     } catch (e) {
       console.warn("[extractVerifiedIdentityFields] Pre-fetching remote photo timed out or failed:", e);
@@ -573,7 +592,23 @@ app.post("/api/verify/engine", async (req, res) => {
 
     const sType = String(service).toUpperCase();
     const rawSlipType = String(req.body.slipType || extraFields?.slipType || extraFields?.formatId || req.body.formatId || "").trim();
-    let serviceFee = typeof fee === "number" && fee > 0 ? fee : 500;
+    const defaultServiceFeeMap: Record<string, number> = {
+      CAC: 1000,
+      CAC_PREMIUM: 1500,
+      PASSPORT: 1000,
+      DRIVER_LICENSE: 750,
+      NIN: Number(db.systemSettings?.ninFee || db.priceMatrix?.identityRates?.ninFee || 500),
+      NIN_PREMIUM: 700,
+      BVN: Number(db.systemSettings?.bvnFee || db.priceMatrix?.identityRates?.bvnFee || 500),
+      TIN: 500,
+      BANK_ACCOUNT: 100,
+      FACE_MATCH: 300,
+      LIVENESS: 200,
+      AML: 500,
+      PHONE: 300,
+      EMAIL: 200,
+    };
+    let serviceFee = defaultServiceFeeMap[sType] || 500;
     let appliedSlipName = "";
 
     try {
@@ -586,40 +621,60 @@ app.post("/api/verify/engine", async (req, res) => {
         }
       }
 
-      // 2. If no slip-specific price was found, resolve the base service price from Turso
+      // 2. If no slip-specific price was found, resolve the base service price from Turso or servicesCatalog
       if (!appliedSlipName) {
         const tursoPrice = await ServicePriceRepository.getPriceByServiceId(service);
         if (tursoPrice && tursoPrice.is_active && tursoPrice.price > 0) {
           serviceFee = Number(tursoPrice.price);
           appliedSlipName = tursoPrice.name;
         } else {
-          if (sType === "CAC" || sType === "PASSPORT") serviceFee = fee || 1000;
-          else if (sType === "DRIVER_LICENSE") serviceFee = fee || 750;
-          else if (sType === "PHONE") serviceFee = fee || 300;
-          else if (sType === "EMAIL") serviceFee = fee || 200;
+          const catalogItem = (db.servicesCatalog || DEFAULT_SERVICES_CATALOG || []).find(
+            (s: any) =>
+              String(s.id || "").toUpperCase() === sType ||
+              String(s.serviceCode || "").toUpperCase() === sType ||
+              String(s.name || "").toUpperCase() === sType
+          );
+          if (catalogItem && Number(catalogItem.sellingFee ?? catalogItem.price ?? 0) > 0) {
+            serviceFee = Number(catalogItem.sellingFee ?? catalogItem.price);
+          }
         }
       }
     } catch (err: any) {
       console.warn("[/api/verify/engine] Note: Turso pricing resolution fallback:", err?.message);
-      if (sType === "CAC" || sType === "PASSPORT") serviceFee = fee || 1000;
-      else if (sType === "DRIVER_LICENSE") serviceFee = fee || 750;
-      else if (sType === "PHONE") serviceFee = fee || 300;
-      else if (sType === "EMAIL") serviceFee = fee || 200;
     }
 
-    const reference = `SML-VER-${Math.floor(100000 + Math.random() * 900000)}`;
+    if (!Number.isFinite(serviceFee) || serviceFee <= 0) {
+      serviceFee = 500;
+    }
+
+    const reference = secureRandomId("SML-VER-", 6);
     const receiptNumber = `REC-${reference}`;
 
-    // Pre-execution solvency check: Verify wallet balance before consuming provider API quota
+    // Pre-execution atomic debit BEFORE consuming upstream provider API quota
     const userRecord = await usersStore.getUserById(effectiveUserId);
     if (!userRecord) return res.status(404).json({ error: "User account not found.", errorCode: "USER_NOT_FOUND" });
     if (userRecord.status === "SUSPENDED") return res.status(403).json({ error: "Account is suspended.", errorCode: "ACCOUNT_SUSPENDED" });
-    const userBal = Number(userRecord.walletBalance) || 0;
-    if (userBal < serviceFee) {
+
+    const preSlipLabel = appliedSlipName ? ` (${appliedSlipName})` : (rawSlipType ? ` (${rawSlipType})` : "");
+    let debitRes;
+    try {
+      debitRes = await ServerWalletEngine.debitWallet(db, {
+        userId: effectiveUserId,
+        amount: serviceFee,
+        serviceName: `${sType} Verification${preSlipLabel}`,
+        provider: "SmartLink Verification Engine",
+        description: `Central Verification Query: ${sType} ID [${String(targetId).substring(0, 4)}***]${preSlipLabel}`,
+        reference,
+        fee: 0,
+        recipientDetails: `${sType}: ${targetId}`,
+        type: `${sType}_VERIFICATION`,
+        providerReference: `PENDING_${reference}`,
+      });
+    } catch (err: any) {
       return res.status(400).json({
-        error: `Insufficient wallet balance. Fee: ₦${serviceFee.toLocaleString()}, Available: ₦${userBal.toLocaleString()}`,
+        error: err.message || "Insufficient wallet balance to perform verification.",
         errorCode: "INSUFFICIENT_FUNDS",
-        friendlyMessage: "Insufficient Wallet Balance"
+        friendlyMessage: "Insufficient Wallet Balance",
       });
     }
 
@@ -674,6 +729,22 @@ app.post("/api/verify/engine", async (req, res) => {
     });
 
     if (!portalResult.success) {
+      // Automatic atomic refund since upstream verification failed
+      try {
+        await ServerWalletEngine.creditWallet(db, {
+          userId: effectiveUserId,
+          amount: serviceFee,
+          serviceName: `${sType} Verification Refund`,
+          provider: "SmartLink Refund Engine",
+          description: `Automatic refund for failed ${sType} verification [${reference}]`,
+          reference: `REFUND-${reference}`,
+          type: "WALLET_REFUND",
+        });
+        writeDB(db);
+      } catch (refundErr) {
+        console.error("[/api/verify/engine] Refund error:", refundErr);
+      }
+
       const rawError = portalResult.error || "";
       const isGatewayLowBalance =
         rawError.toLowerCase().includes("insufficient wallet balance") ||
@@ -691,7 +762,7 @@ app.post("/api/verify/engine", async (req, res) => {
 
       return res.status(isConfigMissing ? 400 : 422).json({
         error: isGatewayLowBalance
-          ? "Gateway Merchant Low Balance: The upstream provider API account has insufficient merchant credit (₦0.00). Your SmartLink user wallet is unaffected and was not charged. Please top up your provider merchant account or switch provider in Admin Dashboard."
+          ? "Gateway Merchant Low Balance: The upstream provider API account has insufficient merchant credit (₦0.00). Your SmartLink user wallet is unaffected and was refunded. Please top up your provider merchant account or switch provider in Admin Dashboard."
           : portalResult.error || "Verification portals failed to confirm this identity record.",
         errorCode: isGatewayLowBalance
           ? "PROVIDER_MERCHANT_LOW_BALANCE"
@@ -704,41 +775,17 @@ app.post("/api/verify/engine", async (req, res) => {
             ? "Identity Portal Not Configured"
             : `${sType} Verification Failed`,
         details: isGatewayLowBalance
-          ? "The upstream provider API account has insufficient funds (₦0.00) to fulfill this verification request. Your personal SmartLink wallet was NOT debited. Please top up your provider merchant account or configure another provider in the Admin Multi-Provider Matrix."
+          ? "The upstream provider API account has insufficient funds (₦0.00) to fulfill this verification request. Your personal SmartLink wallet was refunded."
           : isConfigMissing
             ? "No active provider is configured or selected for this service. Please navigate to Admin Dashboard > Multi-Provider Matrix to select and activate a provider."
             : portalResult.error,
         wasFailedOver: portalResult.wasFailedOver,
         failoverChain: portalResult.failoverChain,
+        refunded: true,
       });
     }
 
     const resolvedProviderName = portalResult.providerName || "Identity Verification Portal";
-    const slipLabel = appliedSlipName ? ` (${appliedSlipName})` : (rawSlipType ? ` (${rawSlipType})` : "");
-
-    // 2. Debit wallet only after provider verification succeeds
-    let debitRes;
-    try {
-      debitRes = await ServerWalletEngine.debitWallet(db, {
-        userId: effectiveUserId,
-        amount: serviceFee,
-        serviceName: `${sType} Verification${slipLabel}`,
-        provider: resolvedProviderName,
-        description: `Central Verification Query: ${sType} ID [${targetId.substring(0, 4)}***]${slipLabel}`,
-        reference,
-        fee: 0,
-        recipientDetails: `${sType}: ${targetId}`,
-        type: `${sType}_VERIFICATION`,
-        providerReference: portalResult.providerReference || portalResult.transactionId,
-        rawResponse: portalResult.data,
-      });
-    } catch (err: any) {
-      return res.status(400).json({
-        error: err.message || "Insufficient wallet balance to perform verification.",
-        errorCode: "WALLET_ERROR",
-        friendlyMessage: "Wallet Balance Insufficient",
-      });
-    }
 
     // 3. Map verified data dynamically
     const rawData = portalResult.data || {};
@@ -756,12 +803,23 @@ app.post("/api/verify/engine", async (req, res) => {
       dob: parsedFields.dob || rawData.dob || rawData.dateOfBirth || rawData.birthdate || "",
       birthdate: parsedFields.birthdate || rawData.birthdate || rawData.dateOfBirth || "",
       phoneNumber: rawData.phoneNumber || rawData.phone || extraFields.phoneNumber || "",
-      email: rawData.email || extraFields.email || "",
-      address: rawData.address || rawData.residence || "",
+      email: rawData.email || rawData.companyEmail || extraFields.email || "",
+      address: rawData.address || (typeof rawData.residence === "string" ? rawData.residence : rawData.residence?.address1) || rawData.headOfficeAddress || "",
       stateOfOrigin: rawData.stateOfOrigin || rawData.state || "",
-      lga: rawData.lga || rawData.localGov || "",
+      lga: rawData.lga || rawData.localGov || rawData.residence?.lga || "",
       photoUrl: parsedFields.photoUrl || normalizePhotoUrl(rawData.photoUrl || rawData.photo || rawData.image || rawData.rawPhoto || ""),
       rawPhoto: parsedFields.photoUrl || normalizePhotoUrl(rawData.photoUrl || rawData.photo || rawData.image || rawData.rawPhoto || ""),
+      taxOffice: rawData.taxOffice || undefined,
+      businessType: rawData.businessType || undefined,
+      decision: rawData.decision || undefined,
+      similarityScore: rawData.similarityScore ?? rawData.confidence ?? undefined,
+      isMatch: rawData.isMatch,
+      livenessCheck: rawData.livenessCheck,
+      livenessProbability: rawData.livenessProbability,
+      faceDetected: rawData.faceDetected,
+      overallRisk: rawData.overallRisk,
+      screeningId: rawData.screeningId,
+      matches: rawData.matches,
       isVerified: true,
       verificationsPassed: rawData.verificationsPassed || ["Database Record Match", "KYC Identity Verified", "Portal Switch Integrity Passed"],
       provider: resolvedProviderName,
@@ -797,8 +855,8 @@ app.post("/api/verify/engine", async (req, res) => {
     : targetId;
 
   const historyItem = {
-    id: `ver_${Math.random().toString(36).substring(2, 9)}`,
-    userId,
+    id: `ver_${crypto.randomBytes(4).toString("hex")}`,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     service: sType,
     serviceTitle: `${sType} Verification`,
@@ -825,8 +883,8 @@ app.post("/api/verify/engine", async (req, res) => {
     receiptId: receiptNumber,
     reference,
     smartlinkReference: reference,
-    providerReference: portalResult.providerReference || `PRV-GW-${Math.floor(100000 + Math.random() * 900000)}`,
-    userId,
+    providerReference: portalResult.providerReference || `PRV-GW-${crypto.randomBytes(4).toString("hex")}`,
+    userId: effectiveUserId,
     service: sType,
     serviceTitle: `${sType} Identity Verification`,
     amountPaid: serviceFee,
@@ -841,7 +899,7 @@ app.post("/api/verify/engine", async (req, res) => {
   db.notifications.unshift({
     id: "NOTIF_" + Date.now(),
     notificationId: "NOTIF_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     title: `${sType} Verification Successful`,
     body: `Your query for ${sType} (${maskedId}) was verified successfully via ${resolvedProviderName}.`,
     reference,
@@ -855,7 +913,7 @@ app.post("/api/verify/engine", async (req, res) => {
   db.activityLogs.unshift({
     id: "ACT_" + Date.now(),
     activityId: "ACT_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     activityType: "VERIFICATION",
     action: `${sType}_VERIFICATION_SUCCESS`,
@@ -930,8 +988,31 @@ app.post("/api/services/nin-verify", async (req, res) => {
   }
 
   const fee = 500;
-  const reference = `SML-VER-NIN-${Math.floor(100000 + Math.random() * 900000)}`;
+  const reference = secureRandomId("SML-VER-NIN-", 6);
   const receiptNumber = `REC-${reference}`;
+
+  // Pre-execution atomic debit BEFORE upstream provider lookup
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "NIN Identity Verification (NIMC)",
+      provider: "NIMC Portal",
+      description: `NIMC National ID Lookup: [${cleanNin.substring(0, 3)}****${cleanNin.substring(7)}]`,
+      reference,
+      fee: 0,
+      recipientDetails: `NIN: ${cleanNin}`,
+      type: "NIN_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      error: err.message || "Insufficient wallet balance to perform NIN verification.",
+      errorCode: "WALLET_ERROR",
+      friendlyMessage: "Insufficient Wallet Balance"
+    });
+  }
 
   // Execute verification via MultiProviderRoutingEngine with real connected providers (LumiID, Identro)
   const portalResult = await MultiProviderRoutingEngine.executeWithFailover(db, {
@@ -946,6 +1027,21 @@ app.post("/api/services/nin-verify", async (req, res) => {
   });
 
   if (!portalResult.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: fee,
+        serviceName: "NIN Verification Refund",
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed NIN verification [${reference}]`,
+        reference: `REFUND-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[nin-verify] Refund error:", refundErr);
+    }
+
     AuditLogRepository.recordLog({
       user_id: effectiveUserId,
       action: "SERVICE_EXECUTION",
@@ -964,34 +1060,11 @@ app.post("/api/services/nin-verify", async (req, res) => {
       details: portalResult.error,
       wasFailedOver: portalResult.wasFailedOver,
       failoverChain: portalResult.failoverChain,
+      refunded: true,
     });
   }
 
   const resolvedProviderName = portalResult.providerName || "NIMC Portal";
-
-  // 2. Debit wallet only after provider verification succeeds
-  let debitRes;
-  try {
-    debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: fee,
-      serviceName: `NIN Identity Verification (${resolvedProviderName})`,
-      provider: resolvedProviderName,
-      description: `NIMC National ID Lookup: [${cleanNin.substring(0, 3)}****${cleanNin.substring(7)}]`,
-      reference,
-      fee: 0,
-      recipientDetails: `NIN: ${cleanNin}`,
-      type: "NIN_VERIFICATION",
-      providerReference: portalResult.providerReference || portalResult.transactionId,
-      rawResponse: portalResult.data,
-    });
-  } catch (err: any) {
-    return res.status(400).json({
-      error: err.message || "Insufficient wallet balance to perform NIN verification.",
-      errorCode: "WALLET_ERROR",
-      friendlyMessage: "Insufficient Wallet Balance"
-    });
-  }
 
   const maskedId = `${cleanNin.substring(0, 3)}****${cleanNin.substring(7)}`;
 
@@ -1169,8 +1242,31 @@ app.post("/api/services/bvn-verify", async (req, res) => {
   }
 
   const fee = 500;
-  const reference = `SML-VER-BVN-${Math.floor(100000 + Math.random() * 900000)}`;
+  const reference = secureRandomId("SML-VER-BVN-", 6);
   const receiptNumber = `REC-${reference}`;
+
+  // Pre-execution atomic debit BEFORE upstream provider lookup
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "BVN Identity Verification (NIBSS)",
+      provider: "NIBSS Portal",
+      description: `NIBSS Central Banking Lookup: [${cleanBvn.substring(0, 3)}****${cleanBvn.substring(7)}]`,
+      reference,
+      fee: 0,
+      recipientDetails: `BVN: ${cleanBvn}`,
+      type: "BVN_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      error: err.message || "Insufficient wallet balance to perform BVN verification.",
+      errorCode: "WALLET_ERROR",
+      friendlyMessage: "Insufficient Wallet Balance"
+    });
+  }
 
   // Execute verification via MultiProviderRoutingEngine with real connected providers (LumiID, Identro)
   const portalResult = await MultiProviderRoutingEngine.executeWithFailover(db, {
@@ -1197,6 +1293,21 @@ app.post("/api/services/bvn-verify", async (req, res) => {
   });
 
   if (!portalResult.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: fee,
+        serviceName: "BVN Verification Refund",
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed BVN verification [${reference}]`,
+        reference: `REFUND-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[bvn-verify] Refund error:", refundErr);
+    }
+
     AuditLogRepository.recordLog({
       user_id: effectiveUserId,
       action: "SERVICE_EXECUTION",
@@ -1215,34 +1326,11 @@ app.post("/api/services/bvn-verify", async (req, res) => {
       details: portalResult.error,
       wasFailedOver: portalResult.wasFailedOver,
       failoverChain: portalResult.failoverChain,
+      refunded: true,
     });
   }
 
   const resolvedProviderName = portalResult.providerName || "NIBSS Portal";
-
-  // 2. Debit wallet only after provider verification succeeds
-  let debitRes;
-  try {
-    debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: fee,
-      serviceName: `BVN Identity Verification (${resolvedProviderName})`,
-      provider: resolvedProviderName,
-      description: `NIBSS Central Banking Lookup: [${cleanBvn.substring(0, 3)}****${cleanBvn.substring(7)}]`,
-      reference,
-      fee: 0,
-      recipientDetails: `BVN: ${cleanBvn}`,
-      type: "BVN_VERIFICATION",
-      providerReference: portalResult.providerReference || portalResult.transactionId,
-      rawResponse: portalResult.data,
-    });
-  } catch (err: any) {
-    return res.status(400).json({
-      error: err.message || "Insufficient wallet balance to perform BVN verification.",
-      errorCode: "WALLET_ERROR",
-      friendlyMessage: "Insufficient Wallet Balance"
-    });
-  }
 
   const maskedId = `${cleanBvn.substring(0, 3)}****${cleanBvn.substring(7)}`;
 
@@ -1431,19 +1519,33 @@ app.post("/api/services/cac-verify", async (req, res) => {
       fee = Number(tursoPrice.price);
     }
   } catch {}
-  const reference = `SML-VER-CAC-${Math.floor(100000 + Math.random() * 900000)}`;
+  const reference = secureRandomId("SML-VER-CAC-", 6);
   const targetId = isNameSearch ? (cleanBizName || cleanRegNo) : cleanRegNo;
 
-  // Pre-execution solvency check: Verify wallet balance before consuming provider API quota
+  // Pre-execution atomic debit BEFORE consuming provider API quota
   const userRecord = await usersStore.getUserById(effectiveUserId);
   if (!userRecord) return res.status(404).json({ error: "User account not found.", errorCode: "USER_NOT_FOUND" });
   if (userRecord.status === "SUSPENDED") return res.status(403).json({ error: "Account is suspended.", errorCode: "ACCOUNT_SUSPENDED" });
-  const userBal = Number(userRecord.walletBalance) || 0;
-  if (userBal < fee) {
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "CAC Business Verification (CAC National)",
+      provider: "CAC Enterprise Portal",
+      description: `CAC Business Registry Lookup: [${verificationType === "BUSINESS_NAME" ? cleanBizName : cleanRegNo}]`,
+      reference,
+      fee: 0,
+      recipientDetails: `CAC Query: ${verificationType === "BUSINESS_NAME" ? cleanBizName : cleanRegNo}`,
+      type: "CAC_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
     return res.status(400).json({
-      error: `Insufficient wallet balance. Fee: ₦${fee.toLocaleString()}, Available: ₦${userBal.toLocaleString()}`,
+      error: err.message || "Insufficient wallet balance to perform CAC business verification.",
       errorCode: "INSUFFICIENT_FUNDS",
-      friendlyMessage: "Insufficient Wallet Balance"
+      friendlyMessage: "Insufficient Wallet Balance",
     });
   }
 
@@ -1469,6 +1571,21 @@ app.post("/api/services/cac-verify", async (req, res) => {
   });
 
   if (!portalResult.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: fee,
+        serviceName: "CAC Verification Refund",
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed CAC verification [${reference}]`,
+        reference: `REFUND-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[cac-verify] Refund error:", refundErr);
+    }
+
     const isNoProvider = portalResult.error?.includes("No active provider configured") || portalResult.error?.includes("not configured");
     return res.status(isNoProvider ? 400 : 422).json({
       error: isNoProvider
@@ -1479,34 +1596,11 @@ app.post("/api/services/cac-verify", async (req, res) => {
       details: portalResult.error,
       wasFailedOver: portalResult.wasFailedOver,
       failoverChain: portalResult.failoverChain,
+      refunded: true,
     });
   }
 
   const resolvedProviderName = portalResult.providerName || "CAC Enterprise Portal";
-
-  // 2. Debit wallet only after provider verification succeeds
-  let debitRes;
-  try {
-    debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: fee,
-      serviceName: "CAC Business Verification (CAC National)",
-      provider: resolvedProviderName,
-      description: `CAC Business Registry Lookup: [${verificationType === "BUSINESS_NAME" ? cleanBizName : cleanRegNo}]`,
-      reference,
-      fee: 0,
-      recipientDetails: `CAC Query: ${verificationType === "BUSINESS_NAME" ? cleanBizName : cleanRegNo}`,
-      type: "CAC_VERIFICATION",
-      providerReference: portalResult.providerReference || portalResult.transactionId,
-      rawResponse: portalResult.data,
-    });
-  } catch (err: any) {
-    return res.status(400).json({
-      error: err.message || "Insufficient wallet balance to perform CAC business verification.",
-      errorCode: "WALLET_ERROR",
-      friendlyMessage: "Insufficient Wallet Balance",
-    });
-  }
 
   const maskedId = targetId.length > 8
     ? `${targetId.substring(0, 4)}***${targetId.substring(targetId.length - 3)}`
@@ -1529,13 +1623,16 @@ app.post("/api/services/cac-verify", async (req, res) => {
         : verificationType === "INCORPORATED_TRUSTEE"
         ? "Incorporated Trustee"
         : "Private Limited Company"),
-    address: rawData.address || rawData.headOffice || "",
+    address: rawData.address || rawData.headOfficeAddress || rawData.headOffice || "",
+    branchAddress: rawData.branchAddress || "",
     state: rawData.state || "",
     lga: rawData.lga || "",
+    classification: rawData.classification || "",
     natureOfBusiness: rawData.natureOfBusiness || rawData.businessNature || "",
-    email: rawData.email || "",
-    directors: rawData.directors || rawData.proprietors || [],
+    email: rawData.email || rawData.companyEmail || "",
+    directors: rawData.directors || rawData.affiliates || rawData.proprietors || [],
     shareCapital: rawData.shareCapital || "",
+    shareCapitalInWords: rawData.shareCapitalInWords || "",
     isVerified: true,
     verificationPurpose,
     referenceNote,
@@ -1547,7 +1644,7 @@ app.post("/api/services/cac-verify", async (req, res) => {
   const responseTime = portalResult.responseTimeMs || Math.max(180, Date.now() - startTime);
 
   const historyItem = {
-    id: `ver_${Math.random().toString(36).substring(2, 9)}`,
+    id: `ver_${crypto.randomBytes(4).toString("hex")}`,
     userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     service: "CAC",
@@ -1573,7 +1670,7 @@ app.post("/api/services/cac-verify", async (req, res) => {
     receiptId: receiptNumber,
     reference,
     smartlinkReference: reference,
-    providerReference: portalResult.providerReference || `CAC-GW-${Math.floor(100000 + Math.random() * 900000)}`,
+    providerReference: portalResult.providerReference || `CAC-GW-${crypto.randomBytes(4).toString("hex")}`,
     userId: effectiveUserId,
     service: "CAC",
     serviceTitle: "CAC Business Verification",
@@ -1588,7 +1685,7 @@ app.post("/api/services/cac-verify", async (req, res) => {
   db.notifications.unshift({
     id: "NOTIF_" + Date.now(),
     notificationId: "NOTIF_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     title: "CAC Business Verification Successful",
     body: `Corporate entity record (${verifiedData.companyName || maskedId}) verified successfully via ${resolvedProviderName}.`,
     reference,
@@ -1601,7 +1698,7 @@ app.post("/api/services/cac-verify", async (req, res) => {
   db.activityLogs.unshift({
     id: "ACT_" + Date.now(),
     activityId: "ACT_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     activityType: "VERIFICATION",
     action: "CAC_VERIFICATION_SUCCESS",
@@ -1702,7 +1799,7 @@ app.post("/api/services/tin-verify", async (req, res) => {
   }
 
   const fee = 500;
-  const reference = `SML-VER-TIN-${Math.floor(100000 + Math.random() * 900000)}`;
+  const reference = secureRandomId("SML-VER-TIN-", 6);
 
   const targetId =
     verificationType === "VERIFY_BY_TIN"
@@ -1713,16 +1810,30 @@ app.post("/api/services/tin-verify", async (req, res) => {
       ? cleanBizName
       : cleanPhone;
 
-  // Pre-execution solvency check: Verify wallet balance before consuming provider API quota
+  // Pre-execution atomic debit BEFORE consuming provider API quota
   const userRecord = await usersStore.getUserById(effectiveUserId);
   if (!userRecord) return res.status(404).json({ error: "User account not found.", errorCode: "USER_NOT_FOUND" });
   if (userRecord.status === "SUSPENDED") return res.status(403).json({ error: "Account is suspended.", errorCode: "ACCOUNT_SUSPENDED" });
-  const userBal = Number(userRecord.walletBalance) || 0;
-  if (userBal < fee) {
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "TIN Tax Verification (JTB / FIRS)",
+      provider: "Joint Tax Board (JTB) Portal",
+      description: `TIN Tax Record Query: [${targetId}]`,
+      reference,
+      fee: 0,
+      recipientDetails: `TIN Query: ${targetId}`,
+      type: "TIN_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
     return res.status(400).json({
-      error: `Insufficient wallet balance. Fee: ₦${fee.toLocaleString()}, Available: ₦${userBal.toLocaleString()}`,
+      error: err.message || "Insufficient wallet balance to perform TIN verification.",
       errorCode: "INSUFFICIENT_FUNDS",
-      friendlyMessage: "Insufficient Wallet Balance"
+      friendlyMessage: "Insufficient Wallet Balance",
     });
   }
 
@@ -1751,6 +1862,21 @@ app.post("/api/services/tin-verify", async (req, res) => {
   });
 
   if (!portalResult.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: fee,
+        serviceName: "TIN Verification Refund",
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed TIN verification [${reference}]`,
+        reference: `REFUND-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[tin-verify] Refund error:", refundErr);
+    }
+
     const isNoProvider = portalResult.error?.includes("No active provider configured") || portalResult.error?.includes("not configured");
     return res.status(isNoProvider ? 400 : 422).json({
       error: isNoProvider
@@ -1761,34 +1887,11 @@ app.post("/api/services/tin-verify", async (req, res) => {
       details: portalResult.error,
       wasFailedOver: portalResult.wasFailedOver,
       failoverChain: portalResult.failoverChain,
+      refunded: true,
     });
   }
 
   const resolvedProviderName = portalResult.providerName || "Joint Tax Board (JTB) Portal";
-
-  // 2. Debit wallet only after provider verification succeeds
-  let debitRes;
-  try {
-    debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: fee,
-      serviceName: "TIN Tax Verification (JTB / FIRS)",
-      provider: resolvedProviderName,
-      description: `TIN Tax Record Query: [${targetId}]`,
-      reference,
-      fee: 0,
-      recipientDetails: `TIN Query: ${targetId}`,
-      type: "TIN_VERIFICATION",
-      providerReference: portalResult.providerReference || portalResult.transactionId,
-      rawResponse: portalResult.data,
-    });
-  } catch (err: any) {
-    return res.status(400).json({
-      error: err.message || "Insufficient wallet balance to perform TIN verification.",
-      errorCode: "WALLET_ERROR",
-      friendlyMessage: "Insufficient Wallet Balance",
-    });
-  }
 
   const maskedId =
     targetId.length > 8
@@ -1801,13 +1904,14 @@ app.post("/api/services/tin-verify", async (req, res) => {
     ...rawData,
     tin: rawData.tin || rawData.tinNumber || (verificationType === "VERIFY_BY_TIN" ? cleanTin : ""),
     taxpayerName: rawData.taxpayerName || rawData.name || rawData.companyName || cleanBizName || "",
-    businessName: rawData.businessName || rawData.name || cleanBizName || "",
+    businessName: rawData.businessName || rawData.taxpayerName || rawData.name || cleanBizName || "",
     rcNumber: rawData.rcNumber || cleanRc || "",
-    taxOffice: rawData.taxOffice || rawData.office || "",
+    taxOffice: rawData.taxOffice || rawData.tax_office || rawData.office || "",
+    businessType: rawData.businessType || rawData.business_type || "",
     taxStatus: rawData.taxStatus || rawData.status || "ACTIVE / COMPLIANT",
     registrationDate: rawData.registrationDate || rawData.taxRegistrationDate || "",
-    taxpayerType: rawData.taxpayerType || "Corporate Taxpayer",
-    taxpayerCategory: rawData.taxpayerCategory || "Private Enterprise",
+    taxpayerType: rawData.businessType || rawData.taxpayerType || "Corporate Taxpayer",
+    taxpayerCategory: rawData.businessType || rawData.taxpayerCategory || "Private Enterprise",
     email: rawData.email || "",
     phone: rawData.phone || rawData.phoneNumber || "",
     jurisdiction: rawData.jurisdiction || "Federal Inland Revenue Service (FIRS)",
@@ -1825,8 +1929,8 @@ app.post("/api/services/tin-verify", async (req, res) => {
   const responseTime = portalResult.responseTimeMs || Math.max(180, Date.now() - startTime);
 
   const historyItem = {
-    id: `ver_${Math.random().toString(36).substring(2, 9)}`,
-    userId,
+    id: `ver_${crypto.randomBytes(4).toString("hex")}`,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     service: "TIN",
     serviceTitle: "TIN Tax Verification",
@@ -1851,8 +1955,8 @@ app.post("/api/services/tin-verify", async (req, res) => {
     receiptId: receiptNumber,
     reference,
     smartlinkReference: reference,
-    providerReference: portalResult.providerReference || `JTB-GW-${Math.floor(100000 + Math.random() * 900000)}`,
-    userId,
+    providerReference: portalResult.providerReference || `JTB-GW-${crypto.randomBytes(4).toString("hex")}`,
+    userId: effectiveUserId,
     service: "TIN",
     serviceTitle: "TIN Tax Verification",
     amountPaid: fee,
@@ -1866,7 +1970,7 @@ app.post("/api/services/tin-verify", async (req, res) => {
   db.notifications.unshift({
     id: "NOTIF_" + Date.now(),
     notificationId: "NOTIF_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     title: "TIN Tax Verification Successful",
     body: `Taxpayer identification record (${verifiedData.taxpayerName || maskedId}) verified successfully via ${resolvedProviderName}.`,
     reference,
@@ -1879,7 +1983,7 @@ app.post("/api/services/tin-verify", async (req, res) => {
   db.activityLogs.unshift({
     id: "ACT_" + Date.now(),
     activityId: "ACT_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     activityType: "VERIFICATION",
     action: "TIN_VERIFICATION_SUCCESS",
@@ -1982,19 +2086,33 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
   }
 
   const fee = 100;
-  const reference = `SML-VER-ACC-${Math.floor(100000 + Math.random() * 900000)}`;
+  const reference = secureRandomId("SML-VER-ACC-", 6);
   const displayTarget = `${bankName} (${bankCode}) - ${cleanAccount.substring(0, 3)}****${cleanAccount.substring(7)}`;
 
-  // Pre-execution solvency check: Verify wallet balance before consuming provider API quota
+  // Pre-execution atomic debit BEFORE consuming provider API quota
   const userRecord = await usersStore.getUserById(effectiveUserId);
   if (!userRecord) return res.status(404).json({ error: "User account not found.", errorCode: "USER_NOT_FOUND" });
   if (userRecord.status === "SUSPENDED") return res.status(403).json({ error: "Account is suspended.", errorCode: "ACCOUNT_SUSPENDED" });
-  const userBal = Number(userRecord.walletBalance) || 0;
-  if (userBal < fee) {
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "Bank Account Verification (NIBSS)",
+      provider: "NIBSS Instant Payment (NIP) Portal",
+      description: `Account Name Enquiry: [${bankName} (${bankCode}) - ${cleanAccount}]`,
+      reference,
+      fee: 0,
+      recipientDetails: `NIBSS Query: ${bankName} - ${cleanAccount}`,
+      type: "BANK_ACCOUNT_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
     return res.status(400).json({
-      error: `Insufficient wallet balance. Fee: ₦${fee.toLocaleString()}, Available: ₦${userBal.toLocaleString()}`,
+      error: err.message || "Insufficient wallet balance to perform bank account verification.",
       errorCode: "INSUFFICIENT_FUNDS",
-      friendlyMessage: "Insufficient Wallet Balance"
+      friendlyMessage: "Insufficient Wallet Balance",
     });
   }
 
@@ -2019,6 +2137,21 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
   });
 
   if (!portalResult.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: fee,
+        serviceName: "Bank Account Verification Refund",
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed Bank Account verification [${reference}]`,
+        reference: `REFUND-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[bank-account-verify] Refund error:", refundErr);
+    }
+
     const isNoProvider = portalResult.error?.includes("No active provider configured") || portalResult.error?.includes("not configured");
     return res.status(isNoProvider ? 400 : 422).json({
       error: isNoProvider
@@ -2029,36 +2162,11 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
       details: portalResult.error,
       wasFailedOver: portalResult.wasFailedOver,
       failoverChain: portalResult.failoverChain,
+      refunded: true,
     });
   }
 
   const resolvedProviderName = portalResult.providerName || "NIBSS Instant Payment (NIP) Portal";
-
-  // 2. Debit wallet only after provider verification succeeds
-  let debitRes;
-  try {
-    debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: fee,
-      serviceName: "Bank Account Verification (NIBSS)",
-      provider: resolvedProviderName,
-      description: `Account Name Enquiry: [${bankName} (${bankCode}) - ${cleanAccount}]`,
-      reference,
-      fee: 0,
-      recipientDetails: `NIBSS Query: ${bankName} - ${cleanAccount}`,
-      type: "BANK_ACCOUNT_VERIFICATION",
-      providerReference: portalResult.providerReference || portalResult.transactionId,
-      rawResponse: portalResult.data,
-    });
-  } catch (err: any) {
-    return res.status(400).json({
-      error: err.message || "Insufficient wallet balance to perform bank account verification.",
-      errorCode: "WALLET_ERROR",
-      friendlyMessage: "Insufficient Wallet Balance",
-    });
-  }
-
-  const maskedAccount = `${cleanAccount.substring(0, 3)}****${cleanAccount.substring(7)}`;
 
   // 3. Extract real verified data from provider's response
   const rawData = portalResult.data || {};
@@ -2088,8 +2196,8 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
   const responseTime = portalResult.responseTimeMs || Math.max(180, Date.now() - startTime);
 
   const historyItem = {
-    id: `ver_${Math.random().toString(36).substring(2, 9)}`,
-    userId,
+    id: `ver_${crypto.randomBytes(4).toString("hex")}`,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     service: "BANK_ACCOUNT",
     serviceTitle: "Bank Account Verification",
@@ -2114,8 +2222,8 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
     receiptId: receiptNumber,
     reference,
     smartlinkReference: reference,
-    providerReference: portalResult.providerReference || `NIBSS-NE-${Math.floor(100000 + Math.random() * 900000)}`,
-    userId,
+    providerReference: portalResult.providerReference || `NIBSS-NE-${crypto.randomBytes(4).toString("hex")}`,
+    userId: effectiveUserId,
     service: "BANK_ACCOUNT",
     serviceTitle: "Bank Account Verification",
     amountPaid: fee,
@@ -2129,7 +2237,7 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
   db.notifications.unshift({
     id: "NOTIF_" + Date.now(),
     notificationId: "NOTIF_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     title: "Account Name Enquiry Successful",
     body: `Bank account (${verifiedData.fullName || displayTarget}) verified successfully via ${resolvedProviderName}.`,
     reference,
@@ -2142,7 +2250,7 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
   db.activityLogs.unshift({
     id: "ACT_" + Date.now(),
     activityId: "ACT_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet.userEmail || "",
     activityType: "VERIFICATION",
     action: "BANK_ACCOUNT_VERIFICATION_SUCCESS",
@@ -2170,6 +2278,309 @@ app.post("/api/services/bank-account-verify", async (req, res) => {
     maskedId: displayTarget,
     balance: debitRes.wallet.currentBalance,
   });
+});
+
+// Biometric 1:1 Face Match Route (Routed via Admin Multi-Provider Routing)
+app.post("/api/services/face-match", async (req, res) => {
+  const startTime = Date.now();
+  const { userId, referenceImage, probeImage, idNumber, idType, consent = true } = req.body;
+  const db = readDB();
+
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden", errorCode: "AUTH_ERROR" });
+  }
+  const effectiveUserId = authCheck.isAdmin ? userId : authCheck.authenticatedUid!;
+
+  if (!probeImage || (!referenceImage && !idNumber)) {
+    return res.status(400).json({
+      error: "probeImage and either referenceImage or idNumber (NIN/BVN) are required.",
+      errorCode: "INVALID_INPUT",
+    });
+  }
+  if (!consent) {
+    return res.status(400).json({ error: "User biometric consent is required.", errorCode: "CONSENT_REQUIRED" });
+  }
+
+  const fee = 300;
+  const reference = secureRandomId("SML-VER-FACE-", 6);
+  const userRecord = await usersStore.getUserById(effectiveUserId);
+  if (!userRecord) return res.status(404).json({ error: "User account not found." });
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "Biometric Face Match Verification",
+      provider: "SmartLink Biometric Engine",
+      description: `Biometric 1:1 Face Verification [${reference}]`,
+      reference,
+      fee: 0,
+      recipientDetails: idNumber ? `${idType || "ID"}: ${idNumber}` : "1:1 Face Match",
+      type: "FACE_MATCH_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || "Insufficient wallet balance.", errorCode: "INSUFFICIENT_FUNDS" });
+  }
+
+  const portalResult = await MultiProviderRoutingEngine.executeWithFailover(db, {
+    service: "FACE_MATCH",
+    targetId: String(idNumber || reference),
+    userId: effectiveUserId,
+    amount: fee,
+    smartlinkReference: reference,
+    extraData: {
+      reference_image: referenceImage || "",
+      probe_image: probeImage,
+      idType: idType || "",
+      ...(idType?.toUpperCase() === "BVN" ? { bvn: idNumber } : { nin: idNumber }),
+      idempotency_key: reference,
+      consent: true,
+    },
+    preferredProviderId: req.body.providerId || req.body.provider || req.body.preferredProvider,
+  });
+
+  if (!portalResult.success) {
+    await ServerWalletEngine.creditWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "Face Match Verification Refund",
+      provider: "SmartLink Refund Engine",
+      description: `Refund for failed face match [${reference}]`,
+      reference: `REFUND-${reference}`,
+      type: "WALLET_REFUND",
+    }).catch(() => {});
+    writeDB(db);
+    return res.status(422).json({
+      error: portalResult.error || "Biometric face match failed.",
+      errorCode: "PROVIDER_FAILED",
+      wasFailedOver: portalResult.wasFailedOver,
+      failoverChain: portalResult.failoverChain,
+      refunded: true,
+    });
+  }
+
+  writeDB(db);
+  return res.json({
+    success: true,
+    status: "SUCCESS",
+    reference,
+    providerName: portalResult.providerName,
+    data: portalResult.data,
+    responseTime: portalResult.responseTimeMs || (Date.now() - startTime),
+    balance: debitRes.wallet.currentBalance,
+  });
+});
+
+// Passive Liveness Detection Route (Routed via Admin Multi-Provider Routing)
+app.post("/api/services/liveness-verify", async (req, res) => {
+  const startTime = Date.now();
+  const { userId, imageBase64, selfie, faceImage, consent = true } = req.body;
+  const db = readDB();
+
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden", errorCode: "AUTH_ERROR" });
+  }
+  const effectiveUserId = authCheck.isAdmin ? userId : authCheck.authenticatedUid!;
+  const img = String(imageBase64 || selfie || faceImage || "").trim();
+  if (!img) {
+    return res.status(400).json({ error: "imageBase64 (selfie image) is required.", errorCode: "INVALID_INPUT" });
+  }
+  if (!consent) {
+    return res.status(400).json({ error: "User biometric consent is required.", errorCode: "CONSENT_REQUIRED" });
+  }
+
+  const fee = 200;
+  const reference = secureRandomId("SML-VER-LIVE-", 6);
+  const userRecord = await usersStore.getUserById(effectiveUserId);
+  if (!userRecord) return res.status(404).json({ error: "User account not found." });
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "Passive Liveness Detection",
+      provider: "SmartLink Biometric Engine",
+      description: `Biometric Liveness Check [${reference}]`,
+      reference,
+      fee: 0,
+      recipientDetails: "Liveness Check",
+      type: "LIVENESS_VERIFICATION",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || "Insufficient wallet balance.", errorCode: "INSUFFICIENT_FUNDS" });
+  }
+
+  const portalResult = await MultiProviderRoutingEngine.executeWithFailover(db, {
+    service: "LIVENESS",
+    targetId: reference,
+    userId: effectiveUserId,
+    amount: fee,
+    smartlinkReference: reference,
+    extraData: { image_base64: img, consent: true },
+    preferredProviderId: req.body.providerId || req.body.provider || req.body.preferredProvider,
+  });
+
+  if (!portalResult.success) {
+    await ServerWalletEngine.creditWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "Liveness Verification Refund",
+      provider: "SmartLink Refund Engine",
+      description: `Refund for failed liveness check [${reference}]`,
+      reference: `REFUND-${reference}`,
+      type: "WALLET_REFUND",
+    }).catch(() => {});
+    writeDB(db);
+    return res.status(422).json({
+      error: portalResult.error || "Liveness check failed.",
+      errorCode: "PROVIDER_FAILED",
+      wasFailedOver: portalResult.wasFailedOver,
+      failoverChain: portalResult.failoverChain,
+      refunded: true,
+    });
+  }
+
+  writeDB(db);
+  return res.json({
+    success: true,
+    status: "SUCCESS",
+    reference,
+    providerName: portalResult.providerName,
+    data: portalResult.data,
+    responseTime: portalResult.responseTimeMs || (Date.now() - startTime),
+    balance: debitRes.wallet.currentBalance,
+  });
+});
+
+// AML / Watchlist & PEP Screening Route (Routed via Admin Multi-Provider Routing)
+app.post("/api/services/aml-screening", async (req, res) => {
+  const startTime = Date.now();
+  const { userId, entityName, entityType = "individual", country = ["Nigeria"], gender, dateOfBirth, consent = true } = req.body;
+  const db = readDB();
+
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden", errorCode: "AUTH_ERROR" });
+  }
+  const effectiveUserId = authCheck.isAdmin ? userId : authCheck.authenticatedUid!;
+  const cleanEntity = String(entityName || "").trim();
+  if (!cleanEntity || cleanEntity.length < 2) {
+    return res.status(400).json({ error: "entityName is required for AML screening.", errorCode: "INVALID_INPUT" });
+  }
+  if (!consent) {
+    return res.status(400).json({ error: "Regulatory consent is required for AML screening.", errorCode: "CONSENT_REQUIRED" });
+  }
+
+  const fee = 500;
+  const reference = secureRandomId("SML-VER-AML-", 6);
+  const userRecord = await usersStore.getUserById(effectiveUserId);
+  if (!userRecord) return res.status(404).json({ error: "User account not found." });
+
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "AML & Watchlist Screening",
+      provider: "SmartLink Compliance Engine",
+      description: `AML Watchlist Screening: ${cleanEntity}`,
+      reference,
+      fee: 0,
+      recipientDetails: cleanEntity,
+      type: "AML_SCREENING",
+      providerReference: `PENDING_${reference}`,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || "Insufficient wallet balance.", errorCode: "INSUFFICIENT_FUNDS" });
+  }
+
+  const portalResult = await MultiProviderRoutingEngine.executeWithFailover(db, {
+    service: "AML",
+    targetId: cleanEntity,
+    userId: effectiveUserId,
+    amount: fee,
+    smartlinkReference: reference,
+    extraData: {
+      entity_name: cleanEntity,
+      type: entityType === "business" ? "business" : "individual",
+      country: Array.isArray(country) ? country : [String(country || "Nigeria")],
+      gender,
+      date_of_birth: dateOfBirth,
+      idempotency_key: reference,
+      consent: true,
+    },
+    preferredProviderId: req.body.providerId || req.body.provider || req.body.preferredProvider,
+  });
+
+  if (!portalResult.success) {
+    await ServerWalletEngine.creditWallet(db, {
+      userId: effectiveUserId,
+      amount: fee,
+      serviceName: "AML Screening Refund",
+      provider: "SmartLink Refund Engine",
+      description: `Refund for failed AML screening [${reference}]`,
+      reference: `REFUND-${reference}`,
+      type: "WALLET_REFUND",
+    }).catch(() => {});
+    writeDB(db);
+    return res.status(422).json({
+      error: portalResult.error || "AML screening failed.",
+      errorCode: "PROVIDER_FAILED",
+      wasFailedOver: portalResult.wasFailedOver,
+      failoverChain: portalResult.failoverChain,
+      refunded: true,
+    });
+  }
+
+  writeDB(db);
+  return res.json({
+    success: true,
+    status: "SUCCESS",
+    reference,
+    providerName: portalResult.providerName,
+    data: portalResult.data,
+    responseTime: portalResult.responseTimeMs || (Date.now() - startTime),
+    balance: debitRes.wallet.currentBalance,
+  });
+});
+
+// Official LumiID NIN Slip PDF Download Route
+app.post("/api/services/nin-slip-download", async (req, res) => {
+  const { userId, nin, slipType = "regular" } = req.body;
+  const db = readDB();
+
+  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  if (!authCheck.authorized) {
+    return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden", errorCode: "AUTH_ERROR" });
+  }
+
+  const cleanNin = String(nin || "").replace(/\D/g, "").trim();
+  if (!/^\d{11}$/.test(cleanNin)) {
+    return res.status(400).json({ error: "NIN must be 11 numeric digits.", errorCode: "INVALID_INPUT" });
+  }
+
+  const lumiCfg = (db.api_providers || []).find(
+    (p: any) => p.id === "prov_lumiid" || String(p.name || "").toLowerCase().includes("lumiid")
+  ) || { id: "prov_lumiid", name: "LumiID Identity Verification", baseUrl: "https://api.lumiid.com" };
+
+  const lumiAdapter = new LumiIDAdapter();
+  const slipRes = await lumiAdapter.downloadNinSlip(cleanNin, slipType, lumiCfg);
+  if (!slipRes.success || !slipRes.pdfBuffer) {
+    return res.status(slipRes.statusCode || 422).json({
+      success: false,
+      error: slipRes.error || "Unable to download NIN slip PDF from LumiID.",
+    });
+  }
+
+  res.setHeader("Content-Type", slipRes.contentType || "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="${slipRes.filename || `nin-slip-${cleanNin}.pdf`}"`);
+  return res.send(slipRes.pdfBuffer);
 });
 
 // Verification History Endpoint
@@ -2248,7 +2659,16 @@ app.post("/api/slips", async (req, res) => {
 // POST /api/slips/generate-overlay-pdf
 app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
   try {
+    const db = readDB();
     const body = req.body || {};
+
+    const authCheck = await verifyUserOrAdminSession(req, body.userId || undefined, db);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({
+        error: authCheck.reason || "Authentication required to generate official slips."
+      });
+    }
+
     let fName = (body.firstName || body.holderData?.firstName || "").trim();
     let lName = (body.lastName || body.holderData?.surname || body.holderData?.lastName || body.surname || "").trim();
     const fullLegal = (body.fullName || body.holderData?.fullName || "").trim();
@@ -2293,7 +2713,7 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
       ""
     ).toString().trim();
 
-    const candidatePhoto = (
+    let candidatePhoto = (
       body.photoUrl ||
       body.photo ||
       body.image ||
@@ -2314,6 +2734,15 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
       body.holderData?.photo_url ||
       ""
     ).toString().trim();
+
+    if (candidatePhoto && (candidatePhoto.startsWith("http://") || candidatePhoto.startsWith("https://"))) {
+      const photoSsrfCheck = await validateExternalUrlSafe(candidatePhoto, { allowHttp: true });
+      if (!photoSsrfCheck.safe) {
+        candidatePhoto = "";
+      }
+    } else if (candidatePhoto.startsWith("/")) {
+      candidatePhoto = "";
+    }
 
     const slipData: IdentitySlipData = {
       firstName: fName,
@@ -2494,58 +2923,35 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
   }
 });
 
-// Proxy endpoint for remote photos with strict SSRF defense
+// Proxy endpoint for remote photos with strict DNS-resolving SSRF defense
 app.get("/api/slips/proxy-image", async (req, res) => {
   try {
     const rawUrl = String(req.query.url || "").trim();
-    if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
-      return res.status(400).send("Invalid image URL");
-    }
-
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return res.status(400).send("Malformed URL");
-    }
-
-    const host = parsed.hostname.toLowerCase();
-
-    // Prevent Server-Side Request Forgery (SSRF) against internal / cloud metadata networks
-    const isForbiddenHost =
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "0.0.0.0" ||
-      host === "::1" ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal") ||
-      host === "metadata.google.internal" ||
-      host.startsWith("169.254.") || // Cloud metadata link-local
-      host.startsWith("10.") || // RFC 1918 Class A
-      host.startsWith("192.168.") || // RFC 1918 Class C
-      /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host) || // RFC 1918 Class B
-      host.startsWith("fc00:") ||
-      host.startsWith("fe80:");
-
-    if (isForbiddenHost) {
-      return res.status(403).send("Access to internal, private, or metadata networks is prohibited.");
+    const ssrfCheck = await validateExternalUrlSafe(rawUrl, { allowHttp: false });
+    if (!ssrfCheck.safe || !ssrfCheck.url) {
+      return res.status(403).send(ssrfCheck.reason || "Invalid or prohibited remote image URL.");
     }
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 6000);
-    const fetchRes = await fetch(rawUrl, {
+    const fetchRes = await fetch(ssrfCheck.url.toString(), {
       signal: controller.signal,
+      redirect: "manual",
       headers: { "User-Agent": "SmartLink-ImageProxy/1.0" }
     });
     clearTimeout(timeout);
+
+    if (fetchRes.status >= 300 && fetchRes.status < 400) {
+      return res.status(403).send("External redirects are blocked.");
+    }
 
     if (!fetchRes.ok) {
       return res.status(fetchRes.status).send("Failed to fetch remote image");
     }
 
     const contentType = (fetchRes.headers.get("content-type") || "").toLowerCase();
-    if (!contentType.startsWith("image/")) {
-      return res.status(400).send("Target resource is not a valid image format.");
+    if (!contentType.startsWith("image/") || contentType.includes("svg")) {
+      return res.status(400).send("Target resource is not a valid raster image format.");
     }
 
     const arrayBuffer = await fetchRes.arrayBuffer();
@@ -2558,18 +2964,28 @@ app.get("/api/slips/proxy-image", async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     return res.send(Buffer.from(arrayBuffer));
   } catch (err: any) {
-    return res.status(500).send(err.message || "Proxy error");
+    return res.status(500).send("Proxy error");
   }
 });
 
-// GET /api/slips/:slipId/pdf
+// GET /api/slips/:slipId/pdf (Authenticated Owner or Admin only)
 app.get("/api/slips/:slipId/pdf", async (req, res) => {
   try {
     const { slipId } = req.params;
     const db = readDB();
+
+    const authCheck = await verifyUserOrAdminSession(req, undefined, db);
+    if (!authCheck.authorized) {
+      return res.status(401).json({ error: authCheck.reason || "Authentication required." });
+    }
+
     const slip = (db.slips || []).find((s: any) => s.slipId === slipId || s.id === slipId);
     if (!slip) {
       return res.status(404).json({ error: "Slip record not found." });
+    }
+
+    if (!authCheck.isAdmin && slip.userId !== authCheck.authenticatedUid) {
+      return res.status(403).json({ error: "Forbidden: You are not authorized to download this slip." });
     }
 
     const isBvnSlip =
@@ -2711,11 +3127,11 @@ app.get("/api/slips/:slipId/pdf", async (req, res) => {
 
 
 // =========================================================================
-// OFFICIAL IDENTITY SLIP & CERTIFICATE EMAIL DISPATCH ENGINE
+// VERIFICATION SLIP EMAIL DISPATCH ENGINE (PLAIN TEXT + ATTACHMENT)
 // =========================================================================
 
-// Helper function to build government-grade HTML email for verification slips
-function buildSlipEmailHtml(params: {
+// Helper function to build plain-text email for verification slips with attachment
+function buildSlipEmailText(params: {
   serviceType: string;
   holderName: string;
   maskedId: string;
@@ -2730,10 +3146,10 @@ function buildSlipEmailHtml(params: {
   qrVerificationUrl: string;
   slipId: string;
   verifiedAt: string;
-  providerName?: string;
   customNote?: string;
+  attachmentFilename?: string;
   appUrl: string;
-}) {
+}): string {
   const {
     serviceType,
     holderName,
@@ -2749,165 +3165,63 @@ function buildSlipEmailHtml(params: {
     qrVerificationUrl,
     slipId,
     verifiedAt,
-    providerName,
     customNote,
+    attachmentFilename,
     appUrl,
   } = params;
 
-  const isBvn = serviceType.toUpperCase() === "BVN";
-  const isCac = serviceType.toUpperCase() === "CAC";
-  const serviceBadgeTitle = isBvn ? "NIBSS Bank Verification Number (BVN)" : isCac ? "CAC Corporate Registration" : "NIMC National Identity Management (NIN)";
-  const primaryThemeColor = isBvn ? "#1d4ed8" : "#059669";
-  const lightThemeColor = isBvn ? "#eff6ff" : "#ecfdf5";
-  const borderThemeColor = isBvn ? "#bfdbfe" : "#a7f3d0";
+  const cleanServiceType = String(serviceType || "IDENTITY").toUpperCase();
+  const cleanGender = gender
+    ? (gender.toUpperCase() === "M" || gender.toUpperCase() === "MALE" ? "MALE" : "FEMALE")
+    : "";
+  const cleanQrUrl = sanitizeHttpUrl(qrVerificationUrl);
+  const cleanAppUrl = sanitizeHttpUrl(appUrl, "https://smartlinkng.com.ng");
 
-  return `
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Official Identity Verification Certificate - ${serviceType}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f1f5f9; margin: 0; padding: 20px; color: #1e293b; }
-    .email-container { max-width: 620px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 10px 25px rgba(0,0,0,0.06); }
-    .header-banner { background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 28px 24px; text-align: center; color: #ffffff; position: relative; }
-    .header-pill { display: inline-block; padding: 4px 12px; background-color: rgba(255,255,255,0.15); border: 1px solid rgba(255,255,255,0.25); border-radius: 9999px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; margin-bottom: 8px; }
-    .header-title { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.5px; }
-    .header-subtitle { margin: 6px 0 0 0; font-size: 13px; color: #94a3b8; }
-    .content-body { padding: 28px 24px; }
-    .verified-callout { background-color: ${lightThemeColor}; border: 1px solid ${borderThemeColor}; border-radius: 12px; padding: 16px; margin-bottom: 24px; }
-    .verified-flex { display: flex; align-items: center; justify-content: space-between; }
-    .badge-verified { background-color: ${primaryThemeColor}; color: #ffffff; font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 6px; text-transform: uppercase; }
-    .data-table { width: 100%; border-collapse: collapse; margin-bottom: 24px; }
-    .data-table tr { border-bottom: 1px solid #f1f5f9; }
-    .data-table td { padding: 10px 4px; font-size: 13px; }
-    .data-label { color: #64748b; font-weight: 600; width: 40%; }
-    .data-val { color: #0f172a; font-weight: 700; text-align: right; word-break: break-word; }
-    .data-val-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    .action-container { text-align: center; margin: 28px 0 20px 0; }
-    .btn-primary { display: inline-block; background-color: ${primaryThemeColor}; color: #ffffff !important; text-decoration: none; padding: 14px 28px; font-size: 14px; font-weight: 800; border-radius: 10px; box-shadow: 0 4px 12px rgba(5,150,105,0.25); }
-    .btn-secondary { display: inline-block; margin-top: 10px; color: #475569 !important; text-decoration: none; font-size: 12px; font-weight: 600; }
-    .custom-note { background-color: #f8fafc; border-left: 4px solid #3b82f6; padding: 12px 16px; font-size: 13px; color: #334155; margin-bottom: 24px; border-radius: 0 8px 8px 0; }
-    .security-notice { background-color: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 14px; font-size: 11px; color: #64748b; line-height: 1.5; margin-top: 24px; }
-    .footer { background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 20px 24px; text-align: center; font-size: 11px; color: #94a3b8; }
-    .footer-links a { color: #64748b; text-decoration: none; margin: 0 6px; }
-  </style>
-</head>
-<body>
-  <div class="email-container">
-    <!-- Header Banner -->
-    <div class="header-banner">
-      <div class="header-pill">Federal Identity Portal Verification</div>
-      <h1 class="header-title">SmartLink Verification Certificate</h1>
-      <p class="header-subtitle">${serviceBadgeTitle}</p>
-    </div>
+  const lines: string[] = [
+    "SmartLink NG - Verification Slip",
+    "----------------------------------------",
+    "",
+    "Your requested verification slip is attached to this email.",
+    "",
+    `Service: ${cleanServiceType} Verification`,
+    `Full Name: ${holderName}`,
+    `${cleanServiceType} Number: ${maskedId}`,
+  ];
 
-    <!-- Content -->
-    <div class="content-body">
-      <div class="verified-callout">
-        <table style="width: 100%;">
-          <tr>
-            <td>
-              <div style="font-size: 14px; font-weight: 800; color: #0f172a;">Official Status: CONFIRMED &amp; VALID</div>
-              <div style="font-size: 12px; color: #64748b; margin-top: 2px;">Provider: ${providerName || "NIMC / NIBSS Federal Trust Portal"}</div>
-            </td>
-            <td style="text-align: right;">
-              <span class="badge-verified">&#10003; VERIFIED</span>
-            </td>
-          </tr>
-        </table>
-      </div>
+  if (trackingId) lines.push(`Tracking Number: ${trackingId}`);
+  if (dateOfBirth) lines.push(`Date of Birth: ${dateOfBirth}`);
+  if (cleanGender) lines.push(`Gender: ${cleanGender}`);
+  if (stateOfOrigin) lines.push(`State of Origin / LGA: ${stateOfOrigin}${lga ? ` (${lga})` : ""}`);
+  if (phoneNumber) lines.push(`Phone: ${phoneNumber}`);
+  if (address) lines.push(`Address: ${address}`);
 
-      ${customNote ? `<div class="custom-note"><strong>Agent Note:</strong> ${customNote}</div>` : ""}
+  lines.push(
+    `Reference: #${reference}`,
+    `Date: ${verifiedAt}`,
+    `Slip ID: ${slipId}`
+  );
 
-      <h3 style="font-size: 14px; font-weight: 800; color: #0f172a; text-transform: uppercase; letter-spacing: 0.5px; margin: 0 0 12px 0; border-bottom: 2px solid #f1f5f9; padding-bottom: 6px;">
-        Verified Record Breakdown
-      </h3>
+  if (customNote) {
+    lines.push("", `Note: ${customNote}`);
+  }
 
-      <table class="data-table">
-        <tr>
-          <td class="data-label">Full Legal Name</td>
-          <td class="data-val" style="font-size: 14px; color: #0f172a;">${holderName}</td>
-        </tr>
-        <tr>
-          <td class="data-label">${serviceType.toUpperCase()} Number</td>
-          <td class="data-val data-val-mono" style="color: ${primaryThemeColor};">${maskedId}</td>
-        </tr>
-        ${trackingId ? `
-        <tr>
-          <td class="data-label">Tracking Number</td>
-          <td class="data-val data-val-mono">${trackingId}</td>
-        </tr>` : ""}
-        ${dateOfBirth ? `
-        <tr>
-          <td class="data-label">Date of Birth</td>
-          <td class="data-val">${dateOfBirth}</td>
-        </tr>` : ""}
-        ${gender ? `
-        <tr>
-          <td class="data-label">Gender</td>
-          <td class="data-val">${gender.toUpperCase() === "M" || gender.toUpperCase() === "MALE" ? "MALE" : "FEMALE"}</td>
-        </tr>` : ""}
-        ${stateOfOrigin ? `
-        <tr>
-          <td class="data-label">State of Origin / LGA</td>
-          <td class="data-val">${stateOfOrigin} ${lga ? `(${lga})` : ""}</td>
-        </tr>` : ""}
-        ${phoneNumber ? `
-        <tr>
-          <td class="data-label">Verified Phone</td>
-          <td class="data-val data-val-mono">${phoneNumber}</td>
-        </tr>` : ""}
-        ${address ? `
-        <tr>
-          <td class="data-label">Registered Address</td>
-          <td class="data-val" style="font-size: 12px;">${address}</td>
-        </tr>` : ""}
-        <tr>
-          <td class="data-label">Verification Reference</td>
-          <td class="data-val data-val-mono">#${reference}</td>
-        </tr>
-        <tr>
-          <td class="data-label">Issued / Verified Date</td>
-          <td class="data-val">${verifiedAt}</td>
-        </tr>
-        <tr>
-          <td class="data-label">Slip Security ID</td>
-          <td class="data-val data-val-mono" style="font-size: 11px; color: #64748b;">${slipId}</td>
-        </tr>
-      </table>
+  if (attachmentFilename) {
+    lines.push("", `Attachment: ${attachmentFilename}`);
+  }
 
-      <!-- Primary Action Buttons -->
-      <div class="action-container">
-        <a href="${qrVerificationUrl}" class="btn-primary" target="_blank">
-          &#128196; View &amp; Download Official PDF Slip
-        </a>
-        <br>
-        <a href="${qrVerificationUrl}" class="btn-secondary" target="_blank">
-          Scan QR Authentication &amp; Public Validation Record &rarr;
-        </a>
-      </div>
+  if (cleanQrUrl) {
+    lines.push("", `Validation Link: ${cleanQrUrl}`);
+  }
 
-      <!-- Security Notice -->
-      <div class="security-notice">
-        <strong>Security Authentication Notice:</strong> This digital certificate was generated directly from authenticated federal identity databases via SmartLink Enterprise. The authenticity of this record can be confirmed by scanning the 2D QR watermark or by visiting the validation link provided above.
-      </div>
-    </div>
+  lines.push(
+    "",
+    "----------------------------------------",
+    "Smart Link Computer Business (CAC RC 9347502)",
+    `Portal: ${cleanAppUrl}`,
+    `Terms: ${cleanAppUrl}/terms | Privacy: ${cleanAppUrl}/privacy`
+  );
 
-    <!-- Footer -->
-    <div class="footer">
-      <p style="margin: 0 0 6px 0;">&copy; ${new Date().getFullYear()} SmartLink Computer Business Solutions Ltd. All rights reserved.</p>
-      <p class="footer-links" style="margin: 0;">
-        <a href="${appUrl}/terms">Terms of Service</a> &bull;
-        <a href="${appUrl}/privacy">Privacy Policy</a> &bull;
-        <a href="${appUrl}/support">Customer Support</a>
-      </p>
-    </div>
-  </div>
-</body>
-</html>
-  `;
+  return lines.join("\n");
 }
 
 // 1. Dispatch Verification Slip / Certificate to Registered Email or Custom Recipient
@@ -2942,14 +3256,21 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
     const registeredEmail = matchedUser?.email || recipientEmail || "";
 
     // Determine target recipient(s)
+    const emailRe = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
     const targetEmails: string[] = [];
-    if (customRecipientEmail && customRecipientEmail.includes("@")) {
-      targetEmails.push(customRecipientEmail.trim().toLowerCase());
+    if (customRecipientEmail && typeof customRecipientEmail === "string") {
+      const cleanCustom = customRecipientEmail.trim().toLowerCase();
+      if (emailRe.test(cleanCustom) && !/[\r\n]/.test(cleanCustom)) {
+        targetEmails.push(cleanCustom);
+      }
     }
 
     if (sendToRegistered || targetEmails.length === 0) {
-      if (registeredEmail && !targetEmails.includes(registeredEmail.trim().toLowerCase())) {
-        targetEmails.push(registeredEmail.trim().toLowerCase());
+      if (registeredEmail && typeof registeredEmail === "string") {
+        const cleanReg = registeredEmail.trim().toLowerCase();
+        if (emailRe.test(cleanReg) && !/[\r\n]/.test(cleanReg) && !targetEmails.includes(cleanReg)) {
+          targetEmails.push(cleanReg);
+        }
       }
     }
 
@@ -2969,35 +3290,16 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
     const lga = verificationResult?.data?.lga || slipData?.holderData?.lga || "";
     const phoneNumber = verificationResult?.data?.phoneNumber || slipData?.holderData?.phoneNumber || "";
     const address = verificationResult?.data?.address || slipData?.holderData?.address || "";
-    const slipId = slipData?.slipId || `slip_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    const qrToken = slipData?.qrVerificationToken || `SLIP-${serviceType.toUpperCase()}-${Math.random().toString(36).substring(2, 10)}`;
+    const slipId = slipData?.slipId || secureRandomId("slip_", 6);
+    const qrToken = slipData?.qrVerificationToken || `SLIP-${serviceType.toUpperCase()}-${crypto.randomBytes(6).toString("hex")}`;
 
     const appUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
     const qrVerificationUrl = slipData?.qrVerificationUrl || `${appUrl}/verify/slip/${qrToken}`;
     const verifiedAt = new Date().toLocaleString("en-US", { timeZone: "Africa/Lagos", dateStyle: "medium", timeStyle: "short" });
 
-    // Generate HTML Email
-    const emailHtml = buildSlipEmailHtml({
-      serviceType,
-      holderName,
-      maskedId,
-      trackingId,
-      reference,
-      dateOfBirth,
-      gender,
-      stateOfOrigin,
-      lga,
-      phoneNumber,
-      address,
-      qrVerificationUrl,
-      slipId,
-      verifiedAt,
-      providerName: verificationResult?.providerName || slipData?.providerName || "NIMC / NIBSS Federal Trust Portal",
-      customNote,
-      appUrl,
-    });
-
-    const subject = `Official ${serviceType.toUpperCase()} Verification Slip & Certificate - ${holderName} [#${reference}]`;
+    const subject = `${String(serviceType).toUpperCase()} Verification Slip - ${String(holderName)} [#${String(reference)}]`
+      .replace(/[\r\n]+/g, " ")
+      .slice(0, 200);
 
     // Attempt SMTP dispatch with PDF attachment if available
     let deliveryMode: "LIVE_SMTP" | "SIMULATED_SANDBOX" = "SIMULATED_SANDBOX";
@@ -3006,28 +3308,43 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
     let emailAttachments: Array<{ filename: string; content?: any; contentType?: string }> | undefined;
     try {
       if (pdfBase64 && typeof pdfBase64 === "string") {
+        const cleanB64 = pdfBase64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+        if (cleanB64.length > 14 * 1024 * 1024) {
+          return res.status(400).json({ success: false, error: "PDF attachment exceeds 10MB limit." });
+        }
         const isNinService = serviceType.toUpperCase().includes("NIN");
         const rawMaskedId = (maskedId !== "VERIFIED" ? maskedId : reference).toString().trim();
         const safeMaskedId = rawMaskedId.replace(/[^a-zA-Z0-9_-]/g, "");
         const defaultPdfFilename = isNinService
-          ? (safeMaskedId ? `NIN Premium card ${safeMaskedId}.pdf` : "NIN Premium card.pdf")
-          : `SmartLink_Premium_${serviceType.toUpperCase()}_Slip_${safeMaskedId}.pdf`;
+          ? (safeMaskedId ? `NIN_Slip_${safeMaskedId}.pdf` : "NIN_Slip.pdf")
+          : `SmartLink_${serviceType.toUpperCase()}_Slip_${safeMaskedId}.pdf`;
+
+        const safeCustomPdfName = pdfFilename
+          ? path.basename(String(pdfFilename)).replace(/[\r\n"<>]/g, "_")
+          : defaultPdfFilename;
 
         emailAttachments = [
           {
-            filename: pdfFilename || defaultPdfFilename,
-            content: Buffer.from(pdfBase64.replace(/\s+/g, ""), "base64"),
+            filename: safeCustomPdfName,
+            content: Buffer.from(cleanB64, "base64"),
             contentType: "application/pdf",
           },
         ];
       } else {
+        const isBvnService =
+          serviceType.toUpperCase().includes("BVN") ||
+          (typeof formatType === "string" && formatType.toUpperCase().includes("BVN"));
         const isRegularSlip =
           formatType === "NIN_REGULAR" ||
           (typeof formatType === "string" && formatType.toUpperCase().includes("REGULAR"));
+        const isBvnCard =
+          typeof formatType === "string" && formatType.toUpperCase().includes("BVN_CARD");
 
-        const templateName = isRegularSlip ? "Regular Slip.pdf" : "Premium NIN Slip.pdf";
+        const templateName = isBvnService
+          ? (isBvnCard ? "BVN Card.pdf" : "BVN Slip.pdf")
+          : (isRegularSlip ? "Regular Slip.pdf" : "Premium NIN Slip.pdf");
         let templatePath = path.resolve(process.cwd(), templateName);
-        if (!fs.existsSync(templatePath) && isRegularSlip) {
+        if (!fs.existsSync(templatePath) && isRegularSlip && !isBvnService) {
           templatePath = path.resolve(process.cwd(), "Regular slip.pdf");
         }
         if (!fs.existsSync(templatePath)) {
@@ -3038,6 +3355,7 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
         }
 
         const isIdentitySlip =
+          isBvnService ||
           serviceType === "NIN" ||
           formatType === "NIN_PREMIUM_WHITE" ||
           formatType === "NIN_PREMIUM_GREEN" ||
@@ -3079,6 +3397,10 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
             slipData?.holderData?.photoUrl ||
             "";
 
+          const resolvedSlipType = isBvnService
+            ? (isBvnCard ? "BVN_CARD" : "BVN_SLIP")
+            : (isRegularSlip ? "REGULAR" : "PREMIUM");
+
           const slipOverlayData: IdentitySlipData = {
             firstName: fName,
             lastName: lName,
@@ -3088,7 +3410,8 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
             gender: gender,
             dateOfBirth: dateOfBirth,
             photoUrl: candidatePhoto,
-            nin: maskedId !== "VERIFIED" ? maskedId : slipData?.identificationNumber,
+            nin: !isBvnService ? (maskedId !== "VERIFIED" ? maskedId : slipData?.identificationNumber) : undefined,
+            bvn: isBvnService ? (maskedId !== "VERIFIED" ? maskedId : slipData?.identificationNumber) : undefined,
             idNumber: slipData?.identificationNumber || maskedId,
             trackingId: trackingId || undefined,
             address: address,
@@ -3096,18 +3419,22 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
             addressLine2: verificationResult?.data?.addressLine2 || lga,
             lga: lga,
             state: stateOfOrigin,
-            slipType: isRegularSlip ? "REGULAR" : "PREMIUM",
+            slipType: resolvedSlipType,
             providerReference: reference,
             engineTransactionId: slipId,
             verificationDate: new Date(),
           };
           const templateBytes = fs.readFileSync(templatePath);
           const pdfBytes = await generateIdentitySlipPdf(templateBytes, slipOverlayData);
-          const rawEmailNin = (slipOverlayData.nin || slipOverlayData.idNumber || "").toString().trim();
-          const safeEmailNin = rawEmailNin ? rawEmailNin.replace(/[^a-zA-Z0-9_-]/g, "") : "";
-          const emailAttachmentFilename = isRegularSlip
-            ? (safeEmailNin ? `NIN Regular slip ${safeEmailNin}.pdf` : "NIN Regular slip.pdf")
-            : (safeEmailNin ? `NIN Premium card ${safeEmailNin}.pdf` : "NIN Premium card.pdf");
+          const rawEmailId = (slipOverlayData.idNumber || slipOverlayData.nin || slipOverlayData.bvn || "").toString().trim();
+          const safeEmailId = rawEmailId ? rawEmailId.replace(/[^a-zA-Z0-9_-]/g, "") : "";
+          const emailAttachmentFilename = isBvnService
+            ? (isBvnCard
+                ? (safeEmailId ? `BVN Card ${safeEmailId}.pdf` : "BVN Card.pdf")
+                : (safeEmailId ? `BVN Slip ${safeEmailId}.pdf` : "BVN Slip.pdf"))
+            : isRegularSlip
+            ? (safeEmailId ? `NIN Regular slip ${safeEmailId}.pdf` : "NIN Regular slip.pdf")
+            : (safeEmailId ? `NIN Premium card ${safeEmailId}.pdf` : "NIN Premium card.pdf");
 
           emailAttachments = [
             {
@@ -3122,11 +3449,32 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
       console.warn("[SlipEmailDispatch] Could not generate PDF attachment:", attachErr);
     }
 
+    // Generate plain-text email body (no exposed provider, no official/government claim)
+    const emailText = buildSlipEmailText({
+      serviceType,
+      holderName,
+      maskedId,
+      trackingId,
+      reference,
+      dateOfBirth,
+      gender,
+      stateOfOrigin,
+      lga,
+      phoneNumber,
+      address,
+      qrVerificationUrl,
+      slipId,
+      verifiedAt,
+      customNote,
+      attachmentFilename: emailAttachments?.[0]?.filename,
+      appUrl,
+    });
+
     for (const destEmail of targetEmails) {
       const emailRes = await sendPlatformEmail({
         to: destEmail,
         subject,
-        html: emailHtml,
+        text: emailText,
         attachments: emailAttachments,
       });
       if (emailRes.success) {
@@ -3164,7 +3512,7 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
       userId,
       userEmail: registeredEmail,
       title: `${serviceType.toUpperCase()} Verification Slip Sent`,
-      message: `Official certificate for ${holderName} (${maskedId}) was sent to ${targetEmails.join(", ")}.`,
+      message: `Verification slip for ${holderName} (${maskedId}) was sent to ${targetEmails.join(", ")}.`,
       category: "VERIFICATION",
       priority: "Normal",
       isRead: false,
@@ -3177,7 +3525,7 @@ app.post("/api/verification/send-email-slip", async (req, res) => {
 
     return res.json({
       success: true,
-      message: `Official ${serviceType} verification certificate successfully sent to ${targetEmails.join(", ")}.`,
+      message: `${String(serviceType).toUpperCase()} verification slip sent to ${targetEmails.join(", ")}.`,
       recipientEmails: targetEmails,
       registeredEmail,
       deliveryMode,

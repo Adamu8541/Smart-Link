@@ -57,9 +57,9 @@ export const LandingTestimonials: React.FC = () => {
       business: "Head of Operations, HorizonPay Mobile Money",
       location: "Port Harcourt, Rivers State",
       avatar: "https://images.unsplash.com/photo-1531746020798-e6953c6e8e04?auto=format&fit=crop&w=250&q=80",
-      review: "The wholesale agent discounts on VTU airtime, data bundles, and zero fee utility payments give our agency network the highest profit margins in the market. Customer support is always responsive 24/7.",
+      review: "The wholesale agent discounts on SME data bundles and zero fee utility payments give our agency network the highest profit margins in the market. Customer support is always responsive 24/7.",
       rating: 5,
-      serviceUsed: "VTU & Utility Bill Payments",
+      serviceUsed: "Data & Utility Bill Payments",
     },
     {
       id: "t5",

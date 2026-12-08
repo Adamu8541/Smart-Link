@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect, useMemo } from "react";
+import { createPortal } from "react-dom";
 import { useModalBackHandler } from "../../services/navigationManager";
 import {
   Smartphone,
@@ -226,7 +227,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
     setCategories(catList);
     setLoadingCategories(false);
 
-    const targetCatId = initialCategory || "AIRTIME";
+    const targetCatId = initialCategory && initialCategory !== "AIRTIME" ? initialCategory : "DATA";
     const match = catList.find((c) => c.id === targetCatId) || catList[0];
     if (match) {
       selectCategory(match, initialProviderCode);
@@ -317,7 +318,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
     setCustomerValidation(null);
     setValidationError(null);
 
-    const cat = categoryId || (selectedCategory ? selectedCategory.id : "AIRTIME");
+    const cat = categoryId || (selectedCategory ? selectedCategory.id : "DATA");
     const planList = await BillPaymentEngine.getPlans(provider.code, cat);
     setPlans(planList);
     if (planList.length > 0) {
@@ -372,7 +373,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
     }
 
     // Category specific validations
-    if (selectedCategory.id === "AIRTIME" || selectedCategory.id === "DATA") {
+    if (selectedCategory.id === "DATA") {
       if (!phoneNumber || phoneNumber.length !== 11 || !phoneNumber.startsWith("0") || !/^\d{11}$/.test(phoneNumber)) {
         setValidationError("Phone number must be exactly 11 digits, start with 0, and contain only numbers.");
         return;
@@ -607,7 +608,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
   });
 
   return (
-    <div className="space-y-4 sm:space-y-6 animate-fadeIn pb-6">
+    <div className="w-full max-w-4xl mx-auto my-auto space-y-4 sm:space-y-6 pb-6">
       {/* Top Banner & Wallet Status */}
       <div className="relative overflow-hidden rounded-2xl sm:rounded-3xl bg-gradient-to-br from-[#111827] via-[#0F2D5C] to-[#111827] p-3.5 sm:p-6 text-white shadow-xl">
         <div className="absolute top-0 right-0 -mr-16 -mt-16 w-64 h-64 rounded-full bg-[#0F2D5C]/10 blur-3xl pointer-events-none" />
@@ -627,7 +628,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
             </div>
             <h1 className="text-lg sm:text-2xl font-black tracking-tight text-white">Bill Payment Services</h1>
             <p className="text-[11px] sm:text-xs text-[#E5E7EB] max-w-xl leading-relaxed">
-              Pay Electricity, Cable TV, Airtime, Data, Exams, Betting &amp; Utility bills with instant automated provider verification.
+              Pay Electricity, Cable TV, Data Bundles, Exams, Betting &amp; Utility bills with instant automated provider verification.
             </p>
           </div>
 
@@ -991,10 +992,10 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
 
             {/* Input Fields */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Airtime & Data Phone Number */}
-              {(selectedCategory.id === "AIRTIME" || selectedCategory.id === "DATA") && (
+              {/* Data Phone Number */}
+              {selectedCategory.id === "DATA" && (
                 <div className="space-y-1.5">
-                  <label htmlFor="airtime_data_phone_input" className="text-[11px] font-normal text-gray-400/35 dark:text-gray-500/35 select-none">
+                  <label htmlFor="data_phone_input" className="text-[11px] font-normal text-gray-400/35 dark:text-gray-500/35 select-none">
                     Phone Number
                   </label>
                   <div className="relative">
@@ -1012,7 +1013,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
                       data-lpignore="true"
                       data-1p-ignore="true"
                       name="phone_no_autofill_prevent"
-                      id="airtime_data_phone_input"
+                      id="data_phone_input"
                       value={phoneNumber}
                       onChange={handlePhoneNumberChange}
                       onKeyDown={handlePhoneNumberKeyDown}
@@ -1025,7 +1026,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
               )}
 
               {/* Customer ID / Meter Number / IUC Number */}
-              {selectedCategory.id !== "AIRTIME" && selectedCategory.id !== "DATA" && (
+              {selectedCategory.id !== "DATA" && (
                 <div className="space-y-1.5 md:col-span-2">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-bold text-[#111827] dark:text-[#E5E7EB]">
@@ -1108,27 +1109,6 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
                       className="w-full pl-9 pr-4 py-3 border border-[#E5E7EB] dark:border-[#4B5563] rounded-xl text-sm outline-none transition-all bg-white dark:bg-[#111827] text-[#111827] dark:text-white focus:border-[#0F2D5C] focus:ring-4 focus:ring-[#F5F7FA]"
                     />
                   </div>
-
-                  {/* Quick Airtime Denomination Buttons */}
-                  {selectedCategory.id === "AIRTIME" && (
-                    <div className="flex items-center gap-1.5 pt-1.5 overflow-x-auto text-xs font-bold">
-                      <span className="text-[10px] text-[#9CA3AF] font-medium shrink-0">Quick:</span>
-                      {[100, 200, 500, 1000, 2000, 5000].map((quickAmt) => (
-                        <button
-                          key={quickAmt}
-                          type="button"
-                          onClick={() => setAmount(quickAmt.toString())}
-                          className={`px-2.5 py-1 rounded-lg border transition-all cursor-pointer whitespace-nowrap text-[11px] ${
-                            amount === quickAmt.toString()
-                              ? "bg-[#0F2D5C] text-white border-[#0F2D5C]"
-                              : "bg-[#F5F7FA] dark:bg-[#111827]/60 text-[#4B5563] dark:text-[#E5E7EB] border-[#E5E7EB] dark:border-[#4B5563] hover:border-[#0F2D5C]"
-                          }`}
-                        >
-                          {formatNaira(quickAmt)}
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
               )}
             </div>
@@ -1187,110 +1167,114 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
       )}
 
       {/* CONFIRMATION DIALOG MODAL */}
-      {showConfirmation && selectedCategory && selectedProvider && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs animate-fadeIn overflow-hidden">
-          <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-3.5 sm:p-5 max-w-md w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col shadow-2xl">
-            <div className="overflow-y-auto flex-1 space-y-3 sm:space-y-4 pr-0.5 text-left">
-              <div className="flex items-center justify-between border-b border-[#E5E7EB] dark:border-slate-800 pb-2.5 sm:pb-3">
-                <div>
-                  <span className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-[#0F2D5C] dark:text-[#9CA3AF]">
-                    Transaction Audit Review
-                  </span>
-                  <h3 className="text-sm sm:text-base font-bold text-[#111827] dark:text-white">Confirm Bill Payment</h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowConfirmation(false)}
-                  className="text-[#9CA3AF] hover:text-[#4B5563] dark:hover:text-white cursor-pointer font-bold text-xs p-1"
-                >
-                  ✕
-                </button>
-              </div>
-
-              {/* Financial Breakdown Table */}
-              <div className="space-y-2 sm:space-y-2.5 text-xs">
-                <div className="bg-[#F5F7FA] dark:bg-[#111827]/50 p-2.5 sm:p-3 rounded-xl sm:rounded-2xl space-y-1.5 border border-[#E5E7EB] dark:border-[#4B5563]">
-                  <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
-                    <span>Service Category</span>
-                    <strong className="text-[#111827] dark:text-white">{selectedCategory.name}</strong>
-                  </div>
-                  <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
-                    <span>Provider</span>
-                    <strong className="text-[#111827] dark:text-white">{selectedProvider.name}</strong>
-                  </div>
-                  <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
-                    <span>Target Customer ID</span>
-                    <strong className="text-[#111827] dark:text-white font-mono">{customerId || phoneNumber}</strong>
-                  </div>
-                  {customerValidation?.customerName && (
-                    <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
-                      <span>Verified Name</span>
-                      <strong className="text-[#0F2D5C] dark:text-[#9CA3AF]">{customerValidation.customerName}</strong>
-                    </div>
-                  )}
-                </div>
-
-                <div className="bg-[#F5F7FA] dark:bg-[#0F2D5C]/40 p-2.5 sm:p-3 rounded-xl sm:rounded-2xl space-y-1.5 border border-slate-200 dark:border-slate-700 text-[#0F2D5C] dark:text-[#9CA3AF] font-medium text-[11px] sm:text-xs">
-                  <div className="flex justify-between">
-                    <span>Base Bill Amount</span>
-                    <span>{formatNaira(((selectedPlan ? selectedPlan.amount : parseFloat(amount)) || 0), true)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Convenience Fee</span>
-                    <span>{formatNaira(selectedCategory.id === "ELECTRICITY" || selectedCategory.id === "CABLE_TV" ? 100 : 0, true)}</span>
-                  </div>
-                  <div className="pt-1.5 border-t border-slate-200 dark:border-slate-700 flex justify-between font-bold text-xs sm:text-sm text-[#0F2D5C] dark:text-white">
-                    <span>Total Debit Amount</span>
-                    <span className="font-mono text-sm sm:text-base">
-                      {formatNaira((((selectedPlan ? selectedPlan.amount : parseFloat(amount)) || 0) + (selectedCategory.id === "ELECTRICITY" || selectedCategory.id === "CABLE_TV" ? 100 : 0)), true)}
+      {showConfirmation &&
+        selectedCategory &&
+        selectedProvider &&
+        createPortal(
+          <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs overflow-y-auto">
+            <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-6 max-w-md w-full my-auto max-h-[90dvh] flex flex-col shadow-2xl">
+              <div className="overflow-y-auto flex-1 space-y-3 sm:space-y-4 pr-0.5 text-left">
+                <div className="flex items-center justify-between border-b border-[#E5E7EB] dark:border-slate-800 pb-2.5 sm:pb-3">
+                  <div>
+                    <span className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-[#0F2D5C] dark:text-[#9CA3AF]">
+                      Transaction Audit Review
                     </span>
+                    <h3 className="text-sm sm:text-base font-bold text-[#111827] dark:text-white">Confirm Bill Payment</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmation(false)}
+                    className="text-[#9CA3AF] hover:text-[#4B5563] dark:hover:text-white cursor-pointer font-bold text-xs p-1"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {/* Financial Breakdown Table */}
+                <div className="space-y-2 sm:space-y-2.5 text-xs">
+                  <div className="bg-[#F5F7FA] dark:bg-[#111827]/50 p-2.5 sm:p-3 rounded-xl sm:rounded-2xl space-y-1.5 border border-[#E5E7EB] dark:border-[#4B5563]">
+                    <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
+                      <span>Service Category</span>
+                      <strong className="text-[#111827] dark:text-white">{selectedCategory.name}</strong>
+                    </div>
+                    <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
+                      <span>Provider</span>
+                      <strong className="text-[#111827] dark:text-white">{selectedProvider.name}</strong>
+                    </div>
+                    <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
+                      <span>Target Customer ID</span>
+                      <strong className="text-[#111827] dark:text-white font-mono">{customerId || phoneNumber}</strong>
+                    </div>
+                    {customerValidation?.customerName && (
+                      <div className="flex justify-between text-[#4B5563] dark:text-[#9CA3AF]">
+                        <span>Verified Name</span>
+                        <strong className="text-[#0F2D5C] dark:text-[#9CA3AF]">{customerValidation.customerName}</strong>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-[#F5F7FA] dark:bg-[#0F2D5C]/40 p-2.5 sm:p-3 rounded-xl sm:rounded-2xl space-y-1.5 border border-slate-200 dark:border-slate-700 text-[#0F2D5C] dark:text-[#9CA3AF] font-medium text-[11px] sm:text-xs">
+                    <div className="flex justify-between">
+                      <span>Base Bill Amount</span>
+                      <span>{formatNaira(((selectedPlan ? selectedPlan.amount : parseFloat(amount)) || 0), true)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Convenience Fee</span>
+                      <span>{formatNaira(selectedCategory.id === "ELECTRICITY" || selectedCategory.id === "CABLE_TV" ? 100 : 0, true)}</span>
+                    </div>
+                    <div className="pt-1.5 border-t border-slate-200 dark:border-slate-700 flex justify-between font-bold text-xs sm:text-sm text-[#0F2D5C] dark:text-white">
+                      <span>Total Debit Amount</span>
+                      <span className="font-mono text-sm sm:text-base">
+                        {formatNaira((((selectedPlan ? selectedPlan.amount : parseFloat(amount)) || 0) + (selectedCategory.id === "ELECTRICITY" || selectedCategory.id === "CABLE_TV" ? 100 : 0)), true)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="p-2 sm:p-2.5 bg-[#E5E7EB] dark:bg-[#111827] rounded-lg sm:rounded-xl flex justify-between text-[10px] sm:text-[11px] text-[#4B5563] dark:text-[#E5E7EB]">
+                    <span>Wallet Balance After Payment</span>
+                    <strong className="font-mono text-[#111827] dark:text-white">
+                      {formatNaira(((walletBalance ?? 0) - (((selectedPlan ? selectedPlan.amount : parseFloat(amount)) || 0) + (selectedCategory.id === "ELECTRICITY" || selectedCategory.id === "CABLE_TV" ? 100 : 0))), true)}
+                    </strong>
                   </div>
                 </div>
 
-                <div className="p-2 sm:p-2.5 bg-[#E5E7EB] dark:bg-[#111827] rounded-lg sm:rounded-xl flex justify-between text-[10px] sm:text-[11px] text-[#4B5563] dark:text-[#E5E7EB]">
-                  <span>Wallet Balance After Payment</span>
-                  <strong className="font-mono text-[#111827] dark:text-white">
-                    {formatNaira(((walletBalance ?? 0) - (((selectedPlan ? selectedPlan.amount : parseFloat(amount)) || 0) + (selectedCategory.id === "ELECTRICITY" || selectedCategory.id === "CABLE_TV" ? 100 : 0))), true)}
-                  </strong>
+                {/* Direct Authorization Section - PIN requirement removed */}
+                <div className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 text-[11px] font-medium rounded-lg sm:rounded-xl border border-emerald-200/80 dark:border-emerald-800/50">
+                  <Zap className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                  <span>Fast 1-Click Checkout Active • No PIN Required</span>
                 </div>
-              </div>
 
-              {/* Direct Authorization Section - PIN requirement removed */}
-              <div className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 text-[11px] font-medium rounded-lg sm:rounded-xl border border-emerald-200/80 dark:border-emerald-800/50">
-                <Zap className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-                <span>Fast 1-Click Checkout Active • No PIN Required</span>
-              </div>
-
-              <div className="flex items-center gap-2 pt-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowConfirmation(false)}
-                  disabled={isProcessingPayment}
-                  className="flex-1 py-2 sm:py-2.5 px-3 rounded-lg sm:rounded-xl border border-[#E5E7EB] dark:border-[#4B5563] text-[#4B5563] dark:text-[#E5E7EB] font-bold text-xs hover:bg-[#E5E7EB] dark:hover:bg-[#111827] transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmPayment}
-                  disabled={isProcessingPayment}
-                  className="flex-1 py-2 sm:py-2.5 px-3 rounded-lg sm:rounded-xl bg-[#0F2D5C] hover:bg-[#17407E] text-white font-bold text-xs transition-all shadow-md shadow-indigo-600/20 cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
-                >
-                  {isProcessingPayment ? (
-                    <>
-                      <SmartLinkLogoMark size="xs" color="#FFFFFF" animating={true} /> Authorizing...
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck className="h-3.5 w-3.5" /> Authorize &amp; Debit
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-2 pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmation(false)}
+                    disabled={isProcessingPayment}
+                    className="flex-1 py-2 sm:py-2.5 px-3 rounded-lg sm:rounded-xl border border-[#E5E7EB] dark:border-[#4B5563] text-[#4B5563] dark:text-[#E5E7EB] font-bold text-xs hover:bg-[#E5E7EB] dark:hover:bg-[#111827] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmPayment}
+                    disabled={isProcessingPayment}
+                    className="flex-1 py-2 sm:py-2.5 px-3 rounded-lg sm:rounded-xl bg-[#0F2D5C] hover:bg-[#17407E] text-white font-bold text-xs transition-all shadow-md shadow-indigo-600/20 cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                  >
+                    {isProcessingPayment ? (
+                      <>
+                        <SmartLinkLogoMark size="xs" color="#FFFFFF" animating={true} /> Authorizing...
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="h-3.5 w-3.5" /> Authorize &amp; Debit
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* VIEW 3: TRANSACTION RESULT & RECEIPT */}
       {viewMode === "RESULT" && paymentResult && (
@@ -1521,7 +1505,6 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
               className="w-full sm:w-auto px-4 py-2.5 border border-[#E5E7EB] dark:border-[#4B5563] rounded-xl text-xs outline-none bg-white dark:bg-[#111827] text-[#111827] dark:text-white font-semibold cursor-pointer"
             >
               <option value="ALL">All Categories</option>
-              <option value="AIRTIME">Airtime</option>
               <option value="DATA">Data</option>
               <option value="ELECTRICITY">Electricity</option>
               <option value="CABLE_TV">Cable TV</option>
@@ -1588,7 +1571,7 @@ export const BillPaymentView: React.FC<BillPaymentViewProps> = ({
                             providerReference: sanitizeReference(item.providerReference || item.smartlinkReference || "SL-CONFIRMED"),
                             receiptId: item.receiptId || "REC-" + item.id,
                             serviceName: sanitizeUserDescription(item.serviceName || item.service || "Bill Payment"),
-                            category: item.category || "AIRTIME",
+                            category: item.category || "DATA",
                             providerName: sanitizeProviderDisplay(item.providerName || item.provider, item.category),
                             customerId: item.customerId || item.recipient || "N/A",
                             amountPaid: item.amount || 0,

@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import {
   KeyRound,
   Copy,
@@ -25,6 +26,7 @@ import {
   Download,
 } from "lucide-react";
 import { UserProfile } from "../../types";
+import { getAuthHeaders as getPlatformAuthHeaders } from "../../services/providerService";
 
 interface DeveloperApiKeysSectionProps {
   currentUser: UserProfile;
@@ -53,21 +55,8 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
   const [testingWebhook, setTestingWebhook] = useState<boolean>(false);
   const [webhookTestResult, setWebhookTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
-  const getClientAuthToken = () => {
-    return (
-      localStorage.getItem("smartlink_token") ||
-      localStorage.getItem("token") ||
-      sessionStorage.getItem("smartlink_token") ||
-      sessionStorage.getItem("token") ||
-      localStorage.getItem("smart_link_token") ||
-      ""
-    );
-  };
-
-  const getAuthHeaders = () => {
-    const token = getClientAuthToken();
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+  const getAuthHeaders = async () => {
+    const headers = await getPlatformAuthHeaders(currentUser?.uid);
     if (currentUser?.uid) headers["x-user-uid"] = currentUser.uid;
     return headers;
   };
@@ -93,8 +82,9 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
     setLoading(true);
     try {
       const uidParam = currentUser?.uid ? `?uid=${encodeURIComponent(currentUser.uid)}` : "";
+      const headers = await getAuthHeaders();
       const res = await fetch(`/api/user/developer-keys${uidParam}`, {
-        headers: getAuthHeaders(),
+        headers,
       });
       const data = await res.json();
       if (data.success) {
@@ -131,9 +121,10 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/user/developer-keys/settings", {
         method: "POST",
-        headers: getAuthHeaders(),
+        headers,
         body: JSON.stringify({
           uid: currentUser?.uid,
           webhookUrl: webhookUrl.trim(),
@@ -159,9 +150,10 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
     setShowRotateConfirm(false);
     setFeedback(null);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/user/developer-keys/rotate", {
         method: "POST",
-        headers: getAuthHeaders(),
+        headers,
         body: JSON.stringify({
           uid: currentUser?.uid,
         }),
@@ -194,9 +186,10 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
     setTestingWebhook(true);
     setWebhookTestResult(null);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/user/developer-keys/test-webhook", {
         method: "POST",
-        headers: getAuthHeaders(),
+        headers,
         body: JSON.stringify({ uid: currentUser?.uid, webhookUrl }),
       });
       const data = await res.json();
@@ -225,7 +218,7 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
           </div>
           <h2 className="text-lg sm:text-xl font-black">Developer API Keys &amp; Webhooks</h2>
           <p className="text-xs text-blue-100 max-w-xl mt-1 leading-relaxed">
-            Integrate NIN/BVN identity validation, instant VTU airtime/data vending, and electricity meter bill recharge directly into your software products.
+            Integrate NIN/BVN identity validation, instant SME mobile data vending, and electricity meter bill recharge directly into your software products.
           </p>
         </div>
 
@@ -466,9 +459,10 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
       </form>
 
       {/* Confirmation Modal for Key Rotation */}
-      {showRotateConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-rose-200">
+      {showRotateConfirm &&
+        createPortal(
+          <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto">
+            <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-rose-200 my-auto">
             <div className="w-12 h-12 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
               <AlertTriangle className="h-6 w-6" />
             </div>
@@ -497,7 +491,8 @@ export const DeveloperApiKeysSection: React.FC<DeveloperApiKeysSectionProps> = (
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

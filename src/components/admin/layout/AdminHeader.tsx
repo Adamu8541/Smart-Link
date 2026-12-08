@@ -27,6 +27,7 @@ import { adminLayoutService } from "../../../services/adminLayoutService";
 import { AdminGlobalSearchItem } from "../../../types/adminLayoutTypes";
 
 interface AdminHeaderProps {
+  currentRoute?: string;
   session: AdminSession;
   theme: "dark" | "light";
   onToggleTheme: () => void;
@@ -38,6 +39,7 @@ interface AdminHeaderProps {
 }
 
 export default function AdminHeader({
+  currentRoute,
   session,
   onToggleMobileDrawer,
   onNavigate,
@@ -50,18 +52,56 @@ export default function AdminHeader({
   const [showProfileMenu, setShowProfileMenu] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const quickActionsRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
 
   const roleDef = ADMIN_ROLES_CONFIG[session.role] || {
     displayName: session.role,
     colorBadge: "bg-blue-50 dark:bg-blue-950/50 text-[#0F2D5C] dark:text-blue-300 border border-blue-200 dark:border-blue-800",
   };
 
-  // Keyboard shortcut listener (Cmd+K or Ctrl+K)
+  // Close menus whenever route changes
+  useEffect(() => {
+    setShowQuickActions(false);
+    setShowProfileMenu(false);
+    setShowSearchModal(false);
+  }, [currentRoute]);
+
+  // Close dropdowns on outside pointer interaction
+  useEffect(() => {
+    if (!showQuickActions && !showProfileMenu) return;
+
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (showQuickActions && quickActionsRef.current && !quickActionsRef.current.contains(target)) {
+        setShowQuickActions(false);
+      }
+      if (showProfileMenu && profileMenuRef.current && !profileMenuRef.current.contains(target)) {
+        setShowProfileMenu(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("touchstart", handlePointerDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("touchstart", handlePointerDown);
+    };
+  }, [showQuickActions, showProfileMenu]);
+
+  // Keyboard shortcut listener (Cmd+K / Ctrl+K / Escape)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault();
+        setShowQuickActions(false);
+        setShowProfileMenu(false);
         setShowSearchModal(true);
+      } else if (e.key === "Escape") {
+        setShowQuickActions(false);
+        setShowProfileMenu(false);
+        setShowSearchModal(false);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -105,7 +145,11 @@ export default function AdminHeader({
       <div className="flex items-center gap-3">
         <button
           type="button"
-          onClick={onToggleMobileDrawer}
+          onClick={() => {
+            setShowQuickActions(false);
+            setShowProfileMenu(false);
+            onToggleMobileDrawer();
+          }}
           className="lg:hidden p-2 rounded-xl bg-[#F8FAFC] hover:bg-[#F0F5FA] text-[#0F2D5C] border border-[#E5E7EB] transition-colors cursor-pointer"
         >
           <Menu className="h-5 w-5" />
@@ -114,7 +158,11 @@ export default function AdminHeader({
         {/* Global Search Bar Trigger */}
         <button
           type="button"
-          onClick={() => setShowSearchModal(true)}
+          onClick={() => {
+            setShowQuickActions(false);
+            setShowProfileMenu(false);
+            setShowSearchModal(true);
+          }}
           className="py-2 px-3.5 bg-[#F8FAFC] hover:bg-[#F0F5FA] text-[#4B5563] border border-[#E5E7EB] rounded-xl text-xs flex items-center gap-3 transition-all cursor-pointer w-48 md:w-80 group shadow-xs"
         >
           <Search className="h-4 w-4 text-[#6B7280] group-hover:text-[#0F2D5C] transition-colors shrink-0" />
@@ -128,11 +176,11 @@ export default function AdminHeader({
       {/* Right Controls */}
       <div className="flex items-center gap-2 md:gap-3">
         {/* Quick Actions Menu Dropdown */}
-        <div className="relative">
+        <div className="relative" ref={quickActionsRef}>
           <button
             type="button"
             onClick={() => {
-              setShowQuickActions(!showQuickActions);
+              setShowQuickActions((prev) => !prev);
               setShowProfileMenu(false);
             }}
             className="py-2 px-3.5 bg-[#0F2D5C] hover:bg-[#17407E] active:bg-[#0A1E3F] text-white font-bold rounded-xl text-xs transition-all flex items-center gap-2 cursor-pointer shadow-xs"
@@ -145,9 +193,11 @@ export default function AdminHeader({
           <AnimatePresence>
             {showQuickActions && (
               <motion.div
+                key="quick-actions-menu"
                 initial={{ opacity: 0, y: 8, scale: 0.95 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.95 }}
+                exit={{ opacity: 0, y: 8, scale: 0.95, pointerEvents: "none" }}
+                transition={{ duration: 0.15 }}
                 className="absolute right-0 mt-2 w-72 bg-white border border-[#E5E7EB] rounded-2xl p-2 shadow-2xl z-50 space-y-1 text-[#111827]"
               >
                 <div className="px-3 py-1.5 border-b border-[#E5E7EB] mb-1">
@@ -181,11 +231,11 @@ export default function AdminHeader({
         </div>
 
         {/* Admin Profile Dropdown */}
-        <div className="relative">
+        <div className="relative" ref={profileMenuRef}>
           <button
             type="button"
             onClick={() => {
-              setShowProfileMenu(!showProfileMenu);
+              setShowProfileMenu((prev) => !prev);
               setShowQuickActions(false);
             }}
             className="flex items-center gap-2 p-1.5 pl-2 rounded-xl bg-[#F8FAFC] hover:bg-[#F0F5FA] border border-[#E5E7EB] transition-all cursor-pointer"
@@ -203,9 +253,11 @@ export default function AdminHeader({
           <AnimatePresence>
             {showProfileMenu && (
               <motion.div
+                key="profile-menu"
                 initial={{ opacity: 0, y: 8, scale: 0.95 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.95 }}
+                exit={{ opacity: 0, y: 8, scale: 0.95, pointerEvents: "none" }}
+                transition={{ duration: 0.15 }}
                 className="absolute right-0 mt-2 w-64 bg-white border border-[#E5E7EB] rounded-2xl p-3 shadow-2xl z-50 space-y-3 text-[#111827]"
               >
                 <div className="p-3 bg-[#F8FAFC] border border-[#E5E7EB] rounded-xl space-y-1">
@@ -264,7 +316,17 @@ export default function AdminHeader({
       {/* Global Search Modal Overlay */}
       <AnimatePresence>
         {showSearchModal && (
-          <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4 bg-[#111827]/60 backdrop-blur-xs">
+          <motion.div
+            key="global-search-modal"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0, pointerEvents: "none" }}
+            transition={{ duration: 0.15 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowSearchModal(false);
+            }}
+            className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4 bg-[#111827]/60 backdrop-blur-xs"
+          >
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: -10 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -333,7 +395,7 @@ export default function AdminHeader({
                 <span className="font-semibold text-[#0F2D5C]">Secure Direct Search</span>
               </div>
             </motion.div>
-          </div>
+          </motion.div>
         )}
       </AnimatePresence>
     </header>

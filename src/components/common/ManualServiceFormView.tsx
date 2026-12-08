@@ -561,7 +561,7 @@ export function ManualServiceFormView({
   };
 
   return (
-    <div className="bg-white dark:bg-[#1F2937] rounded-2xl shadow-2xl border border-[#E5E7EB] dark:border-[#374151] overflow-hidden max-w-3xl w-full mx-auto transition-all animate-fade-in text-[#111827] dark:text-white">
+    <div className="bg-white dark:bg-[#1F2937] rounded-2xl shadow-2xl border border-[#E5E7EB] dark:border-[#374151] overflow-hidden max-w-3xl w-full mx-auto my-auto transition-all animate-fade-in text-[#111827] dark:text-white">
       {/* Header */}
       <div className="bg-gradient-to-r from-[#0F2D5C] to-[#1E3A8A] text-white p-5 sm:p-6 flex justify-between items-start">
         <div className="space-y-1">

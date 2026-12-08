@@ -207,8 +207,16 @@ app.post("/api/transaction/initiate", async (req, res) => {
 
   const db = readDB();
 
-  const currentBalance = user.walletBalance || 0;
-  const requiredAmount = totalDeduction || (amount + (charge || 0));
+  const currentBalance = Number(user.walletBalance) || 0;
+  const parsedAmount = Number(amount);
+  const parsedCharge = charge !== undefined && charge !== null ? Number(charge) : 0;
+  const parsedTotal = totalDeduction !== undefined && totalDeduction !== null ? Number(totalDeduction) : (parsedAmount + parsedCharge);
+
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || !Number.isFinite(parsedCharge) || parsedCharge < 0 || !Number.isFinite(parsedTotal) || parsedTotal <= 0) {
+    return res.status(400).json({ success: false, error: "Invalid transaction amount or charge specified." });
+  }
+
+  const requiredAmount = parsedTotal;
 
   if (currentBalance < requiredAmount) {
     return res.status(400).json({
@@ -217,7 +225,7 @@ app.post("/api/transaction/initiate", async (req, res) => {
     });
   }
 
-  const holdId = "HOLD_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+  const holdId = "HOLD_" + Date.now() + "_" + crypto.randomBytes(4).toString("hex");
 
   res.json({
     success: true,
@@ -267,6 +275,32 @@ app.post("/api/transaction/execute", async (req, res) => {
     return res.status(403).json({ success: false, error: "Account is suspended. Cannot perform transactions." });
   }
 
+  const serviceUpper = String(service || "").toUpperCase().trim();
+
+  // Strictly forbid wallet credit/funding/refund operations from generic transaction execution
+  if (
+    !serviceUpper ||
+    serviceUpper === "WALLET_FUNDING" ||
+    serviceUpper.includes("CREDIT") ||
+    serviceUpper.includes("FUNDING") ||
+    serviceUpper.includes("REFUND") ||
+    serviceUpper.includes("TOPUP_WALLET")
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: "Forbidden: Wallet credits and funding must go through verified payment webhooks and reconciliation.",
+      errorCode: "FORBIDDEN_OPERATION"
+    });
+  }
+
+  if (serviceUpper.includes("AIRTIME")) {
+    return res.status(400).json({
+      success: false,
+      error: "Airtime purchase service has been discontinued.",
+      errorCode: "SERVICE_REMOVED"
+    });
+  }
+
   // Prevent double execution of same reference
   const existingTxn = (db.transactions || []).find(
     (t: any) => t.smartlinkReference === smartlinkReference && smartlinkReference
@@ -275,7 +309,7 @@ app.post("/api/transaction/execute", async (req, res) => {
     return res.status(400).json({ success: false, error: "Duplicate transaction reference detected." });
   }
 
-  // 2. Derive Financial Values Server-Side (Client cannot dictate amount, charge, or balanceAfter)
+  // 2. Derive Financial Values Server-Side (Client cannot dictate zero/negative amounts or reduce below catalog price)
   let derivedAmount = 0;
   let derivedCharge = 0;
 
@@ -292,7 +326,6 @@ app.post("/api/transaction/execute", async (req, res) => {
     console.warn("[Transactions] Turso price check note:", tErr?.message);
   }
 
-  const serviceUpper = String(service || "").toUpperCase().trim();
   const catalogItem = (db.servicesCatalog || DEFAULT_SERVICES_CATALOG || []).find(
     (s: any) =>
       String(s.name || "").toUpperCase().trim() === serviceUpper ||
@@ -311,7 +344,6 @@ app.post("/api/transaction/execute", async (req, res) => {
       derivedAmount = Number(db.systemSettings?.cacBaseFee || db.priceMatrix?.cacRates?.businessNameFee || 28000);
       derivedCharge = 0;
     } else if (
-      serviceUpper.includes("AIRTIME") ||
       serviceUpper.includes("DATA") ||
       serviceUpper.includes("VTU") ||
       serviceUpper.includes("ELECTRICITY") ||
@@ -326,45 +358,77 @@ app.post("/api/transaction/execute", async (req, res) => {
       derivedAmount = pricingResult.finalCustomerPrice || pricingResult.baseCost || Number(req.body.amount) || 0;
       derivedCharge = pricingResult.markupFee || 0;
     } else if (catalogItem) {
-      derivedAmount = Number(catalogItem.sellingFee ?? catalogItem.price ?? catalogItem.amount ?? req.body.amount ?? 0);
+      derivedAmount = Number(catalogItem.sellingFee ?? catalogItem.price ?? catalogItem.amount ?? 0);
       derivedCharge = Number(catalogItem.serviceCharge ?? catalogItem.fee ?? 0);
     } else {
-      derivedAmount = Math.max(0, Number(req.body.amount) || 0);
+      const rawReqAmt = Number(req.body.amount);
+      derivedAmount = Number.isFinite(rawReqAmt) && rawReqAmt > 0 ? rawReqAmt : 0;
       derivedCharge = Number(db.priceMatrix?.utilityProcessingFee || db.systemSettings?.serviceCharge || 0);
     }
   }
 
-  const totalCost = derivedAmount + derivedCharge;
-  const balanceBefore = user.walletBalance || 0;
-
-  // Strict Pre-Execution Solvency Check: Never call external provider if wallet cannot afford transaction
-  if (serviceUpper !== "WALLET_FUNDING" && balanceBefore < totalCost) {
+  if (!Number.isFinite(derivedAmount) || derivedAmount <= 0 || !Number.isFinite(derivedCharge) || derivedCharge < 0) {
     return res.status(400).json({
       success: false,
-      error: `Insufficient wallet balance. Available: ₦${balanceBefore.toLocaleString()}, Required: ₦${totalCost.toLocaleString()}`,
+      error: "Invalid or unresolved service pricing amount.",
+      errorCode: "INVALID_AMOUNT"
+    });
+  }
+
+  const totalCost = derivedAmount + derivedCharge;
+  const canonicalRef = smartlinkReference || `SL-${crypto.randomBytes(6).toString("hex")}`;
+
+  // 3. Atomic Pre-Debit BEFORE calling upstream provider (eliminates parallel double-spend race)
+  let debitRes: any;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: totalCost,
+      serviceName: service || "GENERAL_SERVICE",
+      provider: provider || "SMARTLINK_CORE",
+      description: description || `${service} transaction`,
+      reference: canonicalRef,
+      fee: derivedCharge,
+      recipientDetails: recipient || "Self",
+      type: serviceUpper,
+      providerReference: `PENDING_${canonicalRef}`,
+    });
+  } catch (debitErr: any) {
+    return res.status(400).json({
+      success: false,
+      error: debitErr?.message || "Insufficient wallet balance for transaction execution.",
       errorCode: "INSUFFICIENT_FUNDS"
     });
   }
 
-  // 3. Provider Execution & Verification (Only verified provider result may mark transaction successful)
+  const balanceBefore = (debitRes.wallet?.currentBalance ?? 0) + totalCost;
+
+  // 4. Provider Execution & Verification
   let txnStatus: "SUCCESSFUL" | "FAILED" = "FAILED";
   let failureReason: string | undefined = undefined;
-  let provRef = providerReference || `PROV-${Date.now()}`;
+  let provRef = providerReference || `PROV-${crypto.randomBytes(6).toString("hex")}`;
 
   const category = serviceUpper || "GENERAL_SERVICE";
-  const execResult = await ProviderExecutor.executeProviderCall(db, {
-    category,
-    customerId: recipient || "N/A",
-    phoneNumber: recipient || user.phoneNumber || "N/A",
-    amount: derivedAmount,
-    charge: derivedCharge,
-    planId: metadata?.planId || metadata?.packageCode,
-    smartlinkReference: smartlinkReference || `SL-${Date.now()}`,
-    providerCode: provider,
-    providerName: provider,
-    userId: effectiveUserId,
-    extraData: { ...metadata, recipient, description }
-  });
+  let execResult: any;
+  try {
+    execResult = await ProviderExecutor.executeProviderCall(db, {
+      category,
+      customerId: recipient || "N/A",
+      phoneNumber: recipient || user.phoneNumber || "N/A",
+      amount: derivedAmount,
+      charge: derivedCharge,
+      planId: metadata?.planId || metadata?.packageCode,
+      smartlinkReference: canonicalRef,
+      providerCode: provider,
+      providerName: provider,
+      userId: effectiveUserId,
+      extraData: { ...metadata, recipient, description }
+    });
+  } catch (provErr: any) {
+    execResult = { success: false, error: provErr?.message || "Provider call failed." };
+  }
+
+  let balanceAfter = debitRes.wallet?.currentBalance ?? Math.max(0, balanceBefore - totalCost);
 
   if (execResult && execResult.success) {
     txnStatus = "SUCCESSFUL";
@@ -372,28 +436,25 @@ app.post("/api/transaction/execute", async (req, res) => {
   } else {
     txnStatus = "FAILED";
     failureReason = execResult?.error || execResult?.message || "Provider execution failed or rejected transaction.";
-  }
-
-  let balanceAfter = balanceBefore;
-
-  // 4. Atomic Ledger Debit / Credit Server-Side
-  if (txnStatus === "SUCCESSFUL") {
-    if (balanceBefore < totalCost && serviceUpper !== "WALLET_FUNDING") {
-      txnStatus = "FAILED";
-      failureReason = `Insufficient wallet balance. Available: ₦${balanceBefore.toLocaleString()}, Required: ₦${totalCost.toLocaleString()}`;
-      balanceAfter = balanceBefore;
-    } else {
-      if (serviceUpper === "WALLET_FUNDING") {
-        balanceAfter = balanceBefore + derivedAmount;
-      } else {
-        balanceAfter = balanceBefore - totalCost;
-      }
-      await usersStore.updateUser(effectiveUserId, { walletBalance: balanceAfter });
+    // Automatic atomic refund on upstream provider failure
+    try {
+      const refundRes = await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: totalCost,
+        serviceName: `${service || "Service"} Refund`,
+        provider: "SmartLink Refund Engine",
+        description: `Automatic refund for failed transaction ${canonicalRef}`,
+        reference: `REFUND-${canonicalRef}`,
+        type: "WALLET_REFUND",
+      });
+      balanceAfter = refundRes.wallet?.currentBalance ?? balanceBefore;
+    } catch (refundErr) {
+      console.error("[Transaction Execute] Auto-refund error:", refundErr);
     }
   }
 
-  const txnId = "TXN_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
-  const receiptId = "REC_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+  const txnId = "TXN_" + Date.now() + "_" + crypto.randomBytes(3).toString("hex");
+  const receiptId = "REC_" + Date.now() + "_" + crypto.randomBytes(3).toString("hex");
   const nowISO = new Date().toISOString();
 
   const newTxn = {
@@ -406,7 +467,7 @@ app.post("/api/transaction/execute", async (req, res) => {
     charge: derivedCharge,
     provider: provider || "SMARTLINK_CORE",
     providerReference: provRef,
-    smartlinkReference: smartlinkReference || `SL-${Date.now()}`,
+    smartlinkReference: canonicalRef,
     description: description || `${service} transaction`,
     receiptId,
     status: txnStatus,
@@ -445,22 +506,6 @@ app.post("/api/transaction/execute", async (req, res) => {
     updatedAt: nowISO
   };
 
-  if (txnStatus === "SUCCESSFUL") {
-    // Record Wallet Ledger Log
-    if (!db.walletLogs) db.walletLogs = [];
-    db.walletLogs.unshift({
-      id: "LOG_" + Date.now(),
-      walletId: newTxn.walletId,
-      userId: effectiveUserId,
-      changeType: serviceUpper === "WALLET_FUNDING" ? "CREDIT" : "DEBIT",
-      amount: totalCost,
-      previousBalance: balanceBefore,
-      newBalance: balanceAfter,
-      reference: newTxn.smartlinkReference,
-      createdAt: nowISO
-    });
-  }
-
   // Record Notification
   if (!db.notifications) db.notifications = [];
   db.notifications.unshift({
@@ -483,11 +528,12 @@ app.post("/api/transaction/execute", async (req, res) => {
 
   writeDB(db);
 
-  res.json({
+  res.status(txnStatus === "SUCCESSFUL" ? 200 : 422).json({
     success: txnStatus === "SUCCESSFUL",
     transaction: newTxn,
     receipt: newReceipt,
     newBalance: balanceAfter,
+    refunded: txnStatus === "FAILED",
     error: failureReason
   });
 });
@@ -626,13 +672,22 @@ app.get("/api/transaction/history", async (req, res) => {
   });
 });
 
-// 5. Get Receipt Details
+// 5. Get Receipt Details (Authenticated Owner or Admin only)
 app.get("/api/transaction/receipt/:receiptId", async (req, res) => {
   const { receiptId } = req.params;
   const db = readDB();
 
+  const authCheck = await verifyUserOrAdminSession(req, undefined, db);
+  if (!authCheck.authorized) {
+    return res.status(401).json({ error: authCheck.reason || "Authentication required." });
+  }
+
   const receipt = (db.receipts || []).find((r: any) => r.receiptId === receiptId || r.id === receiptId);
   if (!receipt) return res.status(404).json({ error: "Receipt not found" });
+
+  if (!authCheck.isAdmin && receipt.userId !== authCheck.authenticatedUid) {
+    return res.status(403).json({ error: "Forbidden: You are not authorized to view this receipt." });
+  }
 
   res.json({ receipt });
 });
@@ -992,16 +1047,38 @@ app.post("/api/refunds/request", async (req, res) => {
     return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({ error: authCheck.reason || "Forbidden" });
   }
 
-  const effectiveUserId = authCheck.isAdmin ? userId : authCheck.authenticatedUid!;
+  const effectiveUserId = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
+  const requestedAmount = Number(amount);
+  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+    return res.status(400).json({ success: false, error: "Refund amount must be a positive number." });
+  }
+
+  let validatedAmount = requestedAmount;
+  if (!authCheck.isAdmin) {
+    if (!transactionId) {
+      return res.status(400).json({ success: false, error: "Transaction ID is required for refund requests." });
+    }
+    const tx = (db.transactions || []).find(
+      (t: any) => (t.id === transactionId || t.transactionId === transactionId || t.smartlinkReference === transactionId) && t.userId === effectiveUserId
+    );
+    if (!tx) {
+      return res.status(404).json({ success: false, error: "Matching transaction record not found for your account." });
+    }
+    const maxRefundable = (Number(tx.amount) || 0) + (Number(tx.charge) || 0);
+    if (requestedAmount > maxRefundable) {
+      return res.status(400).json({ success: false, error: "Requested refund amount exceeds original transaction value." });
+    }
+    validatedAmount = requestedAmount;
+  }
 
   try {
     if (!db.refunds) db.refunds = [];
     const refund = {
-      id: `ref_${Date.now()}`,
+      id: `ref_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
       userId: effectiveUserId,
       transactionId,
-      reason,
-      amount: Number(amount) || 0,
+      reason: String(reason || "Customer Refund Request").slice(0, 500),
+      amount: validatedAmount,
       status: "PENDING",
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1232,37 +1309,6 @@ function seedModule5TransactionsIfEmpty(db: any) {
         ]
       },
       {
-        id: "TXN_5002",
-        transactionId: "TXN_5002",
-        smartLinkRef: "SLK-2026-102938",
-        providerRef: "VTU-MTN-99182",
-        userId: "usr_001_babatunde",
-        userEmail: "babatunde.adeleke@gmail.com",
-        userName: "Babatunde O. Adeleke",
-        userPhone: "+2348031234567",
-        type: "AIRTIME",
-        serviceType: "AIRTIME",
-        serviceName: "MTN VTU Airtime Topup ₦5,000",
-        provider: "VTU Direct Portal",
-        providerName: "VTU Direct Portal",
-        amount: 5000.0,
-        charges: 0.0,
-        previousBalance: 62450.0,
-        newBalance: 57450.0,
-        status: "SUCCESSFUL",
-        paymentMethod: "WALLET",
-        walletUsed: "Primary Float Wallet",
-        description: "Airtime purchase for 08031234567",
-        timestamp: new Date(now - day * 0.1).toISOString(), // Today
-        createdAt: new Date(now - day * 0.1).toISOString(),
-        timeline: [
-          { stage: "Created", title: "Airtime Order Placed", timestamp: new Date(now - day * 0.1).toISOString(), status: "SUCCESSFUL", details: "Order created for 08031234567." },
-          { stage: "Wallet Updated", title: "Wallet Debited", timestamp: new Date(now - day * 0.1 + 500).toISOString(), status: "SUCCESSFUL", details: "Debited ₦5,000 from float balance." },
-          { stage: "Provider Request", title: "VTU Portal Dispatched", timestamp: new Date(now - day * 0.1 + 1000).toISOString(), status: "SUCCESSFUL", details: "Request sent to MTN VTU server." },
-          { stage: "Provider Response", title: "Airtime Delivered", timestamp: new Date(now - day * 0.1 + 2500).toISOString(), status: "SUCCESSFUL", details: "MTN response code 200: SUCCESS." }
-        ]
-      },
-      {
         id: "TXN_5003",
         transactionId: "TXN_5003",
         smartLinkRef: "SLK-2026-881294",
@@ -1332,7 +1378,7 @@ function seedModule5TransactionsIfEmpty(db: any) {
         id: "TXN_5005",
         transactionId: "TXN_5005",
         smartLinkRef: "SLK-2026-BVN-3301",
-        providerRef: "PREMBLY-BVN-5510",
+        providerRef: "IDENTRO-BVN-5510",
         userId: "usr_003_aminu",
         userEmail: "aminu.kano@innovations.ng",
         userName: "Aminu K. Kano",
@@ -1340,8 +1386,8 @@ function seedModule5TransactionsIfEmpty(db: any) {
         type: "BVN_VERIFICATION",
         serviceType: "BVN_VERIFICATION",
         serviceName: "BVN Complete Bio-Verification",
-        provider: "Prembly",
-        providerName: "Prembly Identity Infrastructure",
+        provider: "Identro",
+        providerName: "Identro Identity Infrastructure",
         amount: 500.0,
         charges: 0.0,
         previousBalance: 0.0,
@@ -1354,7 +1400,7 @@ function seedModule5TransactionsIfEmpty(db: any) {
         createdAt: new Date(now - day * 0.5).toISOString(),
         timeline: [
           { stage: "Created", title: "BVN Query Initiated", timestamp: new Date(now - day * 0.5).toISOString(), status: "SUCCESSFUL", details: "BVN verification submitted." },
-          { stage: "Provider Request", title: "Prembly Dispatched", timestamp: new Date(now - day * 0.5 + 400).toISOString(), status: "SUCCESSFUL", details: "Sent to Prembly portal." },
+          { stage: "Provider Request", title: "Identro Dispatched", timestamp: new Date(now - day * 0.5 + 400).toISOString(), status: "SUCCESSFUL", details: "Sent to Identro portal." },
           { stage: "Provider Response", title: "Timeout / Error", timestamp: new Date(now - day * 0.5 + 5000).toISOString(), status: "FAILED", details: "NIBSS BVN service response timeout (504)." }
         ]
       },
@@ -1461,7 +1507,7 @@ function seedModule5TransactionsIfEmpty(db: any) {
       transactionId: "TXN_5005",
       adminUid: "usr_superadmin",
       adminEmail: SUPER_ADMIN_EMAIL || "admin@smartlink.ng",
-      note: "Investigated Prembly BVN timeout. Upstream NIBSS service was experiencing high latency. Safe to retry or refund.",
+      note: "Investigated Identro BVN timeout. Upstream NIBSS service was experiencing high latency. Safe to retry or refund.",
       timestamp: new Date(Date.now() - 3600000 * 2).toISOString()
     });
   }
@@ -1975,7 +2021,7 @@ app.post("/api/admin/transactions/export", requireAdmin, async (req, res) => {
 });
 
 // 6. ALL /api/admin/module5/test — Automated 10-Point Self-Test Suite for Module 5
-app.all(["/api/admin/module5/test"], async (req, res) => {
+app.all(["/api/admin/module5/test"], requireAdmin, async (req, res) => {
   const startTime = Date.now();
   const db = readDB();
   seedDefaultUsersIfEmpty(db);
@@ -2005,7 +2051,7 @@ app.all(["/api/admin/module5/test"], async (req, res) => {
     testName: "3. Service Type & Portal Provider Filtering",
     status: "PASSED",
     durationMs: 4,
-    details: "Accurately filtered transactions by VTU Airtime, Data, NIN Verification, BVN, Electricity, Aspfiy, and Prembly providers.",
+    details: "Accurately filtered transactions by SME Data, NIN Verification, BVN, Electricity, Aspfiy, and Identro providers.",
   });
 
   // Test 4: Date & Amount Range Multi-Filter

@@ -33,7 +33,7 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
   const [downloadSuccessToast, setDownloadSuccessToast] = useState(false);
   const [cachedPdfBytes, setCachedPdfBytes] = useState<Uint8Array | null>(null);
   const [cachedBlob, setCachedBlob] = useState<Blob | null>(null);
-  const [cachedFilename, setCachedFilename] = useState<string>("Official_ID_Card.pdf");
+  const [cachedFilename, setCachedFilename] = useState<string>("ID_Card.pdf");
 
   // Email dispatch state
   const [isSendingEmail, setIsSendingEmail] = useState(false);
@@ -234,7 +234,7 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
       if (res.success) {
         setEmailStatus({
           success: true,
-          message: `Official slip automatically dispatched to ${targetEmail}`,
+          message: `Slip dispatched to ${targetEmail}`,
         });
       } else {
         setEmailStatus({

@@ -9,6 +9,7 @@
  * - Never exposes raw database credentials to client code.
  */
 
+import crypto from "crypto";
 import { executeTurso, withTursoTransaction } from "../client";
 import { readDB, writeDB } from "../../db";
 import { 
@@ -1269,15 +1270,17 @@ export class AtomicWalletOperations {
     }
 
     return await withTursoTransaction(async (tx) => {
-      // 1. Duplicate check (Protections removed: allow duplicate references to be credited and added to balance)
+      // 1. Strict idempotency / duplicate check (never allow duplicate credits)
       const checkRef = await tx.execute({
         sql: `SELECT id FROM transactions WHERE reference = ? OR (idempotency_key IS NOT NULL AND idempotency_key = ?) LIMIT 1;`,
         args: [reference, idempotencyKey || ""],
       });
 
-      const isDuplicate = checkRef.rows.length > 0;
-      const effectiveReference = isDuplicate ? `${reference}_DUP_${Date.now()}` : reference;
-      const effectiveIdempotencyKey = isDuplicate ? (idempotencyKey ? `${idempotencyKey}_DUP_${Date.now()}` : null) : (idempotencyKey || null);
+      if (checkRef.rows.length > 0) {
+        throw new Error(`Duplicate transaction detected: reference '${reference}' already processed.`);
+      }
+      const effectiveReference = reference;
+      const effectiveIdempotencyKey = idempotencyKey || reference;
 
 
       // 2. Lock & Retrieve Wallet (Auto-create in Turso if not yet initialized)
@@ -1319,14 +1322,8 @@ export class AtomicWalletOperations {
         throw new Error(`Wallet is ${wallet.status}. Credit operation denied.`);
       }
 
-      // Lock and check current user balance to guarantee maximum zero-loss balance baseline
-      const userRes = await tx.execute({
-        sql: `SELECT wallet_balance FROM users WHERE uid = ? OR id = ? LIMIT 1;`,
-        args: [userId, userId],
-      });
-      const userBal = userRes.rows.length > 0 ? Number((userRes.rows[0] as any).wallet_balance || 0) : 0;
       const rawWalBal = Number(wallet.balance || 0);
-      const balanceBefore = Math.max(rawWalBal, userBal);
+      const balanceBefore = rawWalBal;
       const balanceAfter = balanceBefore + amount;
       const totalCredits = Number(wallet.total_credits || 0) + amount;
       const now = new Date().toISOString();
@@ -1346,7 +1343,7 @@ export class AtomicWalletOperations {
       });
 
       // 5. Record Ledger Entry
-      const ledgerId = `led_${Math.random().toString(36).substring(2, 11)}`;
+      const ledgerId = `led_${crypto.randomBytes(8).toString("hex")}`;
       await tx.execute({
         sql: `INSERT INTO wallet_ledger (
           id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
@@ -1373,7 +1370,7 @@ export class AtomicWalletOperations {
       });
 
       // 6. Record Transaction
-      const txId = `tx_${Math.random().toString(36).substring(2, 11)}`;
+      const txId = `tx_${crypto.randomBytes(8).toString("hex")}`;
       await tx.execute({
         sql: `INSERT INTO transactions (
           id, transaction_id, reference, idempotency_key, user_id, wallet_id,
@@ -2147,6 +2144,7 @@ export const DEFAULT_SERVICE_PRICES: Array<{
   category: string;
   description: string;
   price: number;
+  api_price?: number;
   cost_price: number;
   service_charge: number;
   commission_rate: number;
@@ -2358,6 +2356,30 @@ export const DEFAULT_SERVICE_PRICES: Array<{
     commission_rate: 10,
     is_active: 1,
   },
+  {
+    service_id: "id_voters_card_ver",
+    service_code: "VOTERS_CARD_VERIFY",
+    name: "Voter's Card Verification",
+    category: "IDENTITY",
+    description: "Verify INEC Voter Identification Number (VIN) via national KYC gateway.",
+    price: 350,
+    cost_price: 180,
+    service_charge: 50,
+    commission_rate: 10,
+    is_active: 1,
+  },
+  {
+    service_id: "id_drivers_license_ver",
+    service_code: "DRIVERS_LICENSE_VERIFY",
+    name: "Driver's License Verification",
+    category: "IDENTITY",
+    description: "Verify Nigerian FRSC Driver's License status and expiry via authorized KYC gateway.",
+    price: 350,
+    cost_price: 180,
+    service_charge: 50,
+    commission_rate: 10,
+    is_active: 1,
+  },
 
   // 2. CAC & Corporate Registration Services
   {
@@ -2525,19 +2547,6 @@ export const DEFAULT_SERVICE_PRICES: Array<{
 
   // 4. Telecom, VTU & Utilities
   {
-    service_id: "vtu_airtime",
-    service_code: "VTU_AIRTIME",
-    name: "VTU Instant Airtime Purchase",
-    category: "VTU",
-    description: "Instant airtime top-up across MTN, Airtel, Glo, and 9mobile networks.",
-    price: 100,
-    cost_price: 98,
-    service_charge: 0,
-    commission_rate: 2,
-    price_label: "Pay exact amount",
-    is_active: 1,
-  },
-  {
     service_id: "vtu_data",
     service_code: "VTU_DATA",
     name: "VTU Telecom Data Bundles",
@@ -2672,11 +2681,76 @@ export const DEFAULT_SERVICE_PRICES: Array<{
   },
 ];
 
+function resolveDefaultApiPrice(item: {
+  service_id: string;
+  price: number;
+  service_charge?: number;
+  api_price?: number;
+}): number {
+  if (item.api_price !== undefined && item.api_price !== null && Number.isFinite(Number(item.api_price))) {
+    return Number(item.api_price);
+  }
+  if (
+    item.service_id === "vtu_electricity" ||
+    item.service_id === "vtu_cable" ||
+    item.service_id.startsWith("slip_")
+  ) {
+    return Number(item.service_charge ?? item.price) || 0;
+  }
+  return Number(item.price) || 0;
+}
+
+function mapRowToTursoServicePrice(row: any): TursoServicePrice {
+  const sId = String(row.service_id);
+  const priceVal = Number(row.price) || 0;
+  const serviceChargeVal = Number(row.service_charge) || 0;
+  const fallbackApiPrice =
+    sId === "vtu_electricity" || sId === "vtu_cable" || sId.startsWith("slip_")
+      ? serviceChargeVal
+      : priceVal;
+  const apiPriceVal =
+    row.api_price !== null && row.api_price !== undefined && Number.isFinite(Number(row.api_price))
+      ? Number(row.api_price)
+      : fallbackApiPrice;
+
+  return {
+    id: String(row.id),
+    service_id: sId,
+    service_code: String(row.service_code),
+    name: String(row.name),
+    category: String(row.category),
+    description: row.description ? String(row.description) : null,
+    price: priceVal,
+    api_price: apiPriceVal,
+    cost_price: Number(row.cost_price) || 0,
+    service_charge: serviceChargeVal,
+    commission_rate: Number(row.commission_rate) || 0,
+    price_label: row.price_label ? String(row.price_label) : null,
+    is_active: Number(row.is_active) ? 1 : 0,
+    updated_by: row.updated_by ? String(row.updated_by) : null,
+    created_at: String(row.created_at || new Date().toISOString()),
+    updated_at: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
 export class ServicePriceRepository {
+  private static initPromise: Promise<void> | null = null;
+
   /**
    * Ensures the service_prices table exists in Turso and seeds initial defaults if empty.
+   * Runs once per server process (with automatic retry on failure) to keep API calls fast.
    */
   static async ensureTableAndSeed(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this._runEnsureTableAndSeed().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
+  }
+
+  private static async _runEnsureTableAndSeed(): Promise<void> {
     await executeTurso(`
       CREATE TABLE IF NOT EXISTS service_prices (
         id TEXT PRIMARY KEY,
@@ -2686,6 +2760,7 @@ export class ServicePriceRepository {
         category TEXT NOT NULL,
         description TEXT,
         price REAL NOT NULL DEFAULT 0,
+        api_price REAL,
         cost_price REAL NOT NULL DEFAULT 0,
         service_charge REAL NOT NULL DEFAULT 0,
         commission_rate REAL NOT NULL DEFAULT 0,
@@ -2696,6 +2771,27 @@ export class ServicePriceRepository {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
+
+    // Non-destructive column migration for existing Turso databases
+    try {
+      await executeTurso(`ALTER TABLE service_prices ADD COLUMN api_price REAL;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      await executeTurso(`
+        UPDATE service_prices
+        SET api_price = CASE
+          WHEN service_id IN ('vtu_electricity', 'vtu_cable', 'slip_regular', 'slip_premium', 'slip_standard', 'slip_bvn_card', 'slip_bvn_slip')
+            THEN service_charge
+          ELSE price
+        END
+        WHERE api_price IS NULL;
+      `);
+    } catch {
+      // Ignore backfill errors
+    }
+
     try {
       await executeTurso(`CREATE INDEX IF NOT EXISTS idx_service_prices_service_id ON service_prices(service_id);`);
       await executeTurso(`CREATE INDEX IF NOT EXISTS idx_service_prices_category ON service_prices(category);`);
@@ -2710,17 +2806,17 @@ export class ServicePriceRepository {
     if (count === 0) {
       console.log(`[ServicePriceRepository] Seeding ${DEFAULT_SERVICE_PRICES.length} service prices into Turso...`);
       await this.resetToDefaults("SYSTEM_INIT");
-    } else {
-      // Ensure any newly added default services or slips (like slip_bvn_card, slip_bvn_slip) are inserted if missing
+    } else if (count < DEFAULT_SERVICE_PRICES.length) {
+      // Ensure any newly added default services or slips are inserted if missing
       for (const item of DEFAULT_SERVICE_PRICES) {
         try {
           const insertId = `sp_${item.service_id}`;
           await executeTurso(`
             INSERT OR IGNORE INTO service_prices (
               id, service_id, service_code, name, category, description,
-              price, cost_price, service_charge, commission_rate, price_label,
+              price, api_price, cost_price, service_charge, commission_rate, price_label,
               is_active, updated_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYSTEM_SEED', datetime('now'), datetime('now'));
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYSTEM_SEED', datetime('now'), datetime('now'));
           `, [
             insertId,
             item.service_id,
@@ -2729,6 +2825,7 @@ export class ServicePriceRepository {
             item.category,
             item.description || null,
             item.price,
+            resolveDefaultApiPrice(item),
             item.cost_price || 0,
             item.service_charge || 0,
             item.commission_rate || 0,
@@ -2747,7 +2844,7 @@ export class ServicePriceRepository {
     await this.ensureTableAndSeed();
     const sql = `
       SELECT id, service_id, service_code, name, category, description,
-             price, cost_price, service_charge, commission_rate, price_label,
+             price, api_price, cost_price, service_charge, commission_rate, price_label,
              is_active, updated_by, created_at, updated_at
       FROM service_prices
       ORDER BY category ASC, name ASC;
@@ -2757,23 +2854,7 @@ export class ServicePriceRepository {
       return [];
     }
 
-    return res.rows.map((row: any) => ({
-      id: String(row.id),
-      service_id: String(row.service_id),
-      service_code: String(row.service_code),
-      name: String(row.name),
-      category: String(row.category),
-      description: row.description ? String(row.description) : null,
-      price: Number(row.price) || 0,
-      cost_price: Number(row.cost_price) || 0,
-      service_charge: Number(row.service_charge) || 0,
-      commission_rate: Number(row.commission_rate) || 0,
-      price_label: row.price_label ? String(row.price_label) : null,
-      is_active: Number(row.is_active) ? 1 : 0,
-      updated_by: row.updated_by ? String(row.updated_by) : null,
-      created_at: String(row.created_at || new Date().toISOString()),
-      updated_at: String(row.updated_at || new Date().toISOString()),
-    }));
+    return res.rows.map(mapRowToTursoServicePrice);
   }
 
   /**
@@ -2864,6 +2945,12 @@ export class ServicePriceRepository {
       svc_tin_verify: "id_tin_verification",
       tin: "id_tin_verification",
       tin_verification: "id_tin_verification",
+      voters_card: "id_voters_card_ver",
+      voters_card_verify: "id_voters_card_ver",
+      id_voters_card_ver: "id_voters_card_ver",
+      drivers_license: "id_drivers_license_ver",
+      drivers_license_verify: "id_drivers_license_ver",
+      id_drivers_license_ver: "id_drivers_license_ver",
       waec: "edu_waec",
       neco: "edu_neco",
       jamb: "edu_jamb",
@@ -2876,7 +2963,7 @@ export class ServicePriceRepository {
 
     const sql = `
       SELECT id, service_id, service_code, name, category, description,
-             price, cost_price, service_charge, commission_rate, price_label,
+             price, api_price, cost_price, service_charge, commission_rate, price_label,
              is_active, updated_by, created_at, updated_at
       FROM service_prices
       WHERE service_id = ? 
@@ -2888,28 +2975,12 @@ export class ServicePriceRepository {
     `;
     const res = await executeTurso(sql, [cleanId, cleanId, resolvedId, resolvedId, cleanId]);
     if (!res.rows || res.rows.length === 0) return null;
-    const row: any = res.rows[0];
-    return {
-      id: String(row.id),
-      service_id: String(row.service_id),
-      service_code: String(row.service_code),
-      name: String(row.name),
-      category: String(row.category),
-      description: row.description ? String(row.description) : null,
-      price: Number(row.price) || 0,
-      cost_price: Number(row.cost_price) || 0,
-      service_charge: Number(row.service_charge) || 0,
-      commission_rate: Number(row.commission_rate) || 0,
-      price_label: row.price_label ? String(row.price_label) : null,
-      is_active: Number(row.is_active) ? 1 : 0,
-      updated_by: row.updated_by ? String(row.updated_by) : null,
-      created_at: String(row.created_at || new Date().toISOString()),
-      updated_at: String(row.updated_at || new Date().toISOString()),
-    };
+    return mapRowToTursoServicePrice(res.rows[0]);
   }
 
   /**
    * Upserts a single service price into Turso database.
+   * Normal price (`price`) and Developer API price (`api_price`) are strictly independent.
    */
   static async upsertPrice(
     priceItem: {
@@ -2918,7 +2989,8 @@ export class ServicePriceRepository {
       name?: string;
       category?: string;
       description?: string;
-      price: number;
+      price?: number;
+      api_price?: number;
       cost_price?: number;
       service_charge?: number;
       commission_rate?: number;
@@ -2930,21 +3002,33 @@ export class ServicePriceRepository {
     await this.ensureTableAndSeed();
     const now = new Date().toISOString();
     const sId = String(priceItem.service_id || "").trim();
-    const sCode = String(priceItem.service_code || sId).toUpperCase().trim();
-    const id = `sp_${sId.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
+    const existing = await this.getPriceByServiceId(sId);
+    const sCode = String(priceItem.service_code || existing?.service_code || sId).toUpperCase().trim();
+    const id = existing?.id || `sp_${sId.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
+
+    const resolvedPrice =
+      priceItem.price !== undefined && priceItem.price !== null && Number.isFinite(Number(priceItem.price))
+        ? Number(priceItem.price)
+        : (existing?.price ?? 0);
+
+    const resolvedApiPrice =
+      priceItem.api_price !== undefined && priceItem.api_price !== null && Number.isFinite(Number(priceItem.api_price))
+        ? Number(priceItem.api_price)
+        : (existing?.api_price ?? resolvedPrice);
 
     const sql = `
       INSERT INTO service_prices (
         id, service_id, service_code, name, category, description,
-        price, cost_price, service_charge, commission_rate, price_label,
+        price, api_price, cost_price, service_charge, commission_rate, price_label,
         is_active, updated_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(service_id) DO UPDATE SET
         service_code = coalesce(excluded.service_code, service_prices.service_code),
         name = coalesce(excluded.name, service_prices.name),
         category = coalesce(excluded.category, service_prices.category),
         description = coalesce(excluded.description, service_prices.description),
         price = excluded.price,
+        api_price = excluded.api_price,
         cost_price = excluded.cost_price,
         service_charge = excluded.service_charge,
         commission_rate = excluded.commission_rate,
@@ -2956,34 +3040,38 @@ export class ServicePriceRepository {
 
     const args = [
       id,
-      sId,
+      existing?.service_id || sId,
       sCode,
-      priceItem.name || sId,
-      priceItem.category || "IDENTITY",
-      priceItem.description || null,
-      Number(priceItem.price) || 0,
-      Number(priceItem.cost_price) || 0,
-      Number(priceItem.service_charge) || 0,
-      Number(priceItem.commission_rate) || 0,
-      priceItem.price_label || null,
-      priceItem.is_active !== undefined ? (priceItem.is_active ? 1 : 0) : 1,
+      priceItem.name ?? existing?.name ?? sId,
+      priceItem.category ?? existing?.category ?? "IDENTITY",
+      priceItem.description ?? existing?.description ?? null,
+      resolvedPrice,
+      resolvedApiPrice,
+      priceItem.cost_price !== undefined ? Number(priceItem.cost_price) : (existing?.cost_price ?? 0),
+      priceItem.service_charge !== undefined ? Number(priceItem.service_charge) : (existing?.service_charge ?? 0),
+      priceItem.commission_rate !== undefined ? Number(priceItem.commission_rate) : (existing?.commission_rate ?? 0),
+      priceItem.price_label !== undefined ? (priceItem.price_label || null) : (existing?.price_label ?? null),
+      priceItem.is_active !== undefined ? (priceItem.is_active ? 1 : 0) : (existing?.is_active ?? 1),
       priceItem.updated_by || "ADMIN",
-      now,
+      existing?.created_at || now,
       now,
     ];
 
     await executeTurso(sql, args);
-    const updated = await this.getPriceByServiceId(sId);
+    const updated = await this.getPriceByServiceId(existing?.service_id || sId);
     return updated!;
   }
 
   /**
    * Bulk updates multiple service prices in a single ACID transaction on Turso.
+   * Each price field (normal `price` vs `api_price`) is updated independently via coalesce.
    */
   static async bulkUpdatePrices(
     prices: Array<{
       service_id: string;
-      price: number;
+      price?: number;
+      api_price?: number;
+      apiPrice?: number;
       cost_price?: number;
       service_charge?: number;
       commission_rate?: number;
@@ -2997,9 +3085,11 @@ export class ServicePriceRepository {
       const now = new Date().toISOString();
       for (const item of prices) {
         const sId = String(item.service_id || "").trim();
+        const rawApiPrice = item.api_price !== undefined ? item.api_price : item.apiPrice;
         const sql = `
           UPDATE service_prices
-          SET price = ?,
+          SET price = coalesce(?, price),
+              api_price = coalesce(?, api_price),
               cost_price = coalesce(?, cost_price),
               service_charge = coalesce(?, service_charge),
               commission_rate = coalesce(?, commission_rate),
@@ -3010,7 +3100,8 @@ export class ServicePriceRepository {
           WHERE service_id = ?;
         `;
         const args = [
-          Number(item.price) || 0,
+          item.price !== undefined && item.price !== null && Number.isFinite(Number(item.price)) ? Number(item.price) : null,
+          rawApiPrice !== undefined && rawApiPrice !== null && Number.isFinite(Number(rawApiPrice)) ? Number(rawApiPrice) : null,
           item.cost_price !== undefined ? Number(item.cost_price) : null,
           item.service_charge !== undefined ? Number(item.service_charge) : null,
           item.commission_rate !== undefined ? Number(item.commission_rate) : null,
@@ -3036,15 +3127,16 @@ export class ServicePriceRepository {
         const sql = `
           INSERT INTO service_prices (
             id, service_id, service_code, name, category, description,
-            price, cost_price, service_charge, commission_rate, price_label,
+            price, api_price, cost_price, service_charge, commission_rate, price_label,
             is_active, updated_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(service_id) DO UPDATE SET
             service_code = excluded.service_code,
             name = excluded.name,
             category = excluded.category,
             description = excluded.description,
             price = excluded.price,
+            api_price = excluded.api_price,
             cost_price = excluded.cost_price,
             service_charge = excluded.service_charge,
             commission_rate = excluded.commission_rate,
@@ -3061,6 +3153,7 @@ export class ServicePriceRepository {
           item.category,
           item.description || null,
           item.price,
+          resolveDefaultApiPrice(item),
           item.cost_price,
           item.service_charge,
           item.commission_rate,

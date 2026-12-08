@@ -10,6 +10,7 @@ import {
   AdminActivityLogDocument,
   NotificationSettingsDocument
 } from "../types/database";
+import { getAuthHeaders } from "./providerService";
 
 export interface DispatchNotificationParams {
   userId: string;
@@ -64,9 +65,10 @@ export const NotificationEngine = {
     error?: string;
   }> {
     try {
+      const headers = await getAuthHeaders(params.userId);
       const res = await fetch("/api/notifications/dispatch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(params)
       });
 
@@ -114,7 +116,8 @@ export const NotificationEngine = {
       if (params.page) qp.append("page", params.page.toString());
       if (params.pageSize) qp.append("pageSize", params.pageSize.toString());
 
-      const res = await fetch(`/api/notifications?${qp.toString()}`);
+      const headers = await getAuthHeaders(params.userId);
+      const res = await fetch(`/api/notifications?${qp.toString()}`, { headers });
       if (!res.ok) throw new Error("Failed to fetch notifications");
       return await res.json();
     } catch (err) {
@@ -128,9 +131,10 @@ export const NotificationEngine = {
    */
   async markAsRead(notificationId: string, userId: string): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders(userId);
       const res = await fetch(`/api/notifications/${notificationId}/read`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ userId })
       });
       return res.ok;
@@ -145,9 +149,10 @@ export const NotificationEngine = {
    */
   async markAllAsRead(userId: string): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders(userId);
       const res = await fetch("/api/notifications/read-all", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ userId })
       });
       return res.ok;
@@ -162,9 +167,10 @@ export const NotificationEngine = {
    */
   async deleteNotification(notificationId: string, userId: string): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders(userId);
       const res = await fetch(`/api/notifications/${notificationId}`, {
         method: "DELETE",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ userId })
       });
       return res.ok;
@@ -179,7 +185,8 @@ export const NotificationEngine = {
    */
   async getSettings(userId: string): Promise<NotificationSettingsDocument> {
     try {
-      const res = await fetch(`/api/notifications/settings/${userId}`);
+      const headers = await getAuthHeaders(userId);
+      const res = await fetch(`/api/notifications/settings/${userId}`, { headers });
       if (!res.ok) throw new Error("Settings not found");
       const data = await res.json();
       return data.settings;
@@ -208,9 +215,10 @@ export const NotificationEngine = {
     settings: Partial<NotificationSettingsDocument>
   ): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders(userId);
       const res = await fetch(`/api/notifications/settings/${userId}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(settings)
       });
       return res.ok;
@@ -239,7 +247,8 @@ export const NotificationEngine = {
       if (params.page) qp.append("page", params.page.toString());
       if (params.pageSize) qp.append("pageSize", params.pageSize.toString());
 
-      const res = await fetch(`/api/activity-logs?${qp.toString()}`);
+      const headers = await getAuthHeaders(params.userId);
+      const res = await fetch(`/api/activity-logs?${qp.toString()}`, { headers });
       if (!res.ok) throw new Error("Failed to fetch activity logs");
       return await res.json();
     } catch (err) {
@@ -256,7 +265,8 @@ export const NotificationEngine = {
     total: number;
   }> {
     try {
-      const res = await fetch(`/api/admin/activity-logs?adminUid=${adminUid}&page=${page}&pageSize=${pageSize}`);
+      const headers = await getAuthHeaders(adminUid);
+      const res = await fetch(`/api/admin/activity-logs?adminUid=${adminUid}&page=${page}&pageSize=${pageSize}`, { headers });
       if (!res.ok) throw new Error("Failed to fetch admin activity logs");
       return await res.json();
     } catch (err) {
@@ -277,7 +287,8 @@ export const NotificationEngine = {
     activityLogs: any[];
   }> {
     try {
-      const res = await fetch(`/api/user-history/${userId}`);
+      const headers = await getAuthHeaders(userId);
+      const res = await fetch(`/api/user-history/${userId}`, { headers });
       if (!res.ok) throw new Error("Failed to fetch user history");
       return await res.json();
     } catch (err) {

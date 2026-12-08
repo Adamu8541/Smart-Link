@@ -5,9 +5,10 @@ import fs from "fs";
 import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { readDB, writeDB, initializeDB, DB_DIR, DB_FILE, UPLOADS_DIR, SUPER_ADMIN_EMAIL, SUPER_ADMIN_PASSWORD, hashPassword, verifyPassword, safeCompareHash, generateSalt, isMaskedValue } from "../db";
-import { verifyUserOrAdminSession } from "../middleware/auth";
+import { verifyUserOrAdminSession, requireAdmin } from "../middleware/auth";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
 import { getAI } from "../services/ai";
+import { secureRandomId } from "../services/securityUtils";
 import {
   DEFAULT_SERVICES_CATALOG,
   seedDefaultServicesCatalogIfEmpty,
@@ -52,6 +53,14 @@ app.post("/api/services/vtu", async (req, res) => {
   }
   const effectiveUserId = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
 
+  const reqTypeUpper = String(type || "").toUpperCase().trim();
+  if (reqTypeUpper.includes("AIRTIME")) {
+    return res.status(400).json({
+      error: "Airtime purchase service has been discontinued.",
+      errorCode: "SERVICE_REMOVED",
+    });
+  }
+
   // Strict Aspfiy isolation guard: run original untouched Aspfiy telecom execution code blocks
   const isAspfiy =
     req.body.provider === "Aspfiy" ||
@@ -61,74 +70,90 @@ app.post("/api/services/vtu", async (req, res) => {
     (typeof req.body.providerName === "string" && req.body.providerName.toLowerCase().includes("aspfiy"));
 
   if (isAspfiy) {
-    const amt = parseFloat(amount);
-    if (isNaN(amt) || amt <= 0) return res.status(400).json({ error: "Invalid amount" });
+    // Enforce server-side pricing for DATA bundles
+    const pricing = await resolveVtuPlanAndPricing(db, { type: "DATA", provider, extra, amount });
+    const amt = pricing.finalCustomerPrice;
 
-    // Pre-execution solvency check
-    const userWallet = await walletsStore.getWalletByUserId(effectiveUserId);
-    const currentBalance = userWallet ? Number(userWallet.balance) || 0 : 0;
-    if (currentBalance < amt) {
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return res.status(400).json({ error: "Invalid data plan or amount." });
+    }
+
+    const reference = secureRandomId("SML-VTU-", 8);
+    const txType = "VTU_DATA";
+    const desc = `${provider} Data Bundle (${pricing.planName || extra}) sent to ${phoneNumber}`;
+
+    // 1. Atomic pre-debit BEFORE calling upstream provider (eliminates parallel double-spend race)
+    let debitRes;
+    try {
+      debitRes = await ServerWalletEngine.debitWallet(db, {
+        userId: effectiveUserId,
+        amount: amt,
+        serviceName: `${provider} Data Bundle`,
+        provider,
+        description: desc,
+        reference,
+        recipientDetails: `${provider} | ${phoneNumber}`,
+        type: txType,
+        providerReference: `PENDING_${reference}`,
+      });
+    } catch (err: any) {
       return res.status(400).json({
-        error: `Insufficient wallet balance. Amount required: ₦${amt.toFixed(2)}, Available balance: ₦${currentBalance.toFixed(2)}.`,
+        error: err.message || "Insufficient wallet balance for data bundle service.",
         errorCode: "INSUFFICIENT_BALANCE",
-        requiredAmount: amt,
-        currentBalance,
       });
     }
 
-    const reference = "SML-VTU-" + Math.floor(100000 + Math.random() * 900000);
-    const txType = type === "AIRTIME" ? "VTU_AIRTIME" : "VTU_DATA";
-    const desc = `${provider} ${type === "AIRTIME" ? "Airtime Top-up" : "Data Bundle (" + extra + ")"} sent to ${phoneNumber}`;
-
-    // Execute real provider call
+    // 2. Execute real provider call
     const providerResult = await ProviderExecutor.executeProviderCall(db, {
-      category: type === "AIRTIME" ? "AIRTIME" : "DATA",
+      category: "DATA",
       providerName: provider,
       userId: effectiveUserId,
       customerId: phoneNumber,
       phoneNumber,
-      amount: amt,
+      amount: pricing.baseCost,
       smartlinkReference: reference,
       extraData: {
-        planId: extra,
+        planId: pricing.providerPlanId || extra,
         network: provider,
-        type: type,
+        type: "DATA",
       },
     });
 
     if (!providerResult.success) {
+      try {
+        await ServerWalletEngine.creditWallet(db, {
+          userId: effectiveUserId,
+          amount: amt,
+          serviceName: "Data Refund",
+          provider: "SmartLink Telecom Network",
+          description: `Automatic refund for failed data purchase to ${phoneNumber}`,
+          reference: `REF-${reference}`,
+          type: "WALLET_REFUND",
+        });
+        writeDB(db);
+      } catch (refundErr) {
+        console.error("[VTU Aspfiy] Error issuing refund for failed provider call:", refundErr);
+      }
+
       AuditLogRepository.recordLog({
         user_id: effectiveUserId,
         action: "SERVICE_EXECUTION",
         resource_type: "VTU_EXECUTION",
         resource_id: reference,
         status: "FAILURE",
-        details: `${provider} ${type} purchase failed for ${phoneNumber}: ${providerResult.error || "Provider error"}`,
+        details: `${provider} DATA purchase failed for ${phoneNumber}: ${providerResult.error || "Provider error"}`,
         ip_address: (req.headers["x-forwarded-for"] as string) || req.ip || "127.0.0.1",
         user_agent: (req.headers["user-agent"] as string) || "Browser",
       }).catch(() => {});
 
       return res.status(422).json({
-        error: sanitizeErrorMessage(providerResult.error) || `The network could not complete this ${type === "AIRTIME" ? "airtime" : "data"} purchase at this time. Please try again shortly.`,
+        error: sanitizeErrorMessage(providerResult.error) || "The network could not complete this data purchase at this time. Your wallet has been refunded.",
         errorCode: "NETWORK_FAILED",
+        refunded: true,
       });
     }
 
     try {
-      const debitRes = await ServerWalletEngine.debitWallet(db, {
-        userId: effectiveUserId,
-        amount: amt,
-        serviceName: `${provider} ${type === "AIRTIME" ? "Airtime" : "Data Bundle"}`,
-        provider,
-        description: desc,
-        reference,
-        recipientDetails: `${provider} | ${phoneNumber}`,
-        type: txType,
-        providerReference: providerResult.providerReference || providerResult.transactionId,
-        rawResponse: providerResult.rawResponse,
-      });
-
-      // ENFORCED TURSO SQL & db.json SYNC: Record successful VTU execution in Turso & db.json
       AuditLogRepository.recordLog({
         user_id: effectiveUserId,
         action: "SERVICE_EXECUTION",
@@ -140,7 +165,7 @@ app.post("/api/services/vtu", async (req, res) => {
         user_agent: (req.headers["user-agent"] as string) || "Browser",
       }).catch(() => {});
 
-      const user = await usersStore.getUserById(userId);
+      const user = await usersStore.getUserById(effectiveUserId);
       if (user && user.referredBy) {
         const referrer = await usersStore.getUserById(user.referredBy);
         if (referrer) {
@@ -165,12 +190,12 @@ app.post("/api/services/vtu", async (req, res) => {
         rawResponse: providerResult.rawResponse,
       });
     } catch (err: any) {
-      return res.status(400).json({ error: err.message || "VTU service payment failed" });
+      return res.status(400).json({ error: err.message || "VTU service completion error" });
     }
   }
 
   // --- SECONDARY / FALLBACK NON-ASPFIY VTU EXECUTION ENGINE WITH SECURE SERVER-SIDE MARKUP ---
-  if (!userId) {
+  if (!effectiveUserId) {
     return res.status(401).json({ error: "User authentication required.", errorCode: "AUTH_ERROR" });
   }
 
@@ -179,10 +204,10 @@ app.post("/api/services/vtu", async (req, res) => {
   }
 
   const secondaryProvider = provider || "Telecom Portal";
-  const reference = "SML-VTU-" + Math.floor(100000 + Math.random() * 900000);
-  const txType = type === "AIRTIME" ? "VTU_AIRTIME" : "VTU_DATA";
+  const reference = secureRandomId("SML-VTU-", 8);
+  const txType = "VTU_DATA";
 
-  // Calculate wholesale baseline cost and administrative markup fee on server side (ignoring req.body.amount)
+  // Calculate wholesale baseline cost and administrative markup fee on server side
   const {
     baseCost,
     markupFee,
@@ -191,29 +216,21 @@ app.post("/api/services/vtu", async (req, res) => {
     providerPlanId,
     planName,
     network,
-  } = await resolveVtuPlanAndPricing(db, { type, provider, extra, amount });
+  } = await resolveVtuPlanAndPricing(db, { type: "DATA", provider, extra, amount });
 
-  const desc = `${secondaryProvider} ${type === "AIRTIME" ? "Airtime Top-up" : "Data Bundle (" + planName + ")"} to ${phoneNumber}`;
-
-  // 1. Check if user's available wallet balance can cover the finalCustomerPrice (baseCost + markupFee)
-  const userWallet = await ServerWalletEngine.getOrCreateWallet(db, userId);
-  const currentBalance = userWallet ? Number(userWallet.balance) || 0 : 0;
-  if (currentBalance < finalCustomerPrice) {
-    return res.status(400).json({
-      error: `Insufficient wallet balance. Total required: ₦${finalCustomerPrice.toFixed(2)} (Base: ₦${baseCost.toFixed(2)} + Processing/Markup: ₦${markupFee.toFixed(2)}). Current balance: ₦${currentBalance.toFixed(2)}.`,
-      errorCode: "INSUFFICIENT_BALANCE",
-      requiredAmount: finalCustomerPrice,
-      currentBalance,
-    });
+  if (!Number.isFinite(finalCustomerPrice) || finalCustomerPrice <= 0) {
+    return res.status(400).json({ error: "Invalid VTU plan or amount.", errorCode: "INVALID_INPUT" });
   }
 
-  // 2. Atomically debit user's wallet the full marked-up retail price
+  const desc = `${secondaryProvider} Data Bundle (${planName}) to ${phoneNumber}`;
+
+  // 1. Atomically debit user's wallet BEFORE provider call
   let debitRes;
   try {
     debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId,
+      userId: effectiveUserId,
       amount: finalCustomerPrice,
-      serviceName: `${secondaryProvider} ${type === "AIRTIME" ? "Airtime" : "Data Bundle"}`,
+      serviceName: `${secondaryProvider} Data Bundle`,
       provider: secondaryProvider,
       description: `${desc} [Retail: ₦${finalCustomerPrice.toFixed(2)}]`,
       reference,
@@ -223,7 +240,7 @@ app.post("/api/services/vtu", async (req, res) => {
     });
   } catch (err: any) {
     return res.status(400).json({
-      error: err.message || "Failed to debit wallet for VTU service.",
+      error: err.message || "Failed to debit wallet for data bundle service.",
       errorCode: "WALLET_DEBIT_FAILED",
     });
   }
@@ -234,19 +251,19 @@ app.post("/api/services/vtu", async (req, res) => {
     providerResult = await retry(
       async (bail) => {
         const result = await ProviderExecutor.executeProviderCall(db, {
-          category: type === "AIRTIME" ? "AIRTIME" : "DATA",
+          category: "DATA",
           providerName: secondaryProvider,
-          userId,
+          userId: effectiveUserId,
           customerId: phoneNumber,
           phoneNumber,
           amount: baseCost,
           smartlinkReference: reference,
           extraData: {
-            planId: type === "AIRTIME" ? undefined : providerPlanId,
+            planId: providerPlanId,
             providerPlanId,
             wholesaleCost: baseCost,
             network: network || provider || secondaryProvider,
-            type: type,
+            type: "DATA",
           },
         });
 
@@ -276,11 +293,11 @@ app.post("/api/services/vtu", async (req, res) => {
     // Atomically refund wallet if fallback provider call fails
     try {
       await ServerWalletEngine.creditWallet(db, {
-        userId,
+        userId: effectiveUserId,
         amount: finalCustomerPrice,
-        serviceName: `${type === "AIRTIME" ? "Airtime" : "Data"} Refund`,
+        serviceName: "Data Refund",
         provider: "SmartLink Telecom Network",
-        description: `Automatic refund for failed ${type} purchase to ${phoneNumber}`,
+        description: `Automatic refund for failed data purchase to ${phoneNumber}`,
         reference: `REF-${reference}`,
         type: "WALLET_REFUND",
       });
@@ -302,7 +319,7 @@ app.post("/api/services/vtu", async (req, res) => {
     providerName: secondaryProvider,
     service: "TELECOM_VTU",
     transactionId: reference,
-    userId,
+    userId: effectiveUserId,
     phoneNumber,
     type: txType,
     planId: providerPlanId,
@@ -323,7 +340,7 @@ app.post("/api/services/vtu", async (req, res) => {
   db.providerLogs.unshift(providerLogEntry);
 
   // Process referral bonus if applicable
-  const user = await usersStore.getUserById(userId);
+  const user = await usersStore.getUserById(effectiveUserId);
   if (user && user.referredBy) {
     const referrer = await usersStore.getUserById(user.referredBy);
     if (referrer) {
@@ -371,95 +388,105 @@ app.post("/api/services/bill", async (req, res) => {
   const effectiveUserId = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
 
   const amt = parseFloat(amount);
-  if (isNaN(amt) || amt <= 0) return res.status(400).json({ error: "Invalid amount" });
+  if (!Number.isFinite(amt) || amt <= 0) return res.status(400).json({ error: "Invalid amount" });
 
-  // Pre-execution solvency check
-  const userWallet = await ServerWalletEngine.getOrCreateWallet(db, effectiveUserId);
-  const currentBalance = userWallet ? Number(userWallet.balance) || 0 : 0;
-  if (currentBalance < amt) {
-    return res.status(400).json({
-      error: `Insufficient wallet balance. Amount required: ₦${amt.toFixed(2)}, Available balance: ₦${currentBalance.toFixed(2)}.`,
-      errorCode: "INSUFFICIENT_BALANCE",
-      requiredAmount: amt,
-      currentBalance,
-    });
-  }
-
-  const reference = "SML-BILL-" + Math.floor(100000 + Math.random() * 900000);
+  const serviceFee = 50.0;
+  const reference = secureRandomId("SML-BILL-", 8);
   const txType = category === "ELECTRICITY" ? "UTILITY_ELECTRICITY" : "CABLE_TV";
   const desc = `${provider} Bill Payment ${plan ? "(" + plan + ")" : ""} for Meter/ID: ${customerId}`;
 
-  // Execute real provider call
-  const providerResult = await retry(
-    async (bail) => {
-      const result = await ProviderExecutor.executeProviderCall(db, {
-        category: "UTILITY_BILL",
-        providerName: provider,
-        userId: effectiveUserId,
-        customerId,
-        phoneNumber: customerId,
-        amount: amt,
-        smartlinkReference: reference,
-        extraData: { plan, category },
-      });
-
-      // If result.success is false and it's a client error (e.g., 400-499), bail.
-      if (!result.success && result.statusCode && result.statusCode >= 400 && result.statusCode < 500) {
-        bail(new Error(result.error || "Permanent provider failure"));
-      } else if (!result.success) {
-        throw new Error(result.error || "Provider call failed, retrying...");
-      }
-      return result;
-    },
-    {
-      retries: 3,
-      minTimeout: 1000,
-      onRetry: (err) => console.log(`Retry attempt for Bill: ${(err as Error).message}`),
-    }
-  );
-
-  if (!providerResult.success) {
-    return res.status(422).json({
-      error: providerResult.error || `${provider} bill payment provider did not confirm this transaction.`,
-      errorCode: "PROVIDER_FAILED",
-      rawResponse: providerResult.rawResponse,
-    });
-  }
-
+  // 1. Atomic debit BEFORE upstream provider call
+  let debitRes;
   try {
-    const debitRes = await ServerWalletEngine.debitWallet(db, {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
       userId: effectiveUserId,
-      amount: amt,
+      amount: amt + serviceFee,
       serviceName: `${provider} Bill Payment`,
       provider,
       description: desc,
       reference,
-      fee: 50.0,
+      fee: serviceFee,
       recipientDetails: `${provider} | ID: ${customerId}`,
       type: txType,
-      providerReference: providerResult.providerReference || providerResult.transactionId,
-      token: providerResult.token,
-      units: providerResult.units,
-      rawResponse: providerResult.rawResponse,
-    });
-
-    writeDB(db);
-    res.json({
-      balance: debitRes.wallet.currentBalance,
-      transaction: debitRes.transaction,
-      token: providerResult.token,
-      units: providerResult.units,
-      providerReference: providerResult.providerReference || providerResult.transactionId,
-      rawResponse: providerResult.rawResponse,
+      providerReference: `PENDING_${reference}`,
     });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || "Bill payment failed" });
+    return res.status(400).json({
+      error: err.message || "Insufficient wallet balance for bill payment.",
+      errorCode: "INSUFFICIENT_BALANCE",
+    });
   }
+
+  // 2. Execute real provider call
+  let providerResult: any;
+  try {
+    providerResult = await retry(
+      async (bail) => {
+        const result = await ProviderExecutor.executeProviderCall(db, {
+          category: "UTILITY_BILL",
+          providerName: provider,
+          userId: effectiveUserId,
+          customerId,
+          phoneNumber: customerId,
+          amount: amt,
+          smartlinkReference: reference,
+          extraData: { plan, category },
+        });
+
+        // If result.success is false and it's a client error (e.g., 400-499), bail.
+        if (!result.success && result.statusCode && result.statusCode >= 400 && result.statusCode < 500) {
+          bail(new Error(result.error || "Permanent provider failure"));
+        } else if (!result.success) {
+          throw new Error(result.error || "Provider call failed, retrying...");
+        }
+        return result;
+      },
+      {
+        retries: 3,
+        minTimeout: 1000,
+        onRetry: (err) => console.log(`Retry attempt for Bill: ${(err as Error).message}`),
+      }
+    );
+  } catch (retryErr: any) {
+    providerResult = { success: false, error: retryErr?.message || "Provider request failed" };
+  }
+
+  if (!providerResult?.success) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: amt + serviceFee,
+        serviceName: `${provider} Bill Payment Refund`,
+        provider,
+        description: `Automatic refund for failed ${provider} bill payment`,
+        reference: `REF-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[Bill Payment] Refund error:", refundErr);
+    }
+    return res.status(422).json({
+      error: sanitizeErrorMessage(providerResult?.error) || `${provider} bill payment provider did not confirm this transaction. Your wallet has been refunded.`,
+      errorCode: "PROVIDER_FAILED",
+      refunded: true,
+    });
+  }
+
+  writeDB(db);
+  res.json({
+    balance: debitRes.wallet.currentBalance,
+    transaction: debitRes.transaction,
+    token: providerResult.token,
+    units: providerResult.units,
+    providerReference: providerResult.providerReference || providerResult.transactionId,
+    rawResponse: providerResult.rawResponse,
+  });
 });
 
 // Education Cards & Tokens (WAEC scratch card, JAMB ePIN, NECO token, NABTEB)
 app.post("/api/services/education", async (req, res) => {
-  const { userId, cardType = "JAMB", quantity, amount, profileCode, phoneNumber } = req.body;
+  const { userId, cardType = "JAMB", quantity, profileCode, phoneNumber } = req.body;
   const db = readDB();
 
   const authCheck = await verifyUserOrAdminSession(req, userId, db);
@@ -471,24 +498,55 @@ app.post("/api/services/education", async (req, res) => {
   }
   const effectiveUserId = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
 
-  const qty = parseInt(quantity) || 1;
+  const qty = parseInt(String(quantity ?? 1), 10);
+  if (!Number.isInteger(qty) || qty < 1 || qty > 50) {
+    return res.status(400).json({ error: "Quantity must be an integer between 1 and 50." });
+  }
+
+  const normalizedExam = String(cardType).toUpperCase().trim();
   let unitPrice = 0;
   try {
-    const tursoPrice = await ServicePriceRepository.getPriceByServiceId(`edu_${String(cardType).toLowerCase()}`);
+    const tursoPrice = await ServicePriceRepository.getPriceByServiceId(`edu_${normalizedExam.toLowerCase()}`);
     if (tursoPrice && tursoPrice.is_active && tursoPrice.price > 0) {
       unitPrice = Number(tursoPrice.price);
     }
   } catch {}
   if (!unitPrice) {
-    unitPrice = parseFloat(amount) || (cardType === "JAMB" ? 4500 : cardType === "WAEC" ? 3500 : cardType === "NECO" ? 1500 : 1500);
+    const serverEduPrices: Record<string, number> = { JAMB: 4500, WAEC: 3500, NECO: 1500, NABTEB: 1500 };
+    unitPrice = serverEduPrices[normalizedExam] || 3500;
   }
   const totalCost = unitPrice * qty;
 
-  const reference = "SML-EDU-" + Math.floor(100000 + Math.random() * 900000);
-  const normalizedExam = String(cardType).toUpperCase().trim();
+  const reference = secureRandomId("SML-EDU-", 8);
+  const txType =
+    normalizedExam === "WAEC"
+      ? "WAEC_SCRATCH_CARD"
+      : normalizedExam === "JAMB"
+      ? "JAMB_EPIN"
+      : normalizedExam === "NABTEB"
+      ? "NABTEB_CARD"
+      : "NECO_TOKEN";
 
-  // Attempt real provider execution through registered provider adapters
+  // 1. Atomic debit BEFORE upstream provider call
+  let debitRes;
+  try {
+    debitRes = await ServerWalletEngine.debitWallet(db, {
+      userId: effectiveUserId,
+      amount: totalCost,
+      serviceName: `${normalizedExam} ${normalizedExam === "JAMB" ? "ePIN" : "Scratch Card"}`,
+      provider: "Exam Portal Engine",
+      description: `Purchase ${qty}x ${normalizedExam} Examination Tokens/PINs (Ref: ${reference})`,
+      reference,
+      type: txType,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message || "Insufficient wallet balance for education token purchase." });
+  }
+
+  // 2. Call real provider adapter
   let realPins: string[] = [];
+  let execSuccess = false;
+  let execError = "";
   try {
     const execRes = await ProviderExecutor.executeProviderCall(db, {
       category: "EDUCATION",
@@ -500,56 +558,51 @@ app.post("/api/services/education", async (req, res) => {
       extraData: { quantity: qty, examType: normalizedExam, profileCode },
       smartlinkReference: reference,
     });
-    if (execRes.pins && Array.isArray(execRes.pins) && execRes.pins.length > 0) {
+    if (execRes.success && execRes.pins && Array.isArray(execRes.pins) && execRes.pins.length > 0) {
+      execSuccess = true;
       realPins = execRes.pins.map((p: any) => typeof p === "string" ? p : `Serial: ${p.serial || p.serialNumber || "N/A"}, PIN: ${p.pin || p.token || p}`);
+    } else if (execRes.success && execRes.token) {
+      execSuccess = true;
+      realPins = [String(execRes.token)];
+    } else {
+      execError = execRes.error || "Exam token provider failed to issue PINs.";
     }
-  } catch (provErr) {
-    console.warn("Live upstream exam provider execution error:", provErr);
+  } catch (provErr: any) {
+    execError = provErr?.message || "Upstream exam provider unavailable.";
   }
 
-  // If upstream did not return pre-generated PINs, generate formatted official portal tokens
-  if (realPins.length === 0) {
-    for (let i = 0; i < qty; i++) {
-      const serial = "S/N-" + Math.floor(10000000 + Math.random() * 90000000);
-      const pin = Math.floor(100000000000 + Math.random() * 900000000000).toString();
-      realPins.push(`Serial: ${serial}, PIN: ${pin}`);
+  if (!execSuccess || realPins.length === 0) {
+    try {
+      await ServerWalletEngine.creditWallet(db, {
+        userId: effectiveUserId,
+        amount: totalCost,
+        serviceName: `${normalizedExam} Token Refund`,
+        provider: "Exam Portal Engine",
+        description: `Refund for unfulfilled ${normalizedExam} token purchase`,
+        reference: `REF-${reference}`,
+        type: "WALLET_REFUND",
+      });
+      writeDB(db);
+    } catch (refundErr) {
+      console.error("[Education] Refund error:", refundErr);
     }
+    return res.status(422).json({
+      success: false,
+      error: sanitizeErrorMessage(execError) || "Exam board provider could not issue PINs at this time. Your wallet has been refunded.",
+      refunded: true,
+    });
   }
 
-  const txType =
-    normalizedExam === "WAEC"
-      ? "WAEC_SCRATCH_CARD"
-      : normalizedExam === "JAMB"
-      ? "JAMB_EPIN"
-      : normalizedExam === "NABTEB"
-      ? "NABTEB_CARD"
-      : "NECO_TOKEN";
-
-  try {
-    const debitRes = await ServerWalletEngine.debitWallet(db, {
-      userId: effectiveUserId,
-      amount: totalCost,
-      serviceName: `${normalizedExam} ${normalizedExam === "JAMB" ? "ePIN" : "Scratch Card"}`,
-      provider: "Exam Portal Engine",
-      description: `Purchased ${qty}x ${normalizedExam} Examination Tokens/PINs (Ref: ${reference})`,
-      reference,
-      recipientDetails: realPins.join(" | "),
-      type: txType,
-    });
-
-    writeDB(db);
-    res.json({
-      success: true,
-      balance: debitRes.wallet.currentBalance,
-      transaction: debitRes.transaction,
-      pins: realPins,
-      reference,
-      examType: normalizedExam,
-      quantity: qty
-    });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || "Education token purchase failed" });
-  }
+  writeDB(db);
+  res.json({
+    success: true,
+    balance: debitRes.wallet.currentBalance,
+    transaction: debitRes.transaction,
+    pins: realPins,
+    reference,
+    examType: normalizedExam,
+    quantity: qty
+  });
 });
 
 // 4. CAC Business Applications
@@ -562,15 +615,6 @@ app.post("/api/services/education", async (req, res) => {
 // Get Available Bill Categories
 app.get("/api/bills/categories", async (req, res) => {
   const categories = [
-    {
-      id: "AIRTIME",
-      name: "Airtime Top-Up",
-      description: "Instant Virtual Top-Up (VTU) for MTN, Glo, Airtel & 9mobile.",
-      icon: "Smartphone",
-      estimatedProcessingTime: "Instant (~1.2s)",
-      providerStatus: "ONLINE",
-      requiresValidation: false,
-    },
     {
       id: "DATA",
       name: "Data Bundles",
@@ -677,11 +721,10 @@ app.get("/api/bills/categories", async (req, res) => {
 
 // Get Providers for Category
 app.get("/api/bills/providers", async (req, res) => {
-  const category = (req.query.category as string) || "AIRTIME";
+  const category = (req.query.category as string) || "DATA";
 
   let providers = [];
   switch (category) {
-    case "AIRTIME":
     case "DATA":
       providers = [
         { id: "mtn", code: "MTN", name: "MTN Nigeria", category, status: "ACTIVE" },
@@ -832,12 +875,17 @@ app.get("/api/bills/plans", async (req, res) => {
 
 // Validate Customer Details (Meter, IUC, Phone, Student ID)
 app.post("/api/bills/validate-customer", async (req, res) => {
+  const db = readDB();
+  const authCheck = await verifyUserOrAdminSession(req, undefined, db);
+  if (!authCheck.authorized) {
+    return res.status(401).json({ valid: false, error: authCheck.reason || "Authentication required." });
+  }
+
   const { category, providerCode, customerId, meterType } = req.body;
-  if (!customerId || customerId.trim().length < 5) {
+  if (!customerId || String(customerId).trim().length < 5) {
     return res.status(400).json({ valid: false, error: "Please provide a valid Account / Meter / Customer ID (at least 5 digits)." });
   }
 
-  const db = readDB();
   const activeProv = ProviderExecutor.getActiveProviderForCategory(db, category || "ELECTRICITY", providerCode);
   if (activeProv) {
     const adapter = getAdapterForProvider(activeProv);
@@ -857,7 +905,7 @@ app.post("/api/bills/validate-customer", async (req, res) => {
               currentPlan: `${providerCode} ${meterType || "PREPAID"}`,
               minimumAmount: 1000,
               providerName: activeProv.name,
-              rawResponse: valRes.rawResponse,
+              ...(authCheck.isAdmin ? { rawResponse: valRes.rawResponse } : {}),
             });
           }
         } catch (e: any) {
@@ -879,7 +927,7 @@ app.post("/api/bills/validate-customer", async (req, res) => {
               currentPlan: valRes.currentPlan || `${providerCode} ACTIVE`,
               minimumAmount: 1000,
               providerName: activeProv.name,
-              rawResponse: valRes.rawResponse,
+              ...(authCheck.isAdmin ? { rawResponse: valRes.rawResponse } : {}),
             });
           }
         } catch (e: any) {
@@ -931,6 +979,15 @@ app.post("/api/bills/pay", async (req, res) => {
   }
   const effectiveUserId = authCheck.isAdmin ? (userId || authCheck.authenticatedUid!) : authCheck.authenticatedUid!;
 
+  const catUpper = String(category || "").toUpperCase().trim();
+  if (catUpper.includes("AIRTIME")) {
+    return res.status(400).json({
+      success: false,
+      error: "Airtime purchase service has been discontinued.",
+      errorCode: "SERVICE_REMOVED",
+    });
+  }
+
   // 1a. Transaction PIN requirement removed project-wide (direct checkout allowed)
   const userRecord = await usersStore.getUserById(effectiveUserId);
 
@@ -945,21 +1002,77 @@ app.post("/api/bills/pay", async (req, res) => {
 
   let effectiveAmount = parseFloat(amount);
   let livePlan: any = null;
-  if (category === "DATA" && planId) {
+
+  if (catUpper === "DATA" && planId) {
     livePlan = await getLiveDataPlanById(db, planId);
     if (livePlan && livePlan.amount) {
-      // Securely enforce exact wholesale + 15 (<1GB) or 30 (>=1GB) profit margin pricing
+      // Securely enforce exact wholesale + profit margin pricing
       effectiveAmount = livePlan.amount;
+    } else {
+      return res.status(400).json({ error: "Selected data plan not found or inactive." });
+    }
+  } else if (catUpper === "CABLE_TV") {
+    const cablePlanCatalog: Record<string, number> = {
+      dstv_padi: 4200,
+      dstv_confam: 7400,
+      dstv_compact: 15700,
+      dstv_premium: 37000,
+      gotv_smallie: 1570,
+      gotv_jinja: 3300,
+      gotv_jolli: 4850,
+      gotv_max: 7200,
+      gotv_supa: 15700,
+      st_basic: 2600,
+      st_smart: 4700,
+      st_super: 8200,
+    };
+    if (planId && cablePlanCatalog[String(planId)]) {
+      effectiveAmount = cablePlanCatalog[String(planId)];
+    } else if (effectiveAmount < 500) {
+      return res.status(400).json({ error: "Cable TV subscription minimum amount is ₦500." });
+    }
+  } else if (catUpper === "EDUCATION") {
+    const eduPlanCatalog: Record<string, number> = {
+      waec_result_pin: 3800,
+      waec_verification_pin: 4200,
+      waec_pin: 3800,
+      neco_result_token: 1200,
+      neco_bece_token: 1500,
+      neco_ncee_token: 1500,
+      neco_token: 1200,
+      jamb_utme_epin: 6200,
+      jamb_de_epin: 6200,
+      jamb_epin: 6200,
+      jamb_result_pin: 1500,
+      jamb_admission_pin: 1500,
+      nabteb_result_card: 1500,
+      nabteb_novdec_card: 4500,
+      nabteb_card: 1500,
+    };
+    if (planId && eduPlanCatalog[String(planId)]) {
+      effectiveAmount = eduPlanCatalog[String(planId)];
+    } else if (effectiveAmount < 500) {
+      return res.status(400).json({ error: "Education ePIN minimum amount is ₦500." });
+    }
+  } else if (catUpper === "ELECTRICITY") {
+    if (!Number.isFinite(effectiveAmount) || effectiveAmount < 500) {
+      return res.status(400).json({ error: "Minimum electricity payment amount is ₦500." });
     }
   }
 
-  const totalDeduction = effectiveAmount + parseFloat(charge);
-  const smartlinkReference = `SL-BILL-${category}-${Math.floor(100000 + Math.random() * 900000)}`;
+  const parsedCharge = parseFloat(String(charge ?? 0));
+  const safeCharge = Number.isFinite(parsedCharge) && parsedCharge >= 0 ? parsedCharge : 0;
+  if (!Number.isFinite(effectiveAmount) || effectiveAmount <= 0 || effectiveAmount > 5000000) {
+    return res.status(400).json({ error: "Invalid payment amount specified." });
+  }
+
+  const totalDeduction = effectiveAmount + safeCharge;
+  const smartlinkReference = secureRandomId(`SL-BILL-${category}-`, 8);
   const receiptId = `REC-${smartlinkReference}`;
 
   const rawProvName = String(providerName || activeProvider.name || providerCode || "Telecom Network").trim();
   const lowerProv = rawProvName.toLowerCase();
-  const userFacingProviderName = (lowerProv.includes("bigisub") || lowerProv.includes("prov_") || lowerProv.includes("vtpass") || lowerProv.includes("clubkonnect"))
+  const userFacingProviderName = (lowerProv.includes("bigisub") || lowerProv.includes("prov_") || lowerProv.includes("clubkonnect"))
     ? `${category} Service Network`
     : rawProvName;
 
@@ -973,7 +1086,7 @@ app.post("/api/bills/pay", async (req, res) => {
       provider: userFacingProviderName,
       description: `Payment for ${category} [Target: ${customerId || phoneNumber}]`,
       reference: smartlinkReference,
-      fee: charge,
+      fee: safeCharge,
       recipientDetails: customerId || phoneNumber,
       type: "BILL_PAYMENT",
     });
@@ -990,7 +1103,7 @@ app.post("/api/bills/pay", async (req, res) => {
     customerName,
     phoneNumber,
     amount: livePlan?.baseCost || effectiveAmount,
-    charge: parseFloat(charge),
+    charge: safeCharge,
     meterType,
     planId: execPlanId,
     planName: execPlanName,
@@ -1002,7 +1115,7 @@ app.post("/api/bills/pay", async (req, res) => {
       network: network || providerCode || provider || operator,
       originalProviderCode: providerCode,
       originalProviderName: providerName,
-      type: category === "AIRTIME" ? "AIRTIME" : (category === "DATA" ? "DATA" : undefined),
+      type: category === "DATA" ? "DATA" : undefined,
       planId: execPlanId,
       planCode: execPlanId,
       planName: execPlanName,
@@ -1018,7 +1131,7 @@ app.post("/api/bills/pay", async (req, res) => {
   if (!execRes.success) {
     try {
       await ServerWalletEngine.creditWallet(db, {
-        userId,
+        userId: effectiveUserId,
         amount: totalDeduction,
         serviceName: `Bill Payment Refund - ${category}`,
         provider: userFacingProviderName,
@@ -1038,12 +1151,12 @@ app.post("/api/bills/pay", async (req, res) => {
       reference: smartlinkReference,
       smartlinkReference,
       providerReference: execRes.providerReference || `PROV-${activeProvider.id || providerCode}-FAILED`,
-      userId,
+      userId: effectiveUserId,
       service: category,
       serviceTitle: `Bill Payment (${userFacingProviderName}) - FAILED`,
-      amount: parseFloat(amount),
-      charge: parseFloat(charge),
-      amountPaid: parseFloat(amount),
+      amount: effectiveAmount,
+      charge: safeCharge,
+      amountPaid: effectiveAmount,
       totalDeducted: totalDeduction,
       status: "FAILED",
       portal: userFacingProviderName,
@@ -1060,7 +1173,7 @@ app.post("/api/bills/pay", async (req, res) => {
     db.notifications.unshift({
       id: "NOTIF_" + Date.now(),
       notificationId: "NOTIF_" + Date.now(),
-      userId,
+      userId: effectiveUserId,
       title: `${category} Bill Payment Unsuccessful`,
       body: `Your payment of ₦${totalDeduction.toLocaleString("en-NG", { minimumFractionDigits: 2 })} for ${category} could not be completed at this time. Your wallet balance has been refunded.`,
       reference: smartlinkReference,
@@ -1074,7 +1187,7 @@ app.post("/api/bills/pay", async (req, res) => {
     db.activityLogs.unshift({
       id: "ACT_" + Date.now(),
       activityId: "ACT_" + Date.now(),
-      userId,
+      userId: effectiveUserId,
       userEmail: debitRes.wallet?.userEmail || "",
       activityType: "BILL_PAYMENT",
       action: "BILL_PAYMENT_FAILED",
@@ -1095,7 +1208,7 @@ app.post("/api/bills/pay", async (req, res) => {
   }
 
   // 5. Handle Success: Use real tokens, units, pins, and reference returned by provider
-  const realProviderReference = execRes.providerReference || `PROV-${activeProvider.id || providerCode}-${Math.floor(1000000 + Math.random() * 9000000)}`;
+  const realProviderReference = execRes.providerReference || secureRandomId(`PROV-${activeProvider.id || providerCode}-`, 8);
   const realToken = execRes.token;
   const realUnits = execRes.units;
   const realPins = execRes.pins;
@@ -1108,12 +1221,12 @@ app.post("/api/bills/pay", async (req, res) => {
     reference: smartlinkReference,
     smartlinkReference,
     providerReference: realProviderReference,
-    userId,
+    userId: effectiveUserId,
     service: category,
     serviceTitle: `Bill Payment (${userFacingProviderName})`,
-    amount: parseFloat(amount),
-    charge: parseFloat(charge),
-    amountPaid: parseFloat(amount),
+    amount: effectiveAmount,
+    charge: safeCharge,
+    amountPaid: effectiveAmount,
     totalDeducted: totalDeduction,
     status: "SUCCESSFUL",
     portal: userFacingProviderName,
@@ -1132,7 +1245,7 @@ app.post("/api/bills/pay", async (req, res) => {
   db.notifications.unshift({
     id: "NOTIF_" + Date.now(),
     notificationId: "NOTIF_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     title: `${category} Bill Payment Successful`,
     body: `Your payment of ₦${totalDeduction.toLocaleString("en-NG", { minimumFractionDigits: 2 })} for ${userFacingProviderName} [Ref: ${smartlinkReference}] was completed successfully.`,
     reference: smartlinkReference,
@@ -1146,7 +1259,7 @@ app.post("/api/bills/pay", async (req, res) => {
   db.activityLogs.unshift({
     id: "ACT_" + Date.now(),
     activityId: "ACT_" + Date.now(),
-    userId,
+    userId: effectiveUserId,
     userEmail: debitRes.wallet?.userEmail || "",
     activityType: "BILL_PAYMENT",
     action: "BILL_PAYMENT_SUCCESS",
@@ -1169,8 +1282,8 @@ app.post("/api/bills/pay", async (req, res) => {
     providerName: activeProvider.name || providerName || providerCode,
     customerId: customerId || phoneNumber,
     customerName: customerName || "Customer",
-    amountPaid: parseFloat(amount),
-    charge: parseFloat(charge),
+    amountPaid: effectiveAmount,
+    charge: safeCharge,
     totalDeducted: totalDeduction,
     status: "SUCCESSFUL",
     token: realToken,
@@ -1212,7 +1325,7 @@ app.get("/api/bills/history", async (req, res) => {
 });
 
 // Admin Bill Payment Performance Stats
-app.get("/api/admin/bills/stats", async (req, res) => {
+app.get("/api/admin/bills/stats", requireAdmin, async (req, res) => {
   const db = readDB();
   const allTxns = (db.transactions || []).filter(
     (t: any) => t.type === "BILL_PAYMENT" || t.service === "BILL_PAYMENT" || t.description?.toLowerCase().includes("bill")

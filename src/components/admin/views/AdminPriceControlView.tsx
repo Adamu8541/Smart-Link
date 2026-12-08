@@ -50,6 +50,7 @@ export interface TursoPriceItem {
   category: string;
   description?: string | null;
   price: number;
+  api_price: number;
   cost_price: number;
   service_charge: number;
   commission_rate: number;
@@ -68,6 +69,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
   const [prices, setPrices] = useState<TursoPriceItem[]>([]);
   const [editedPrices, setEditedPrices] = useState<Record<string, {
     price: number;
+    api_price: number;
     cost_price: number;
     service_charge: number;
     commission_rate: number;
@@ -86,7 +88,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE">("ALL");
-  const [sortField, setSortField] = useState<"name" | "price" | "cost_price" | "profit" | "category">("name");
+  const [sortField, setSortField] = useState<"name" | "price" | "api_price" | "cost_price" | "profit" | "category">("name");
   const [sortAsc, setSortAsc] = useState(true);
 
   // Feedback Toasts
@@ -138,10 +140,10 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
     }
   }, [toast]);
 
-  // Handle local change in price input
+  // Handle local change in price input (each field stays strictly independent)
   const handlePriceFieldChange = (
     serviceId: string,
-    field: "price" | "cost_price" | "service_charge" | "commission_rate" | "is_active" | "price_label",
+    field: "price" | "api_price" | "cost_price" | "service_charge" | "commission_rate" | "is_active" | "price_label",
     value: any
   ) => {
     const original = prices.find((p) => p.service_id === serviceId);
@@ -150,6 +152,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
     setEditedPrices((prev) => {
       const current = prev[serviceId] || {
         price: original.price,
+        api_price: original.api_price ?? original.price,
         cost_price: original.cost_price,
         service_charge: original.service_charge,
         commission_rate: original.commission_rate,
@@ -191,6 +194,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
           },
           body: JSON.stringify({
             price: changes.price,
+            apiPrice: changes.api_price,
             costPrice: changes.cost_price,
             serviceCharge: changes.service_charge,
             commissionRate: changes.commission_rate,
@@ -202,7 +206,10 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
 
       if (res.ok && res.data?.service) {
         soundFx.playSuccessSound();
-        setToast({ type: "success", message: `Saved ₦${changes.price.toLocaleString()} for ${res.data.service.name} to Turso!` });
+        setToast({
+          type: "success",
+          message: `Saved Customer ₦${changes.price.toLocaleString()} & API ₦${changes.api_price.toLocaleString()} for ${res.data.service.name} to Turso!`,
+        });
 
         // Update local state with the returned Turso record
         setPrices((prev) =>
@@ -238,6 +245,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
       const payloadPrices = Object.entries(editedPrices).map(([sId, data]: [string, any]) => ({
         service_id: sId,
         price: data.price,
+        api_price: data.api_price,
         cost_price: data.cost_price,
         service_charge: data.service_charge,
         commission_rate: data.commission_rate,
@@ -321,9 +329,10 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
   // Export current price table as CSV
   const handleExportCsv = () => {
     if (prices.length === 0) return;
-    const headers = ["Service ID", "Service Code", "Name", "Category", "Customer Selling Price (NGN)", "Cost Price (NGN)", "Service Charge (NGN)", "Net Profit (NGN)", "Margin (%)", "Status"];
+    const headers = ["Service ID", "Service Code", "Name", "Category", "Customer Selling Price (NGN)", "Developer API Price (NGN)", "Cost Price (NGN)", "Service Charge (NGN)", "Net Profit (NGN)", "Margin (%)", "Status"];
     const rows = prices.map((p) => {
       const current = editedPrices[p.service_id] || p;
+      const apiPriceVal = current.api_price ?? p.api_price ?? current.price;
       const profit = current.price - current.cost_price;
       const margin = current.price > 0 ? ((profit / current.price) * 100).toFixed(1) : "0";
       return [
@@ -332,6 +341,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
         `"${p.name.replace(/"/g, '""')}"`,
         `"${p.category}"`,
         current.price,
+        apiPriceVal,
         current.cost_price,
         current.service_charge,
         profit,
@@ -385,6 +395,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
         if (sortField === "name") diff = (a?.name || "").localeCompare(b?.name || "");
         else if (sortField === "category") diff = (a?.category || "").localeCompare(b?.category || "");
         else if (sortField === "price") diff = aVal.price - bVal.price;
+        else if (sortField === "api_price") diff = (aVal.api_price ?? aVal.price) - (bVal.api_price ?? bVal.price);
         else if (sortField === "cost_price") diff = aVal.cost_price - bVal.cost_price;
         else if (sortField === "profit") {
           const aProfit = aVal.price - aVal.cost_price;
@@ -401,6 +412,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
     const total = prices.length;
     const active = prices.filter((p) => (editedPrices[p.service_id]?.is_active ?? p.is_active) === 1).length;
     const avgSelling = total > 0 ? Math.round(prices.reduce((s, p) => s + (editedPrices[p.service_id]?.price ?? p.price), 0) / total) : 0;
+    const avgApiSelling = total > 0 ? Math.round(prices.reduce((s, p) => s + (editedPrices[p.service_id]?.api_price ?? p.api_price ?? p.price), 0) / total) : 0;
     const avgCost = total > 0 ? Math.round(prices.reduce((s, p) => s + (editedPrices[p.service_id]?.cost_price ?? p.cost_price), 0) / total) : 0;
     const totalNetPotentialProfit = prices.reduce((s, p) => {
       const cur = editedPrices[p.service_id] || p;
@@ -411,12 +423,13 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
       total,
       active,
       avgSelling,
+      avgApiSelling,
       avgCost,
       totalNetPotentialProfit,
     };
   }, [prices, editedPrices]);
 
-  const toggleSort = (field: "name" | "price" | "cost_price" | "profit" | "category") => {
+  const toggleSort = (field: "name" | "price" | "api_price" | "cost_price" | "profit" | "category") => {
     if (sortField === field) {
       setSortAsc(!sortAsc);
     } else {
@@ -571,11 +584,13 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
 
         <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-2xs">
           <div className="flex items-center justify-between text-slate-500 mb-1">
-            <span className="text-[11px] font-bold uppercase tracking-wider">Avg Customer Fee</span>
+            <span className="text-[11px] font-bold uppercase tracking-wider">Avg Customer / API</span>
             <DollarSign className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="text-2xl font-black text-slate-900 font-mono">₦{metrics.avgSelling.toLocaleString()}</div>
-          <div className="text-[11px] text-slate-500 mt-1">Selling price across catalog</div>
+          <div className="text-[11px] text-indigo-700 font-bold mt-1">
+            Avg API Rate: ₦{metrics.avgApiSelling.toLocaleString()}
+          </div>
         </div>
 
         <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-2xs">
@@ -714,14 +729,20 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                     </div>
                   </th>
                   <th className="py-3 px-3 cursor-pointer hover:text-slate-800" onClick={() => toggleSort("cost_price")}>
-                    <div className="flex items-center gap-1">
-                      <span>API Cost (₦)</span>
+                    <div className="flex items-center gap-1" title="Wholesale base cost charged by upstream provider">
+                      <span>Provider Cost (₦)</span>
                       <ArrowUpDown className="w-3 h-3" />
                     </div>
                   </th>
                   <th className="py-3 px-3 cursor-pointer hover:text-slate-800" onClick={() => toggleSort("price")}>
-                    <div className="flex items-center gap-1 text-[#0F2D5C]">
+                    <div className="flex items-center gap-1 text-[#0F2D5C]" title="Normal customer selling price (web & app)">
                       <span>Customer Price (₦)</span>
+                      <ArrowUpDown className="w-3 h-3" />
+                    </div>
+                  </th>
+                  <th className="py-3 px-3 cursor-pointer hover:text-slate-800" onClick={() => toggleSort("api_price")}>
+                    <div className="flex items-center gap-1 text-indigo-700" title="Independent Developer API (/api/v1/*) price">
+                      <span>API Price (₦)</span>
                       <ArrowUpDown className="w-3 h-3" />
                     </div>
                   </th>
@@ -740,11 +761,13 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                 {displayedPrices.map((item) => {
                   const edited = editedPrices[item.service_id];
                   const currentPrice = edited ? edited.price : item.price;
+                  const currentApiPrice = edited ? edited.api_price : (item.api_price ?? item.price);
                   const currentCost = edited ? edited.cost_price : item.cost_price;
                   const currentCharge = edited ? edited.service_charge : item.service_charge;
                   const currentActive = edited ? Boolean(edited.is_active) : Boolean(item.is_active);
 
                   const profit = currentPrice - currentCost;
+                  const apiProfit = currentApiPrice - currentCost;
                   const marginPct = currentPrice > 0 ? Math.round((profit / currentPrice) * 100) : 0;
                   const isModified = Boolean(edited);
                   const isSavingThis = savingId === item.service_id;
@@ -779,7 +802,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                         </span>
                       </td>
 
-                      {/* 3. API Cost Price Input */}
+                      {/* 3. Provider Base Cost Input */}
                       <td className="py-3 px-3">
                         <div className="relative w-24">
                           <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs">₦</span>
@@ -796,7 +819,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                         </div>
                       </td>
 
-                      {/* 4. Customer Selling Price (Highlight Input) */}
+                      {/* 4. Customer Selling Price (Normal Price — Highlight Input) */}
                       <td className="py-3 px-3">
                         <div className="relative w-28">
                           <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#0F2D5C] font-bold text-xs">₦</span>
@@ -818,10 +841,36 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                         )}
                       </td>
 
-                      {/* 5. Service Fee / Charge Input */}
+                      {/* 5. Independent Developer API Price Column */}
+                      <td className="py-3 px-3">
+                        <div className="relative w-28">
+                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-indigo-700 font-bold text-xs">₦</span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="10"
+                            value={currentApiPrice}
+                            onChange={(e) =>
+                              handlePriceFieldChange(item.service_id, "api_price", parseFloat(e.target.value) || 0)
+                            }
+                            className="w-full pl-6 pr-2 py-1.5 bg-indigo-50/60 border border-indigo-300 rounded-lg text-xs font-mono font-extrabold text-indigo-800 focus:outline-none focus:ring-2 focus:ring-indigo-600"
+                          />
+                        </div>
+                        <div className="text-[10px] text-indigo-500/90 mt-0.5 truncate max-w-[115px]">
+                          {item.service_id.startsWith("slip_")
+                            ? "API slip add-on"
+                            : item.service_id === "vtu_electricity" || item.service_id === "vtu_cable"
+                            ? "API conv. fee"
+                            : item.service_id === "vtu_data"
+                            ? "API sample rate"
+                            : "Developer API"}
+                        </div>
+                      </td>
+
+                      {/* 6. Service Fee / Charge Input */}
                       <td className="py-3 px-3">
                         <div className="relative w-20">
-                          <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 text-xs">₦</span>
+                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs">₦</span>
                           <input
                             type="number"
                             min="0"
@@ -835,7 +884,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                         </div>
                       </td>
 
-                      {/* 6. Net Profit & Margin */}
+                      {/* 7. Net Profit & Margin */}
                       <td className="py-3 px-3">
                         <div
                           className={`font-mono font-bold text-xs ${
@@ -853,7 +902,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                               : "bg-slate-100 text-slate-600"
                           }`}
                         >
-                          {marginPct}% margin
+                          {marginPct}% • API: ₦{apiProfit.toLocaleString()}
                         </span>
                       </td>
 
@@ -954,8 +1003,28 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                 </div>
 
                 <div>
+                  <label className="block text-[11px] font-bold text-indigo-800 uppercase mb-1">
+                    Developer API Price (₦)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={
+                      editedPrices[selectedServiceForModal.service_id]?.api_price ??
+                      (selectedServiceForModal.api_price ?? selectedServiceForModal.price)
+                    }
+                    onChange={(e) =>
+                      handlePriceFieldChange(selectedServiceForModal.service_id, "api_price", parseFloat(e.target.value) || 0)
+                    }
+                    className="w-full px-3 py-2 bg-indigo-50/60 border border-indigo-300 rounded-xl text-sm font-mono font-bold text-indigo-800 focus:outline-none focus:ring-2 focus:ring-indigo-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
                   <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                    API / Cost Price (₦)
+                    Provider Base Cost (₦)
                   </label>
                   <input
                     type="number"
@@ -969,12 +1038,10 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#0F2D5C]"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                    Service / Processing Fee (₦)
+                    Service Fee (₦)
                   </label>
                   <input
                     type="number"
@@ -991,7 +1058,7 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                    Commission Rate (%)
+                    Commission (%)
                   </label>
                   <input
                     type="number"
@@ -1110,16 +1177,27 @@ export default function AdminPriceControlView({ session, onNavigate }: AdminPric
                 <div className="flex items-center justify-between">
                   <span className="font-extrabold text-sm text-[#0F2D5C] flex items-center gap-1.5">
                     <DollarSign className="w-4 h-4 text-emerald-600" />
-                    Selling Price (Customer Price / Final Rate)
+                    Customer Price (Normal Price)
                   </span>
-                  <span className="text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">What the user pays</span>
+                  <span className="text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">Web &amp; App users</span>
                 </div>
                 <p className="text-slate-600 leading-relaxed">
-                  This is the <strong>total fee deducted from the customer's wallet</strong> when they request a service (e.g., verifying a NIN slip or buying WAEC pin).
+                  The <strong>normal retail fee deducted from a standard user's wallet</strong> when they verify or buy on the web portal. Changing this will <strong>never</strong> change your Developer API price.
                 </p>
-                <div className="text-[11px] font-mono text-emerald-700 bg-white p-2 rounded-lg border border-slate-200">
-                  Example: If <strong>Selling Price = ₦180</strong> for NIN Regular Slip, exactly ₦180 is deducted from the customer's wallet balance.
+              </div>
+
+              {/* Card 1b: Developer API Price */}
+              <div className="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200/80 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold text-sm text-indigo-800 flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                    API Price (Developer API Rate)
+                  </span>
+                  <span className="text-[11px] font-mono font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">API /api/v1/* calls</span>
                 </div>
+                <p className="text-slate-600 leading-relaxed">
+                  The <strong>independent rate charged to developers &amp; partners calling your REST API</strong>. Changing this column does <strong>not</strong> alter the normal customer price.
+                </p>
               </div>
 
               {/* Card 2: Cost Price */}

@@ -8,6 +8,7 @@ import { requireAdmin, verifyUserOrAdminSession } from "../middleware/auth";
 import { isMaintenanceModeActive, getMaintenanceDetails, getValueByJsonPath, seedModule7SettingsIfEmpty, sanitizePublicSettings } from "../middleware/maintenance";
 import { getAI } from "../services/ai";
 import { sendPlatformEmail } from "../services/email.service";
+import { escapeHtml } from "../services/securityUtils";
 import {
   DEFAULT_SERVICES_CATALOG,
   seedDefaultServicesCatalogIfEmpty,
@@ -76,6 +77,55 @@ function buildPriceMatrixFromTursoPrices(prices: any[]) {
     telecomMarkup: 20,
     priceMap,
   };
+}
+
+const CATALOG_TO_TURSO_ALIAS: Record<string, string> = {
+  svc_nin_verify: "id_nin_ver",
+  svc_bvn_verify: "id_bvn_ver",
+  svc_cac_reg: "cac_biz_name",
+  svc_data_bundle: "vtu_data",
+  svc_electricity_bill: "vtu_electricity",
+  svc_cable_tv: "vtu_cable",
+  svc_tin_verify: "id_tin_verification",
+};
+
+function findTursoMatchForCatalogService(
+  byId: Map<string, any>,
+  byCode: Map<string, any>,
+  s: any
+) {
+  const idLower = String(s.id || s.service_id || "").toLowerCase();
+  const codeUpper = String(s.code || s.service_code || "").toUpperCase();
+  const aliasId = CATALOG_TO_TURSO_ALIAS[idLower];
+  return (
+    byId.get(idLower) ||
+    (aliasId ? byId.get(aliasId) : undefined) ||
+    byCode.get(codeUpper) ||
+    byId.get(codeUpper.toLowerCase())
+  );
+}
+
+function syncDbPriceCaches(db: any, tursoPrices: any[]) {
+  if (!db || !Array.isArray(tursoPrices)) return;
+  db.priceMatrix = buildPriceMatrixFromTursoPrices(tursoPrices);
+  if (Array.isArray(db.servicesCatalog)) {
+    const byId = new Map(tursoPrices.map((p) => [String(p.service_id || "").toLowerCase(), p]));
+    const byCode = new Map(tursoPrices.map((p) => [String(p.service_code || "").toUpperCase(), p]));
+    db.servicesCatalog = db.servicesCatalog.map((s: any) => {
+      const matched = findTursoMatchForCatalogService(byId, byCode, s);
+      if (!matched) return s;
+      return {
+        ...s,
+        price: Number(matched.price),
+        sellingFee: Number(matched.price),
+        apiPrice: Number(matched.api_price ?? matched.price),
+        costPrice: Number(matched.cost_price),
+        serviceCharge: Number(matched.service_charge),
+        commissionRate: Number(matched.commission_rate),
+        isActive: Boolean(matched.is_active),
+      };
+    });
+  }
 }
 
 app.post("/api/admin/settings", requireAdmin, async (req, res) => {
@@ -170,15 +220,20 @@ app.put("/api/admin/prices/:serviceId", requireAdmin, async (req, res) => {
   try {
     const { serviceId } = req.params;
     const adminEmail = (req as any).adminEmail || "Admin";
-    const { price, costPrice, serviceCharge, commissionRate, priceLabel, isActive } = req.body;
+    const { price, apiPrice, api_price, costPrice, serviceCharge, commissionRate, priceLabel, isActive } = req.body;
+    const rawApiPrice = apiPrice !== undefined ? apiPrice : api_price;
 
-    if (price === undefined || isNaN(Number(price))) {
-      return res.status(400).json({ error: "Valid selling price is required." });
+    if (
+      (price === undefined || isNaN(Number(price))) &&
+      (rawApiPrice === undefined || isNaN(Number(rawApiPrice)))
+    ) {
+      return res.status(400).json({ error: "Valid selling price or API price is required." });
     }
 
     const updated = await ServicePriceRepository.upsertPrice({
       service_id: serviceId,
-      price: Number(price),
+      price: price !== undefined && !isNaN(Number(price)) ? Number(price) : undefined,
+      api_price: rawApiPrice !== undefined && !isNaN(Number(rawApiPrice)) ? Number(rawApiPrice) : undefined,
       cost_price: costPrice !== undefined ? Number(costPrice) : undefined,
       service_charge: serviceCharge !== undefined ? Number(serviceCharge) : undefined,
       commission_rate: commissionRate !== undefined ? Number(commissionRate) : undefined,
@@ -187,14 +242,17 @@ app.put("/api/admin/prices/:serviceId", requireAdmin, async (req, res) => {
       updated_by: adminEmail,
     });
 
-    // Record Audit Log in DB
+    const allTurso = await ServicePriceRepository.getAllPrices();
+
+    // Record Audit Log & sync in-memory catalog caches immediately
     const db = readDB();
+    syncDbPriceCaches(db, allTurso);
     if (!db.auditLogs) db.auditLogs = [];
     db.auditLogs.unshift({
       id: "audit_" + Date.now(),
       adminEmail,
       action: "UPDATE_SERVICE_PRICE",
-      details: `Updated Turso price for ${updated.name} (${updated.service_id}) to ₦${updated.price}`,
+      details: `Updated Turso price for ${updated.name} (${updated.service_id}): Customer ₦${updated.price}, API ₦${updated.api_price}`,
       timestamp: new Date().toISOString(),
     });
     writeDB(db);
@@ -246,6 +304,9 @@ app.all(["/api/admin/prices", "/api/admin/prices/bulk"], requireAdmin, async (re
         if (mappedPrices.length > 0) {
           await ServicePriceRepository.bulkUpdatePrices(mappedPrices, adminEmail);
           const allTurso = await ServicePriceRepository.getAllPrices();
+          const db = readDB();
+          syncDbPriceCaches(db, allTurso);
+          writeDB(db);
           return res.json({
             success: true,
             source: "TURSO_DATABASE",
@@ -260,8 +321,9 @@ app.all(["/api/admin/prices", "/api/admin/prices/bulk"], requireAdmin, async (re
     await ServicePriceRepository.bulkUpdatePrices(prices, adminEmail);
     const updatedServices = await ServicePriceRepository.getAllPrices();
 
-    // Audit log
+    // Audit log & sync in-memory catalog caches immediately
     const db = readDB();
+    syncDbPriceCaches(db, updatedServices);
     if (!db.auditLogs) db.auditLogs = [];
     db.auditLogs.unshift({
       id: "audit_" + Date.now(),
@@ -295,6 +357,7 @@ app.post("/api/admin/prices/reset", requireAdmin, async (req, res) => {
     const resetServices = await ServicePriceRepository.getAllPrices();
 
     const db = readDB();
+    syncDbPriceCaches(db, resetServices);
     if (!db.auditLogs) db.auditLogs = [];
     db.auditLogs.unshift({
       id: "audit_" + Date.now(),
@@ -347,18 +410,16 @@ app.get("/api/admin/services", requireAdmin, async (req, res) => {
   // Strictly merge active prices from Turso so admin services reflect Turso authority
   try {
     const tursoPrices = await ServicePriceRepository.getAllPrices();
-    const tursoMap = new Map(tursoPrices.map((p) => [p.service_id, p]));
-    const tursoCodeMap = new Map(tursoPrices.map((p) => [p.service_code.toUpperCase(), p]));
+    const tursoMap = new Map(tursoPrices.map((p) => [String(p.service_id || "").toLowerCase(), p]));
+    const tursoCodeMap = new Map(tursoPrices.map((p) => [String(p.service_code || "").toUpperCase(), p]));
 
     db.servicesCatalog = (db.servicesCatalog || []).map((s: any) => {
-      const matched =
-        tursoMap.get(s.id) ||
-        tursoCodeMap.get(String(s.code || "").toUpperCase()) ||
-        tursoMap.get(s.code?.toLowerCase());
+      const matched = findTursoMatchForCatalogService(tursoMap, tursoCodeMap, s);
       if (matched) {
         return {
           ...s,
           sellingFee: matched.price,
+          apiPrice: matched.api_price ?? matched.price,
           costPrice: matched.cost_price,
           serviceCharge: matched.service_charge,
           commissionRate: matched.commission_rate,
@@ -434,7 +495,7 @@ app.get("/api/admin/services", requireAdmin, async (req, res) => {
     categories: [
       { key: "ALL", label: "All Categories" },
       { key: "IDENTITY_VERIFICATION", label: "Identity Verification" },
-      { key: "TELECOM_VTU", label: "Telecom & Airtime VTU" },
+      { key: "TELECOM_VTU", label: "Telecom & Data VTU" },
       { key: "UTILITY_BILLS", label: "Electricity & Cable TV" },
       { key: "EDUCATION_RESULT_PINS", label: "Education E-Pins" },
     ],
@@ -449,18 +510,16 @@ app.get("/api/services", async (req, res) => {
 
   try {
     const tursoPrices = await ServicePriceRepository.getAllPrices();
-    const tursoMap = new Map(tursoPrices.map((p) => [p.service_id, p]));
-    const tursoCodeMap = new Map(tursoPrices.map((p) => [p.service_code.toUpperCase(), p]));
+    const tursoMap = new Map(tursoPrices.map((p) => [String(p.service_id || "").toLowerCase(), p]));
+    const tursoCodeMap = new Map(tursoPrices.map((p) => [String(p.service_code || "").toUpperCase(), p]));
 
     db.servicesCatalog = (db.servicesCatalog || []).map((s: any) => {
-      const matched =
-        tursoMap.get(s.id) ||
-        tursoCodeMap.get(String(s.code || "").toUpperCase()) ||
-        tursoMap.get(s.code?.toLowerCase());
+      const matched = findTursoMatchForCatalogService(tursoMap, tursoCodeMap, s);
       if (matched) {
         return {
           ...s,
           sellingFee: matched.price,
+          apiPrice: matched.api_price ?? matched.price,
           costPrice: matched.cost_price,
           serviceCharge: matched.service_charge,
           commissionRate: matched.commission_rate,
@@ -473,12 +532,21 @@ app.get("/api/services", async (req, res) => {
     console.warn("[/api/services] Turso pricing merge note:", err?.message);
   }
 
-  const activeServices = (db.servicesCatalog || []).filter((s: any) => s.isActive);
+  const activeServices = (db.servicesCatalog || []).filter(
+    (s: any) =>
+      s.isActive &&
+      s.id !== "svc_airtime_vtu" &&
+      s.code !== "AIRTIME_VTU" &&
+      s.code !== "VTU_AIRTIME" &&
+      !String(s.name || "").toLowerCase().includes("airtime")
+  );
   res.json({
     success: true,
     source: "TURSO_DATABASE",
     services: activeServices,
-    allServices: db.servicesCatalog,
+    allServices: (db.servicesCatalog || []).filter(
+      (s: any) => s.id !== "svc_airtime_vtu" && s.code !== "AIRTIME_VTU" && s.code !== "VTU_AIRTIME"
+    ),
   });
 });
 
@@ -508,6 +576,7 @@ app.post("/api/admin/services", requireAdmin, async (req, res) => {
     provider: service.provider || "SmartLink Portal Direct",
     costPrice: parseFloat(service.costPrice) || 0,
     sellingFee: parseFloat(service.sellingFee) || 0,
+    apiPrice: service.apiPrice !== undefined ? parseFloat(service.apiPrice) : (parseFloat(service.sellingFee) || 0),
     serviceCharge: parseFloat(service.serviceCharge) || 0,
     commissionRate: parseFloat(service.commissionRate) || 0,
     isActive: typeof service.isActive === "boolean" ? service.isActive : true,
@@ -527,6 +596,26 @@ app.post("/api/admin/services", requireAdmin, async (req, res) => {
     details: `Added new service "${newService.name}" (${newService.code}) in category ${newService.category}`,
     timestamp: new Date().toISOString(),
   });
+
+  try {
+    const adminEmail = (req as any).adminEmail || "Admin";
+    await ServicePriceRepository.upsertPrice({
+      service_id: newService.id,
+      service_code: newService.code,
+      name: newService.name,
+      category: newService.category,
+      description: newService.description,
+      price: Number(newService.sellingFee) || 0,
+      api_price: Number(newService.apiPrice) || 0,
+      cost_price: Number(newService.costPrice) || 0,
+      service_charge: Number(newService.serviceCharge) || 0,
+      commission_rate: Number(newService.commissionRate) || 0,
+      is_active: newService.isActive ? 1 : 0,
+      updated_by: adminEmail,
+    });
+  } catch (tursoAddErr: any) {
+    console.warn("[/api/admin/services POST] Turso price synchronization note:", tursoAddErr?.message);
+  }
 
   writeDB(db);
   await syncToStorage(db);
@@ -553,6 +642,7 @@ app.put("/api/admin/services/:id", requireAdmin, async (req, res) => {
     ...service,
     costPrice: service.costPrice !== undefined ? parseFloat(service.costPrice) : existing.costPrice,
     sellingFee: service.sellingFee !== undefined ? parseFloat(service.sellingFee) : existing.sellingFee,
+    apiPrice: service.apiPrice !== undefined ? parseFloat(service.apiPrice) : existing.apiPrice,
     serviceCharge: service.serviceCharge !== undefined ? parseFloat(service.serviceCharge) : existing.serviceCharge,
     commissionRate: service.commissionRate !== undefined ? parseFloat(service.commissionRate) : existing.commissionRate,
     displayOrder: service.displayOrder !== undefined ? parseInt(service.displayOrder, 10) : existing.displayOrder,
@@ -570,7 +660,7 @@ app.put("/api/admin/services/:id", requireAdmin, async (req, res) => {
     timestamp: new Date().toISOString(),
   });
 
-  // Synchronize price update strictly to Turso database
+  // Synchronize price update strictly to Turso database (normal price & API price kept strictly independent)
   try {
     const adminEmail = (req as any).adminEmail || "Admin";
     await ServicePriceRepository.upsertPrice({
@@ -578,7 +668,8 @@ app.put("/api/admin/services/:id", requireAdmin, async (req, res) => {
       service_code: updated.code,
       name: updated.name,
       category: updated.category,
-      price: Number(updated.sellingFee) || 0,
+      price: service.sellingFee !== undefined ? (Number(updated.sellingFee) || 0) : undefined,
+      api_price: service.apiPrice !== undefined ? (Number(updated.apiPrice) || 0) : undefined,
       cost_price: Number(updated.costPrice) || 0,
       service_charge: Number(updated.serviceCharge) || 0,
       commission_rate: Number(updated.commissionRate) || 0,
@@ -698,7 +789,7 @@ app.post("/api/admin/services/reorder", requireAdmin, async (req, res) => {
 // 7. POST /api/admin/services/:id/pricing - Update Pricing, Commissions & Service Charges
 app.post("/api/admin/services/:id/pricing", requireAdmin, async (req, res) => {
   const { id } = req.params;
-  const { costPrice, sellingFee, serviceCharge, commissionRate } = req.body;
+  const { costPrice, sellingFee, apiPrice, serviceCharge, commissionRate } = req.body;
   const db = readDB();
   await syncFromStorage(db);
 
@@ -712,6 +803,7 @@ app.post("/api/admin/services/:id/pricing", requireAdmin, async (req, res) => {
   const s = db.servicesCatalog[idx];
   if (costPrice !== undefined) s.costPrice = parseFloat(costPrice);
   if (sellingFee !== undefined) s.sellingFee = parseFloat(sellingFee);
+  if (apiPrice !== undefined) s.apiPrice = parseFloat(apiPrice);
   if (serviceCharge !== undefined) s.serviceCharge = parseFloat(serviceCharge);
   if (commissionRate !== undefined) s.commissionRate = parseFloat(commissionRate);
   s.updatedAt = new Date().toISOString();
@@ -721,11 +813,11 @@ app.post("/api/admin/services/:id/pricing", requireAdmin, async (req, res) => {
     id: "audit_" + Date.now(),
     adminEmail: (req as any).adminEmail || "Admin",
     action: "UPDATE_SERVICE_PRICING",
-    details: `Updated pricing & commission rates for "${s.name}": Selling Fee ₦${s.sellingFee}, Service Charge ₦${s.serviceCharge}, Commission ${s.commissionRate}%`,
+    details: `Updated pricing & commission rates for "${s.name}": Customer Price ₦${s.sellingFee}, API Price ₦${s.apiPrice ?? s.sellingFee}, Service Charge ₦${s.serviceCharge}, Commission ${s.commissionRate}%`,
     timestamp: new Date().toISOString(),
   });
 
-  // Strictly synchronize updated pricing directly to Turso
+  // Strictly synchronize updated pricing directly to Turso (normal & API prices remain independent)
   try {
     const adminEmail = (req as any).adminEmail || "Admin";
     await ServicePriceRepository.upsertPrice({
@@ -733,7 +825,8 @@ app.post("/api/admin/services/:id/pricing", requireAdmin, async (req, res) => {
       service_code: s.code,
       name: s.name,
       category: s.category,
-      price: Number(s.sellingFee) || 0,
+      price: sellingFee !== undefined ? (Number(s.sellingFee) || 0) : undefined,
+      api_price: apiPrice !== undefined ? (Number(s.apiPrice) || 0) : undefined,
       cost_price: Number(s.costPrice) || 0,
       service_charge: Number(s.serviceCharge) || 0,
       commission_rate: Number(s.commissionRate) || 0,
@@ -757,14 +850,18 @@ app.post("/api/admin/services/:id/pricing", requireAdmin, async (req, res) => {
 app.post("/api/contact/submit", async (req, res) => {
   const { name, email, phone, phoneNumber, subject, department, message } = req.body;
 
-  const senderName = (name || "").trim();
-  const senderEmail = (email || "").toLowerCase().trim();
-  const senderPhone = (phone || phoneNumber || "").trim();
-  const inquirySubject = (subject || department || "General Service Inquiry").trim();
-  const inquiryMessage = (message || "").trim();
+  const stripCrlf = (v: string) => v.replace(/[\r\n]+/g, " ").trim();
+  const senderName = stripCrlf(String(name || ""));
+  const senderEmail = stripCrlf(String(email || "").toLowerCase());
+  const senderPhone = stripCrlf(String(phone || phoneNumber || ""));
+  const inquirySubject = stripCrlf(String(subject || department || "General Service Inquiry"));
+  const inquiryMessage = String(message || "").trim();
 
   if (!senderName || !senderEmail || !inquiryMessage) {
     return res.status(400).json({ error: "Name, email, and message are required fields." });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail)) {
+    return res.status(400).json({ error: "Please provide a valid email address." });
   }
 
   const db = readDB();
@@ -807,12 +904,20 @@ app.post("/api/contact/submit", async (req, res) => {
     db.system_settings?.email?.replyToAddress ||
     "support@smartlink.ng";
 
+  const safeName = escapeHtml(senderName);
+  const safeEmail = escapeHtml(senderEmail);
+  const safePhone = escapeHtml(senderPhone || "Not provided");
+  const safeSubject = escapeHtml(inquirySubject);
+  const safeMessage = escapeHtml(inquiryMessage);
+  const safeAdminTargetEmail = escapeHtml(adminTargetEmail);
+  const safeExcerpt = escapeHtml(inquiryMessage.length > 200 ? inquiryMessage.substring(0, 200) + "..." : inquiryMessage);
+
   const adminNotificationHtml = `
     <!DOCTYPE html>
     <html>
     <head>
       <meta charset="utf-8">
-      <title>New Contact Inquiry - ${inquiryRef}</title>
+      <title>New Contact Inquiry - ${escapeHtml(inquiryRef)}</title>
     </head>
     <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; color: #111827; background-color: #F1F5F9; margin: 0; padding: 24px 12px;">
       <div style="max-width: 640px; margin: 0 auto; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.05);">
@@ -824,14 +929,14 @@ app.post("/api/contact/submit", async (req, res) => {
               SmartLink NG • Official Support Portal
             </span>
             <span style="background: rgba(212, 175, 55, 0.2); color: #FDE047; padding: 4px 10px; border-radius: 9999px; font-size: 11px; font-weight: 700; border: 1px solid rgba(212, 175, 55, 0.4);">
-              ${inquiryRef}
+              ${escapeHtml(inquiryRef)}
             </span>
           </div>
           <h1 style="color: #FFFFFF; margin: 0; font-size: 20px; font-weight: 800; letter-spacing: -0.5px;">
             New Customer Inquiry Received
           </h1>
           <p style="color: #94A3B8; margin: 4px 0 0 0; font-size: 13px;">
-            Category: <strong style="color: #FFFFFF;">${inquirySubject}</strong>
+            Category: <strong style="color: #FFFFFF;">${safeSubject}</strong>
           </p>
         </div>
 
@@ -845,25 +950,25 @@ app.post("/api/contact/submit", async (req, res) => {
             <table style="width: 100%; font-size: 13px; border-collapse: collapse;">
               <tr>
                 <td style="padding: 6px 0; color: #64748B; width: 35%; font-weight: 600;">Full Name:</td>
-                <td style="padding: 6px 0; color: #0F172A; font-weight: 700;">${senderName}</td>
+                <td style="padding: 6px 0; color: #0F172A; font-weight: 700;">${safeName}</td>
               </tr>
               <tr>
                 <td style="padding: 6px 0; color: #64748B; font-weight: 600;">Email Address:</td>
                 <td style="padding: 6px 0; color: #0F2D5C; font-weight: 700;">
-                  <a href="mailto:${senderEmail}" style="color: #0F2D5C; text-decoration: underline;">${senderEmail}</a>
+                  <a href="mailto:${safeEmail}" style="color: #0F2D5C; text-decoration: underline;">${safeEmail}</a>
                 </td>
               </tr>
               <tr>
                 <td style="padding: 6px 0; color: #64748B; font-weight: 600;">Phone / WhatsApp:</td>
-                <td style="padding: 6px 0; color: #0F172A; font-weight: 600;">${senderPhone || "Not provided"}</td>
+                <td style="padding: 6px 0; color: #0F172A; font-weight: 600;">${safePhone}</td>
               </tr>
               <tr>
                 <td style="padding: 6px 0; color: #64748B; font-weight: 600;">Inquiry Reference:</td>
-                <td style="padding: 6px 0; color: #0F172A; font-family: monospace; font-weight: 700;">${inquiryRef}</td>
+                <td style="padding: 6px 0; color: #0F172A; font-family: monospace; font-weight: 700;">${escapeHtml(inquiryRef)}</td>
               </tr>
               <tr>
                 <td style="padding: 6px 0; color: #64748B; font-weight: 600;">Received At:</td>
-                <td style="padding: 6px 0; color: #475569;">${formattedDate}</td>
+                <td style="padding: 6px 0; color: #475569;">${escapeHtml(formattedDate)}</td>
               </tr>
             </table>
           </div>
@@ -873,16 +978,16 @@ app.post("/api/contact/submit", async (req, res) => {
             <h3 style="margin: 0 0 10px 0; font-size: 14px; color: #0F2D5C; font-weight: 800; border-bottom: 2px solid #0F2D5C; padding-bottom: 6px;">
               Inquiry / Message Details
             </h3>
-            <div style="background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; padding: 18px; font-size: 14px; color: #1E293B; line-height: 1.7; white-space: pre-wrap;">${inquiryMessage}</div>
+            <div style="background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; padding: 18px; font-size: 14px; color: #1E293B; line-height: 1.7; white-space: pre-wrap;">${safeMessage}</div>
           </div>
 
           <!-- Action Notice -->
           <div style="background-color: #F0FDF4; border: 1px solid #BBF7D0; border-radius: 10px; padding: 16px; margin-bottom: 16px;">
             <p style="margin: 0; font-size: 13px; color: #166534; font-weight: 700;">
-              ✓ You can reply directly to this email to respond to ${senderName}.
+              ✓ You can reply directly to this email to respond to ${safeName}.
             </p>
             <p style="margin: 4px 0 0 0; font-size: 12px; color: #15803D;">
-              The sender's email (${senderEmail}) is set as the direct Reply-To address.
+              The sender's email (${safeEmail}) is set as the direct Reply-To address.
             </p>
           </div>
 
@@ -894,7 +999,7 @@ app.post("/api/contact/submit", async (req, res) => {
             Smart Link Computer Business (RC 9347502) • Automated Communications Desk
           </p>
           <p style="margin: 4px 0 0 0; font-size: 11px; color: #94A3B8;">
-            Secured under Nigeria Data Protection Act (NDPA) 2023. Delivered to: ${adminTargetEmail}
+            Secured under Nigeria Data Protection Act (NDPA) 2023. Delivered to: ${safeAdminTargetEmail}
           </p>
         </div>
 
@@ -909,7 +1014,7 @@ app.post("/api/contact/submit", async (req, res) => {
     <html>
     <head>
       <meta charset="utf-8">
-      <title>We Received Your Message - ${inquiryRef}</title>
+      <title>We Received Your Message - ${escapeHtml(inquiryRef)}</title>
     </head>
     <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; color: #111827; background-color: #F1F5F9; margin: 0; padding: 24px 12px;">
       <div style="max-width: 640px; margin: 0 auto; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.05);">
@@ -923,17 +1028,17 @@ app.post("/api/contact/submit", async (req, res) => {
             Thank you for contacting SmartLink Nigeria
           </h1>
           <p style="color: #94A3B8; margin: 4px 0 0 0; font-size: 13px;">
-            We have received your message and assigned tracking ticket: <strong style="color: #FDE047;">${inquiryRef}</strong>
+            We have received your message and assigned tracking ticket: <strong style="color: #FDE047;">${escapeHtml(inquiryRef)}</strong>
           </p>
         </div>
 
         <div style="padding: 24px;">
 
           <p style="font-size: 14px; color: #334155; margin-top: 0;">
-            Hello <strong>${senderName}</strong>,
+            Hello <strong>${safeName}</strong>,
           </p>
           <p style="font-size: 14px; color: #334155; line-height: 1.7;">
-            Thank you for reaching out to <strong>Smart Link Nigeria</strong>. Our support team and operations desk have logged your inquiry under reference <strong>${inquiryRef}</strong>.
+            Thank you for reaching out to <strong>Smart Link Nigeria</strong>. Our support team and operations desk have logged your inquiry under reference <strong>${escapeHtml(inquiryRef)}</strong>.
           </p>
 
           <!-- Status Card -->
@@ -941,12 +1046,12 @@ app.post("/api/contact/submit", async (req, res) => {
             <h3 style="margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; color: #0F2D5C; font-weight: 800; letter-spacing: 0.5px;">
               Summary of Your Submission
             </h3>
-            <p style="margin: 0 0 4px 0; font-size: 13px;"><strong>Ticket Reference:</strong> <code style="background: #E2E8F0; padding: 2px 6px; border-radius: 4px; font-weight: 700;">${inquiryRef}</code></p>
-            <p style="margin: 0 0 4px 0; font-size: 13px;"><strong>Department / Subject:</strong> ${inquirySubject}</p>
-            <p style="margin: 0 0 4px 0; font-size: 13px;"><strong>Date:</strong> ${formattedDate}</p>
+            <p style="margin: 0 0 4px 0; font-size: 13px;"><strong>Ticket Reference:</strong> <code style="background: #E2E8F0; padding: 2px 6px; border-radius: 4px; font-weight: 700;">${escapeHtml(inquiryRef)}</code></p>
+            <p style="margin: 0 0 4px 0; font-size: 13px;"><strong>Department / Subject:</strong> ${safeSubject}</p>
+            <p style="margin: 0 0 4px 0; font-size: 13px;"><strong>Date:</strong> ${escapeHtml(formattedDate)}</p>
             <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #E2E8F0;">
               <strong style="font-size: 12px; color: #64748B;">Message Excerpt:</strong>
-              <p style="margin: 4px 0 0 0; font-size: 13px; color: #1E293B; font-style: italic;">"${inquiryMessage.length > 200 ? inquiryMessage.substring(0, 200) + '...' : inquiryMessage}"</p>
+              <p style="margin: 4px 0 0 0; font-size: 13px; color: #1E293B; font-style: italic;">"${safeExcerpt}"</p>
             </div>
           </div>
 
@@ -965,7 +1070,7 @@ app.post("/api/contact/submit", async (req, res) => {
           </p>
 
           <div style="text-align: center; margin: 24px 0 12px 0;">
-            <a href="https://wa.me/2349047738212?text=Hello%20SmartLink%20Support,%20I%20have%20an%20inquiry%20regarding%20ticket%20${inquiryRef}"
+            <a href="https://wa.me/2349047738212?text=Hello%20SmartLink%20Support,%20I%20have%20an%20inquiry%20regarding%20ticket%20${encodeURIComponent(inquiryRef)}"
                style="display: inline-block; background-color: #0F2D5C; color: #FFFFFF; padding: 12px 24px; border-radius: 10px; text-decoration: none; font-weight: 700; font-size: 13px;">
               Chat on WhatsApp (+234 904 773 8212)
             </a>
@@ -1019,13 +1124,13 @@ app.post("/api/contact/submit", async (req, res) => {
 });
 
 // Admin Inquiries API Endpoints
-app.get("/api/admin/contact-inquiries", async (req, res) => {
+app.get("/api/admin/contact-inquiries", requireAdmin, async (req, res) => {
   const db = readDB();
   const inquiries = db.contactInquiries || [];
   res.json({ success: true, inquiries });
 });
 
-app.patch("/api/admin/contact-inquiries/:id", async (req, res) => {
+app.patch("/api/admin/contact-inquiries/:id", requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { status } = req.body;
   const db = readDB();
@@ -1044,7 +1149,7 @@ app.patch("/api/admin/contact-inquiries/:id", async (req, res) => {
   res.json({ success: true, inquiry: db.contactInquiries[index] });
 });
 
-app.delete("/api/admin/contact-inquiries/:id", async (req, res) => {
+app.delete("/api/admin/contact-inquiries/:id", requireAdmin, async (req, res) => {
   const { id } = req.params;
   const db = readDB();
   if (!db.contactInquiries) db.contactInquiries = [];

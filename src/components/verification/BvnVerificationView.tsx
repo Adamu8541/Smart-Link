@@ -341,7 +341,7 @@ export const BvnVerificationView: React.FC<BvnVerificationViewProps> = ({
   );
 
   return (
-    <div className="w-full max-w-xl mx-auto bg-white rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden font-sans select-text">
+    <div className="w-full max-w-xl mx-auto my-auto bg-white rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden font-sans select-text">
       {/* 1. Top Header Banner - SmartLink NG Navy Gradient */}
       <div className="bg-gradient-to-r from-[#0F2D5C] via-[#1E3A8A] to-[#0F2D5C] p-5 text-white flex items-center justify-between shadow-xs">
         <div className="flex items-center gap-3.5">

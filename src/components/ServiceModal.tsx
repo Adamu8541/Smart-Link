@@ -79,13 +79,9 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
 
   if (!service) return null;
 
-  const renderModalContainer = (content: React.ReactNode, maxWidth = "max-w-xl") => (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-[#111827]/70 backdrop-blur-xs animate-fade-in overflow-hidden">
-      <div className={`w-full ${maxWidth} max-h-[82dvh] sm:max-h-[86vh] flex flex-col overflow-hidden rounded-2xl sm:rounded-3xl bg-white shadow-2xl border border-slate-200`}>
-        <div className="overflow-y-auto flex-1 w-full">
-          {content}
-        </div>
-      </div>
+  const renderModalContainer = (content: React.ReactNode) => (
+    <div className="fixed inset-0 z-50 overflow-y-auto flex items-start justify-center p-2 sm:p-4 bg-[#111827]/70 backdrop-blur-xs animate-fade-in">
+      {content}
     </div>
   );
 
@@ -95,8 +91,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
         currentUser={currentUser}
         onBackToDashboard={onClose}
         onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-      />,
-      "max-w-4xl"
+      />
     );
   }
 
@@ -109,8 +104,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
         currentUser={currentUser}
         onClose={onClose}
         onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-      />,
-      "max-w-3xl"
+      />
     );
   }
 
@@ -122,7 +116,6 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
     serviceCategoryStr === "EDUCATION" ||
     service.id.startsWith("vtu_") ||
     service.id.startsWith("bill_") ||
-    service.id.includes("airtime") ||
     service.id.includes("data") ||
     service.id.includes("electricity") ||
     service.id.includes("cable") ||
@@ -135,7 +128,6 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
     service.id.includes("internet");
 
   const getBillCategory = (svcId: string): BillCategoryType => {
-    if (svcId.includes("airtime")) return "AIRTIME";
     if (svcId.includes("data")) return "DATA";
     if (svcId.includes("electricity") || svcId.includes("power")) return "ELECTRICITY";
     if (svcId.includes("cable") || svcId.includes("dstv") || svcId.includes("gotv")) return "CABLE_TV";
@@ -145,7 +137,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
     if (svcId.includes("water")) return "WATER";
     if (svcId.includes("waste") || svcId.includes("lawma")) return "WASTE";
     if (svcId.includes("tax") || svcId.includes("levy") || svcId.includes("govt")) return "GOVERNMENT";
-    return "AIRTIME";
+    return "DATA";
   };
 
   const getBillProviderCode = (svcId: string): string | undefined => {
@@ -166,8 +158,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
         initialProviderCode={initialProviderCode}
         onBackToDashboard={onClose}
         onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-      />,
-      "max-w-4xl"
+      />
     );
   }
 
@@ -207,8 +198,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           serviceTitle={service.name}
           onBackToDashboard={onClose}
           onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-        />,
-        "max-w-xl"
+        />
       );
     }
 
@@ -222,8 +212,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           serviceId={service.id}
           onBackToDashboard={onClose}
           onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-        />,
-        "max-w-xl"
+        />
       );
     }
     if (vType === "BVN") {
@@ -233,8 +222,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           userEmail={currentUser.email}
           onBackToDashboard={onClose}
           onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-        />,
-        "max-w-xl"
+        />
       );
     }
     if (vType === "CAC") {
@@ -244,8 +232,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           userEmail={currentUser.email}
           onBackToDashboard={onClose}
           onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-        />,
-        "max-w-xl"
+        />
       );
     }
     if (vType === "TIN") {
@@ -255,8 +242,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           userEmail={currentUser.email}
           onBackToDashboard={onClose}
           onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-        />,
-        "max-w-xl"
+        />
       );
     }
     if (vType === "BANK_ACCOUNT") {
@@ -266,8 +252,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           userEmail={currentUser.email}
           onBackToDashboard={onClose}
           onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-        />,
-        "max-w-xl"
+        />
       );
     }
     return renderModalContainer(
@@ -277,13 +262,12 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
         initialServiceType={vType}
         onClose={onClose}
         onBalanceUpdate={() => onRefreshUser(currentUser.uid)}
-      />,
-      "max-w-xl"
+      />
     );
   }
 
   const handleInputChange = (fieldName: string, value: string) => {
-    if (fieldName === "phoneNumber" && (service?.id.includes("airtime") || service?.id.includes("data") || service?.category === "VTU")) {
+    if (fieldName === "phoneNumber" && (service?.id.includes("data") || service?.category === "VTU")) {
       let digits = value.replace(/\D/g, "");
       if (digits.length > 0 && !digits.startsWith("0")) return;
       if (digits.length > 11) digits = digits.slice(0, 11);
@@ -315,7 +299,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
       return;
     }
 
-    if (service && (service.id.includes("airtime") || service.id.includes("data") || service.id === "vtu_airtime" || service.id === "vtu_data")) {
+    if (service && (service.id.includes("data") || service.id === "vtu_data")) {
       const phone = formData["phoneNumber"] || "";
       if (phone.length !== 11 || !phone.startsWith("0") || !/^\d{11}$/.test(phone)) {
         setError("Phone number must be exactly 11 digits, start with 0, and contain only numbers.");
@@ -371,15 +355,6 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           profileCode: formData["profileCode"] || formData["examNumber"] || formData["phoneNumber"],
           phoneNumber: formData["phoneNumber"] || currentUser?.phoneNumber,
         };
-      } else if (service.id === "vtu_airtime") {
-        endpoint = "/api/services/vtu";
-        payload = {
-          ...payload,
-          type: "AIRTIME",
-          provider: formData["provider"],
-          phoneNumber: formData["phoneNumber"],
-          amount: totalCost,
-        };
       } else if (service.id === "vtu_data") {
         endpoint = "/api/services/vtu";
         payload = {
@@ -413,7 +388,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
           phoneNumber: formData["phoneNumber"] || currentUser?.phoneNumber,
         };
       } else {
-        throw new Error(`Automated purchasing is only supported for verified API services (Airtime, Data, Electricity, Cable TV, and Exam PINs). Please contact support for ${service.name}.`);
+        throw new Error(`Automated purchasing is only supported for verified API services (Data, Electricity, Cable TV, and Exam PINs). Please contact support for ${service.name}.`);
       }
 
       const authHeaders = await getAuthHeaders(currentUser.uid);
@@ -618,7 +593,7 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
                   <div>
                     <strong className="text-[11px] sm:text-xs">Account Sign In Required</strong>
                     <p className="mt-0.5 font-light leading-snug text-[10.5px] sm:text-[11px]">
-                      You are not logged in. To buy scratch cards, purchase data/airtime, or perform identity verifications, please sign in or register an account.
+                      You are not logged in. To buy scratch cards, purchase data bundles, pay utility bills, or perform identity verifications, please sign in or register an account.
                     </p>
                   </div>
                 </div>
@@ -639,15 +614,15 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
                     service.id.startsWith("tax_") ||
                     service.id === "id_tax_id_search" ||
                     service.id === "id_cac_registration";
-                  const isAirtimeOrDataPhone =
-                    (service.id.includes("airtime") || service.id.includes("data") || service.category === "VTU") &&
+                  const isVtuDataPhone =
+                    (service.id.includes("data") || service.category === "VTU") &&
                     f.name === "phoneNumber";
 
                   return (
                     <div key={f.name} className="space-y-1">
-                      <label htmlFor={uniqueFieldId} className={isAirtimeOrDataPhone ? "text-[11px] font-normal text-gray-400/35 dark:text-gray-500/35 select-none flex justify-between" : "text-[11px] sm:text-xs font-semibold text-[#4B5563] flex justify-between"}>
-                        {isAirtimeOrDataPhone ? "Phone Number" : f.label}
-                        {f.required && !isAirtimeOrDataPhone && <span className="text-[#0F2D5C] text-[10px]">* Required</span>}
+                      <label htmlFor={uniqueFieldId} className={isVtuDataPhone ? "text-[11px] font-normal text-gray-400/35 dark:text-gray-500/35 select-none flex justify-between" : "text-[11px] sm:text-xs font-semibold text-[#4B5563] flex justify-between"}>
+                        {isVtuDataPhone ? "Phone Number" : f.label}
+                        {f.required && !isVtuDataPhone && <span className="text-[#0F2D5C] text-[10px]">* Required</span>}
                       </label>
 
                       {f.type === "select" ? (
@@ -678,26 +653,26 @@ export default function ServiceModal({ service, onClose, currentUser, onRefreshU
                         />
                       ) : (
                         <input
-                          type={isAirtimeOrDataPhone ? "tel" : f.type}
-                          inputMode={isAirtimeOrDataPhone ? "numeric" : undefined}
-                          pattern={isAirtimeOrDataPhone ? "[0-9]*" : undefined}
-                          maxLength={isAirtimeOrDataPhone ? 11 : undefined}
+                          type={isVtuDataPhone ? "tel" : f.type}
+                          inputMode={isVtuDataPhone ? "numeric" : undefined}
+                          pattern={isVtuDataPhone ? "[0-9]*" : undefined}
+                          maxLength={isVtuDataPhone ? 11 : undefined}
                           id={uniqueFieldId}
                           value={formData[f.name] || ""}
                           onChange={(e) => handleInputChange(f.name, e.target.value)}
-                          onKeyDown={isAirtimeOrDataPhone ? (e) => {
+                          onKeyDown={isVtuDataPhone ? (e) => {
                             if (["Backspace", "Delete", "Tab", "Escape", "Enter", "ArrowLeft", "ArrowRight"].includes(e.key) || e.ctrlKey || e.metaKey) return;
                             if (!/^\d$/.test(e.key)) { e.preventDefault(); return; }
                             if (!formData[f.name] && e.key !== "0") { e.preventDefault(); return; }
                           } : undefined}
-                          placeholder={isAirtimeOrDataPhone ? "" : (isTaxOrCacService ? undefined : f.placeholder)}
+                          placeholder={isVtuDataPhone ? "" : (isTaxOrCacService ? undefined : f.placeholder)}
                           autoComplete="off"
                           autoCorrect="off"
                           autoCapitalize="off"
                           spellCheck={false}
-                          data-lpignore={isAirtimeOrDataPhone ? "true" : undefined}
+                          data-lpignore={isVtuDataPhone ? "true" : undefined}
                           required={f.required}
-                          className={`w-full px-2.5 py-1.5 sm:py-2 rounded-lg border border-[#E5E7EB] text-xs sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#0F2D5C] focus:border-[#0F2D5C] bg-white ${isAirtimeOrDataPhone ? "placeholder:text-gray-300/20" : ""}`}
+                          className={`w-full px-2.5 py-1.5 sm:py-2 rounded-lg border border-[#E5E7EB] text-xs sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#0F2D5C] focus:border-[#0F2D5C] bg-white ${isVtuDataPhone ? "placeholder:text-gray-300/20" : ""}`}
                         />
                       )}
                     </div>

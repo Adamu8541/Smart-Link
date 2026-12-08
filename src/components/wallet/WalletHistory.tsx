@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { createPortal } from "react-dom";
 import { Search, Filter, History, X, Download, CheckCircle2, AlertCircle, Clock, RefreshCw, FileText } from "lucide-react";
 import { WalletTransaction } from "../../types";
 import { TransactionItem } from "./TransactionItem";
@@ -131,9 +132,10 @@ export const WalletHistory: React.FC<WalletHistoryProps> = ({
       )}
 
       {/* Digital Receipt Modal Dialog */}
-      {selectedTx && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#111827]/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-2xl p-6 shadow-2xl space-y-5 relative overflow-hidden">
+      {selectedTx &&
+        createPortal(
+          <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-4 bg-[#111827]/60 backdrop-blur-xs overflow-y-auto">
+            <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-2xl p-6 shadow-2xl space-y-5 relative overflow-hidden my-auto">
             <button
               type="button"
               onClick={() => setSelectedTx(null)}
@@ -211,8 +213,9 @@ export const WalletHistory: React.FC<WalletHistoryProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

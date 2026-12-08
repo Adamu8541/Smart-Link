@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import {
   ShieldAlert,
   Lock,
@@ -122,7 +123,16 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    // OTP requirement removed project-wide - allow direct authorization
+    if (method === "OTP") {
+      if (!otpCode || !/^\d{6}$/.test(otpCode.trim())) {
+        setErrorMsg("Please request and enter the 6-digit verification code sent to your email.");
+        return;
+      }
+    } else if (!password || !password.trim()) {
+      setErrorMsg("Please enter your current account password to continue.");
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       soundFx.playTapSound();
@@ -151,10 +161,10 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-4 bg-black/60 backdrop-blur-sm overflow-y-auto">
       <div
-        className={`w-full max-w-md rounded-2xl shadow-2xl border overflow-hidden transition-all ${
+        className={`w-full max-w-md rounded-2xl shadow-2xl border overflow-hidden transition-all my-auto ${
           isDarkMode
             ? "bg-slate-900 border-slate-700 text-slate-100"
             : "bg-white border-slate-200 text-slate-900"
@@ -362,6 +372,7 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
           </form>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

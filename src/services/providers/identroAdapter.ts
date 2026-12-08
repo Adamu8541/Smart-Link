@@ -745,13 +745,11 @@ export class IdentroAdapter implements ProviderAdapter {
 
         if (vType === "CAC_ADVANCE" || vType === "CAC_ADVANCED" || vType.includes("ADVANCE")) {
           candidatePaths = [
-            "/api/v1/merchant-api/cac/advance",
-            "/merchant-api/cac/advance",
             "/api/v1/merchant-api/cac/verify",
             "/merchant-api/cac/verify",
           ];
           payload = {
-            serviceType: "CAC_ADVANCED_VERIFICATION",
+            serviceType: "CAC_BASIC_VERIFICATION",
             registrationNumber: formattedReg,
             companyType,
             consentCaptured: true,

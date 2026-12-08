@@ -83,6 +83,28 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
                 <span>+234 808 549 0982 | WhatsApp: +234 904 773 8212</span>
               </div>
             </div>
+
+            <div className="pt-2">
+              <a
+                id="footer-google-play-badge"
+                href="https://play.google.com/store/apps/details?id=ng.com.smartlinkng"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Download SmartLink NG Android app on Google Play"
+                className="inline-flex items-center gap-2.5 px-3.5 py-2 min-h-[44px] rounded-xl bg-[#111827] hover:bg-[#0F2D5C] text-white border border-[#1F2937] shadow-2xs transition-colors whitespace-nowrap shrink-0 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[#0F2D5C]"
+              >
+                <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M3.61 1.814L13.793 12 3.61 22.186a1.75 1.75 0 0 1-.485-1.22V3.034c0-.463.175-.893.485-1.22z" />
+                  <path fill="#34A853" d="M17.245 8.548L13.793 12l3.452 3.452 3.896-2.222a1.4 1.4 0 0 0 0-2.46l-3.896-2.222z" />
+                  <path fill="#FBBC05" d="M13.793 12L3.61 22.186c.353.37.878.525 1.448.2l12.187-6.934L13.793 12z" />
+                  <path fill="#EA4335" d="M17.245 8.548L5.058 1.614c-.57-.325-1.095-.17-1.448.2L13.793 12l3.452-3.452z" />
+                </svg>
+                <span className="text-left leading-tight">
+                  <span className="block text-[9px] font-medium text-slate-300">Get it on</span>
+                  <span className="block text-xs font-bold text-white">Google Play</span>
+                </span>
+              </a>
+            </div>
           </div>
 
           {/* Column 3: Company */}
@@ -141,7 +163,7 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
                         if (onOpenApiDocs) onOpenApiDocs();
                         else window.dispatchEvent(new CustomEvent("navigate_view", { detail: "PUBLIC_API_DOCS" }));
                       } else {
-                        onNavigateSection("services-section");
+                        onLogin();
                       }
                     }}
                     className="text-[#374151] hover:text-[#0F2D5C] transition-colors cursor-pointer bg-transparent border-none py-1 px-0.5 text-left font-medium flex items-center text-xs"
@@ -168,6 +190,9 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
                 { label: "Payment Terms", docId: "payment-terms" },
                 { label: "Cookie Policy", docId: "cookie-policy" },
                 { label: "KYC & Verification", docId: "kyc-notice" },
+                { label: "Regulatory Compliance", docId: "compliance" },
+                { label: "Security Architecture", docId: "security" },
+                { label: "SLA & Uptime", docId: "sla" },
                 { label: "Acceptable Use", docId: "acceptable-use" },
                 { label: "Data Protection", docId: "data-protection" },
                 { label: "Government Disclaimer", docId: "disclaimer" },
@@ -404,8 +429,8 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
                   {/* 4 Core Pillars Grid */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-[11px]">
                     <div className="p-3 bg-white border border-[#E5E7EB] rounded-xl space-y-1">
-                      <span className="font-bold text-[#0F2D5C]">1. Automated Telecoms</span>
-                      <p className="text-slate-600">SME &amp; Corporate data, bulk airtime VTU for MTN, Airtel, Glo &amp; 9mobile with instant auto-delivery.</p>
+                      <span className="font-bold text-[#0F2D5C]">1. Automated Data Bundles</span>
+                      <p className="text-slate-600">SME &amp; Corporate mobile data bundles for MTN, Airtel, Glo &amp; 9mobile with instant auto-delivery.</p>
                     </div>
                     <div className="p-3 bg-white border border-[#E5E7EB] rounded-xl space-y-1">
                       <span className="font-bold text-[#0F2D5C]">2. Electricity &amp; TV</span>

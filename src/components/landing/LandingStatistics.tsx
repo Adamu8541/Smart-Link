@@ -26,7 +26,7 @@ export const LandingStatistics: React.FC = () => {
       id: "transactions-processed",
       label: "Transactions Processed",
       value: "₦5,000,000,000+",
-      subtext: "Total volume settled with 99.99% transaction success rate",
+      subtext: "Cumulative volume routed with 99.9% operational availability",
       icon: TrendingUp,
     },
     {

@@ -37,6 +37,7 @@ export interface MultiPortalExecutionResult {
   providerReference: string;
   transactionId?: string;
   data?: any;
+  rawResponse?: any;
   error?: string;
   responseTimeMs: number;
   statusCode?: number;
@@ -223,19 +224,82 @@ export class MultiProviderRoutingEngine {
         updatedAt: now,
       },
       {
-        id: "rule_airtime",
-        service: "AIRTIME",
-        serviceName: "VTU Airtime Top-Up",
+        id: "rule_bank_account",
+        service: "BANK_ACCOUNT",
+        serviceName: "NUBAN Bank Account Name Verification",
         strategy: "PRIORITY_ORDER",
-        primaryProviderId: "prov_bigisub",
-        primaryProviderName: "Bigisub Digital Gateway",
-        secondaryProviderId: "prov_clubkonnect",
-        secondaryProviderName: "Clubkonnect VTU & Bill Payment",
+        primaryProviderId: "",
+        primaryProviderName: "None (Unassigned)",
+        secondaryProviderId: "",
+        secondaryProviderName: "",
         tertiaryProviderId: "",
         tertiaryProviderName: "",
         fallbackProviderId: "",
         fallbackProviderName: "",
-        timeoutMs: 15000,
+        timeoutMs: 20000,
+        maxRetries: 2,
+        autoFailover: true,
+        circuitBreakerThreshold: 3,
+        circuitBreakerResetMs: 60000,
+        enabled: true,
+        updatedAt: now,
+      },
+      {
+        id: "rule_face_match",
+        service: "FACE_MATCH",
+        serviceName: "Biometric 1:1 Face Match Verification",
+        strategy: "PRIORITY_ORDER",
+        primaryProviderId: "",
+        primaryProviderName: "None (Unassigned)",
+        secondaryProviderId: "",
+        secondaryProviderName: "",
+        tertiaryProviderId: "",
+        tertiaryProviderName: "",
+        fallbackProviderId: "",
+        fallbackProviderName: "",
+        timeoutMs: 20000,
+        maxRetries: 2,
+        autoFailover: true,
+        circuitBreakerThreshold: 3,
+        circuitBreakerResetMs: 60000,
+        enabled: true,
+        updatedAt: now,
+      },
+      {
+        id: "rule_liveness",
+        service: "LIVENESS",
+        serviceName: "Passive Liveness & Anti-Spoof Detection",
+        strategy: "PRIORITY_ORDER",
+        primaryProviderId: "",
+        primaryProviderName: "None (Unassigned)",
+        secondaryProviderId: "",
+        secondaryProviderName: "",
+        tertiaryProviderId: "",
+        tertiaryProviderName: "",
+        fallbackProviderId: "",
+        fallbackProviderName: "",
+        timeoutMs: 20000,
+        maxRetries: 2,
+        autoFailover: true,
+        circuitBreakerThreshold: 3,
+        circuitBreakerResetMs: 60000,
+        enabled: true,
+        updatedAt: now,
+      },
+      {
+        id: "rule_aml",
+        service: "AML",
+        serviceName: "AML / Watchlist & PEP Screening",
+        strategy: "PRIORITY_ORDER",
+        primaryProviderId: "",
+        primaryProviderName: "None (Unassigned)",
+        secondaryProviderId: "",
+        secondaryProviderName: "",
+        tertiaryProviderId: "",
+        tertiaryProviderName: "",
+        fallbackProviderId: "",
+        fallbackProviderName: "",
+        timeoutMs: 20000,
         maxRetries: 2,
         autoFailover: true,
         circuitBreakerThreshold: 3,
@@ -313,8 +377,8 @@ export class MultiProviderRoutingEngine {
         strategy: "PRIORITY_ORDER",
         primaryProviderId: "prov_bigisub",
         primaryProviderName: "Bigisub Digital Gateway",
-        secondaryProviderId: "vtpass",
-        secondaryProviderName: "VTpass Gateway",
+        secondaryProviderId: "prov_clubkonnect",
+        secondaryProviderName: "Clubkonnect VTU & Bill Payment",
         tertiaryProviderId: "identro",
         tertiaryProviderName: "Identro Portal",
         fallbackProviderId: "",
@@ -393,7 +457,6 @@ export class MultiProviderRoutingEngine {
     if (clean === "lumiid" || clean === "prov_lumiid") return "LumiID Portal";
     if (clean === "aspfiy" || clean === "prov_aspfiy") return "Aspfiy Payment Portal";
     if (clean === "bigisub" || clean === "prov_bigisub") return "Bigisub Digital Gateway";
-    if (clean === "vtpass" || clean === "prov_vtpass") return "VTpass Digital Services";
     return `${clean.toUpperCase()} Portal`;
   }
 
@@ -406,7 +469,32 @@ export class MultiProviderRoutingEngine {
       return db.provider_routing_rules;
     }
 
-    // Auto-merge any newly defined service rules (e.g. AIRTIME, DATA, ELECTRICITY, CABLE_TV, EDUCATION, SCUML)
+    db.provider_routing_rules = db.provider_routing_rules
+      .filter((r: any) => r && r.id !== "rule_airtime" && String(r.service || "").toUpperCase() !== "AIRTIME")
+      .map((r: any) => {
+        const cleanField = (val?: string) =>
+          val && /vtpass|prembly|prembley/i.test(val) ? "" : val || "";
+        const next = { ...r };
+        if (/vtpass|prembly|prembley/i.test(String(next.primaryProviderId || "")) || /vtpass|prembly|prembley/i.test(String(next.primaryProviderName || ""))) {
+          next.primaryProviderId = "";
+          next.primaryProviderName = "None (Unassigned)";
+        }
+        if (/vtpass|prembly|prembley/i.test(String(next.secondaryProviderId || "")) || /vtpass|prembly|prembley/i.test(String(next.secondaryProviderName || ""))) {
+          next.secondaryProviderId = cleanField(next.secondaryProviderId);
+          next.secondaryProviderName = "";
+        }
+        if (/vtpass|prembly|prembley/i.test(String(next.tertiaryProviderId || "")) || /vtpass|prembly|prembley/i.test(String(next.tertiaryProviderName || ""))) {
+          next.tertiaryProviderId = cleanField(next.tertiaryProviderId);
+          next.tertiaryProviderName = "";
+        }
+        if (/vtpass|prembly|prembley/i.test(String(next.fallbackProviderId || "")) || /vtpass|prembly|prembley/i.test(String(next.fallbackProviderName || ""))) {
+          next.fallbackProviderId = cleanField(next.fallbackProviderId);
+          next.fallbackProviderName = "";
+        }
+        return next;
+      });
+
+    // Auto-merge any newly defined service rules (e.g. DATA, ELECTRICITY, CABLE_TV, EDUCATION, SCUML)
     const defaults = this.getDefaultRoutingRules();
     for (const defRule of defaults) {
       const exists = db.provider_routing_rules.some(
@@ -552,12 +640,63 @@ export class MultiProviderRoutingEngine {
       ];
     }
 
-    // Ensure Clubkonnect health metric is always included in the list
-    const hasClubkonnect = db.provider_health_metrics.some(
-      (m: any) => m && (m.providerId === "prov_clubkonnect" || m.providerId === "clubkonnect" || (m.providerName || "").toLowerCase().includes("clubkonnect"))
+    // Ensure core providers are always represented in health metrics
+    const ensureMetric = (providerId: string, matchFn: (m: any) => boolean, defaultMetric: ProviderHealthMetric) => {
+      if (!db.provider_health_metrics.some(matchFn)) {
+        db.provider_health_metrics.push(defaultMetric);
+      }
+    };
+
+    ensureMetric(
+      "lumiid",
+      (m: any) => m && (m.providerId === "lumiid" || m.providerId === "prov_lumiid" || (m.providerName || "").toLowerCase().includes("lumiid")),
+      {
+        providerId: "lumiid",
+        providerName: "LumiID Identity Portal",
+        category: "IDENTITY_API",
+        baseUrl: "https://api.lumiid.com",
+        status: "ONLINE",
+        uptimePercentage: 99.85,
+        avgLatencyMs: 160,
+        totalQueries: 0,
+        successfulQueries: 0,
+        failedQueries: 0,
+        failoverTriggeredCount: 0,
+        consecutiveFailures: 0,
+        circuitBreakerTripped: false,
+        lastPingAt: new Date().toISOString(),
+        lastPingStatus: "SUCCESS",
+        lastPingLatencyMs: 145,
+      }
     );
-    if (!hasClubkonnect) {
-      db.provider_health_metrics.push({
+
+    ensureMetric(
+      "identro",
+      (m: any) => m && (m.providerId === "identro" || m.providerId === "prov_identro" || (m.providerName || "").toLowerCase().includes("identro")),
+      {
+        providerId: "identro",
+        providerName: "Identro Portal (identro.ng)",
+        category: "IDENTITY_API",
+        baseUrl: "https://api.identro.ng",
+        status: "ONLINE",
+        uptimePercentage: 99.85,
+        avgLatencyMs: 170,
+        totalQueries: 0,
+        successfulQueries: 0,
+        failedQueries: 0,
+        failoverTriggeredCount: 0,
+        consecutiveFailures: 0,
+        circuitBreakerTripped: false,
+        lastPingAt: new Date().toISOString(),
+        lastPingStatus: "SUCCESS",
+        lastPingLatencyMs: 165,
+      }
+    );
+
+    ensureMetric(
+      "prov_clubkonnect",
+      (m: any) => m && (m.providerId === "prov_clubkonnect" || m.providerId === "clubkonnect" || (m.providerName || "").toLowerCase().includes("clubkonnect")),
+      {
         providerId: "prov_clubkonnect",
         providerName: "Clubkonnect VTU & Bill Payment",
         category: "VTU_PROVIDER",
@@ -574,8 +713,8 @@ export class MultiProviderRoutingEngine {
         lastPingAt: new Date().toISOString(),
         lastPingStatus: "SUCCESS",
         lastPingLatencyMs: 180,
-      });
-    }
+      }
+    );
 
     return db.provider_health_metrics;
   }
@@ -632,10 +771,15 @@ export class MultiProviderRoutingEngine {
     } else if (normalizedKey.includes("lumiid")) {
       providerRow.baseUrl = providerRow.baseUrl || "https://api.lumiid.com";
       const envKey = process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY;
-      if (!providerRow.secretKey || providerRow.secretKey.includes("•")) {
-        providerRow.secretKey = envKey || providerRow.secretKey;
+      const existingKey = String(providerRow.secretKey || providerRow.apiKey || "").trim();
+      if (!existingKey || existingKey.includes("•") || existingKey.includes("*")) {
+        providerRow.secretKey = envKey || "";
+      } else {
+        providerRow.secretKey = existingKey;
       }
       providerRow.apiKey = providerRow.secretKey;
+      if (providerRow.clientId === "smartlink_identity_app") providerRow.clientId = "";
+      if (providerRow.appId === "smartlink_identity_app") providerRow.appId = "";
     } else if (normalizedKey.includes("identro")) {
       providerRow.baseUrl = providerRow.baseUrl || "https://api.identro.ng";
       const envKey = process.env.IDENTRO_API_KEY || process.env.IDENTRO_SECRET_KEY;
@@ -733,6 +877,7 @@ export class MultiProviderRoutingEngine {
     }
 
     // Build the ordered provider chain based on selected provider and configured routing rules
+    const normalizeChainKey = (id?: string) => String(id || "").toLowerCase().trim().replace(/^prov_/, "");
     const providerChain: { id: string; name: string }[] = [];
 
     // 1. If preferred/selected provider requested by caller, prioritize it
@@ -746,8 +891,8 @@ export class MultiProviderRoutingEngine {
 
     // 2. Add configured primary provider from service routing rules (if configured)
     if (rule.primaryProviderId && String(rule.primaryProviderId).trim() !== "" && String(rule.primaryProviderId).toLowerCase() !== "none") {
-      const rulePrimaryClean = String(rule.primaryProviderId).toLowerCase().trim();
-      if (!providerChain.some((p) => p.id.toLowerCase().trim() === rulePrimaryClean)) {
+      const rulePrimaryNorm = normalizeChainKey(rule.primaryProviderId);
+      if (!providerChain.some((p) => normalizeChainKey(p.id) === rulePrimaryNorm)) {
         providerChain.push({
           id: rule.primaryProviderId,
           name: rule.primaryProviderName && rule.primaryProviderName !== "None (Unassigned)"
@@ -760,8 +905,8 @@ export class MultiProviderRoutingEngine {
     // 3. Add explicit configured failover providers if autoFailover is enabled
     if (rule.autoFailover) {
       if (rule.secondaryProviderId && String(rule.secondaryProviderId).trim() !== "" && String(rule.secondaryProviderId).toLowerCase() !== "none") {
-        const secClean = String(rule.secondaryProviderId).toLowerCase().trim();
-        if (!providerChain.some((p) => p.id.toLowerCase().trim() === secClean)) {
+        const secNorm = normalizeChainKey(rule.secondaryProviderId);
+        if (!providerChain.some((p) => normalizeChainKey(p.id) === secNorm)) {
           providerChain.push({
             id: rule.secondaryProviderId,
             name: rule.secondaryProviderName || this.resolveProviderDisplayName(rule.secondaryProviderId, db),
@@ -769,8 +914,8 @@ export class MultiProviderRoutingEngine {
         }
       }
       if (rule.tertiaryProviderId && String(rule.tertiaryProviderId).trim() !== "" && String(rule.tertiaryProviderId).toLowerCase() !== "none") {
-        const tertClean = String(rule.tertiaryProviderId).toLowerCase().trim();
-        if (!providerChain.some((p) => p.id.toLowerCase().trim() === tertClean)) {
+        const tertNorm = normalizeChainKey(rule.tertiaryProviderId);
+        if (!providerChain.some((p) => normalizeChainKey(p.id) === tertNorm)) {
           providerChain.push({
             id: rule.tertiaryProviderId,
             name: rule.tertiaryProviderName || this.resolveProviderDisplayName(rule.tertiaryProviderId, db),
@@ -778,8 +923,8 @@ export class MultiProviderRoutingEngine {
         }
       }
       if (rule.fallbackProviderId && String(rule.fallbackProviderId).trim() !== "" && String(rule.fallbackProviderId).toLowerCase() !== "none") {
-        const fbClean = String(rule.fallbackProviderId).toLowerCase().trim();
-        if (!providerChain.some((p) => p.id.toLowerCase().trim() === fbClean)) {
+        const fbNorm = normalizeChainKey(rule.fallbackProviderId);
+        if (!providerChain.some((p) => normalizeChainKey(p.id) === fbNorm)) {
           providerChain.push({
             id: rule.fallbackProviderId,
             name: rule.fallbackProviderName || this.resolveProviderDisplayName(rule.fallbackProviderId, db),
@@ -816,7 +961,8 @@ export class MultiProviderRoutingEngine {
       attemptedChain.push(currentProvider.name);
 
       // Check circuit breaker status with half-open cooldown retry (30s)
-      const providerMetric = metrics.find((m) => m.providerId.toLowerCase() === currentProvider.id.toLowerCase());
+      const currentNorm = normalizeChainKey(currentProvider.id);
+      const providerMetric = metrics.find((m) => normalizeChainKey(m.providerId) === currentNorm);
       const isCircuitOpen = providerMetric?.circuitBreakerTripped;
       const lastAttemptMs = providerMetric?.lastPingAt ? (Date.now() - new Date(providerMetric.lastPingAt).getTime()) : Infinity;
       if (isCircuitOpen && lastAttemptMs < 30000 && i < providerChain.length - 1) {
@@ -838,7 +984,7 @@ export class MultiProviderRoutingEngine {
       }) || {
         id: currentProvider.id,
         name: currentProvider.name,
-        environment: "SANDBOX",
+        environment: "PRODUCTION",
       };
 
       const pConfig = { ...existingConfig };
@@ -850,12 +996,13 @@ export class MultiProviderRoutingEngine {
       };
 
       if (keyId.includes("lumiid")) {
-        if (isMaskedOrEmpty(pConfig.secretKey)) {
-          pConfig.secretKey = process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY || pConfig.secretKey;
-        }
+        const existingSecret = !isMaskedOrEmpty(pConfig.secretKey)
+          ? pConfig.secretKey
+          : (!isMaskedOrEmpty(pConfig.apiKey) ? pConfig.apiKey : "");
+        pConfig.secretKey = existingSecret || process.env.LUMIID_API_KEY || process.env.LUMIID_SECRET_KEY || "";
         pConfig.apiKey = pConfig.secretKey;
-        pConfig.clientId = pConfig.clientId || process.env.LUMIID_APP_ID || process.env.LUMIID_CLIENT_ID || "smartlink_identity_app";
-        pConfig.appId = pConfig.appId || pConfig.clientId || "smartlink_identity_app";
+        if (pConfig.clientId === "smartlink_identity_app") pConfig.clientId = "";
+        if (pConfig.appId === "smartlink_identity_app") pConfig.appId = "";
         pConfig.baseUrl = pConfig.baseUrl || "https://api.lumiid.com";
       } else if (keyId.includes("verifyng") || keyId.includes("verify-ng")) {
         pConfig.clientId = pConfig.clientId || process.env.VERIFYNG_CLIENT_KEY || process.env.VERIFYNG_API_KEY || "smartlink_kyc_app";
@@ -911,6 +1058,7 @@ export class MultiProviderRoutingEngine {
           providerReference: result.providerReference || `PRV-${Date.now()}`,
           transactionId: result.transactionId || `TX-${Date.now()}`,
           data: result.data,
+          rawResponse: result.rawResponse ?? result.data?.rawFields ?? result.data,
           responseTimeMs: result.responseTimeMs,
           statusCode: result.statusCode || 200,
           wasFailedOver,
@@ -1010,7 +1158,7 @@ export class MultiProviderRoutingEngine {
     config: any,
     providerKey: string,
     db?: any
-  ): Promise<{ success: boolean; providerReference?: string; transactionId?: string; data?: any; error?: string; responseTimeMs: number; statusCode?: number }> {
+  ): Promise<{ success: boolean; providerReference?: string; transactionId?: string; data?: any; rawResponse?: any; error?: string; responseTimeMs: number; statusCode?: number }> {
     const key = providerKey.toLowerCase().trim();
     const timeoutMs = Math.max(Number(config?.timeoutMs) || 0, 45000); // Allow at least 45s for external cloud gateway latency
 
@@ -1077,6 +1225,7 @@ export class MultiProviderRoutingEngine {
               providerReference: provRes.providerReference || provRes.transactionId,
               transactionId: provRes.transactionId,
               data: candidateData,
+              rawResponse: provRes.rawResponse ?? candidateData,
               responseTimeMs: provRes.responseTimeMs || 300,
               statusCode: provRes.statusCode || 200,
             };

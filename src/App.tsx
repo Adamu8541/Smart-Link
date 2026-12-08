@@ -235,7 +235,6 @@ export default function App() {
       (path === "/bills" ||
         path === "/electricity" ||
         path === "/data" ||
-        path === "/airtime" ||
         path === "/cable-tv" ||
         path === "/exam-pins" ||
         path === "/vtu") &&
@@ -330,7 +329,6 @@ export default function App() {
     setIsOpeningGetStarted(false);
     navigateToView("DASHBOARD");
   };
-  const [showServicesSummaryDropdown, setShowServicesSummaryDropdown] = useState<boolean>(false);
   const [showLogoutModal, setShowLogoutModal] = useState<boolean>(false);
   useModalBackHandler(showLogoutModal, "app-logout-modal", () => setShowLogoutModal(false));
 
@@ -346,7 +344,6 @@ export default function App() {
     "/bills": "PUBLIC_BILLS",
     "/electricity": "PUBLIC_BILLS",
     "/data": "PUBLIC_BILLS",
-    "/airtime": "PUBLIC_BILLS",
     "/cable-tv": "PUBLIC_BILLS",
     "/exam-pins": "PUBLIC_BILLS",
     "/vtu": "PUBLIC_BILLS",
@@ -450,14 +447,19 @@ export default function App() {
     ADMIN_DASHBOARD: "/admin/dashboard",
     ADMIN_USERS: "/admin/users",
     ADMIN_WALLET: "/admin/wallet",
+    ADMIN_PERMISSIONS: "/admin/permissions",
     ADMIN_SERVICES: "/admin/services",
+    ADMIN_PRICE_CONTROL: "/admin/prices",
     ADMIN_PROVIDERS: "/admin/providers",
     ADMIN_PROVIDER_ROUTING: "/admin/routing",
+    ADMIN_API_BUILDER: "/admin/api-builder",
+    ADMIN_RESPONSE_MAPPER: "/admin/response-mapper",
     ADMIN_TRANSACTIONS: "/admin/transactions",
     ADMIN_REFUNDS: "/admin/refunds",
     ADMIN_REPORTS: "/admin/reports",
     ADMIN_SETTINGS: "/admin/settings",
     ADMIN_SECURITY: "/admin/security",
+    ADMIN_ACTIVITY_LOGS: "/admin/activity-logs",
     ADMIN_LEGAL: "/admin/legal",
     ADMIN_SYSTEM: "/admin/system",
     ADMIN_NOTIFICATIONS: "/admin/notifications",
@@ -669,6 +671,18 @@ export default function App() {
       } else if (path === "/disclaimer") {
         setActiveLegalDocId("disclaimer");
         targetView = "LEGAL_DOCUMENT_DISCLAIMER";
+      } else if (path === "/compliance") {
+        setActiveLegalDocId("compliance");
+        targetView = "LEGAL_DOCUMENT_COMPLIANCE";
+      } else if (path === "/security") {
+        setActiveLegalDocId("security");
+        targetView = "LEGAL_DOCUMENT_SECURITY";
+      } else if (path === "/sla") {
+        setActiveLegalDocId("sla");
+        targetView = "LEGAL_DOCUMENT_SLA";
+      } else if (path === "/marketing-policy") {
+        setActiveLegalDocId("marketing-policy");
+        targetView = "LEGAL_DOCUMENT_MARKETING";
       } else if (path === "/forgot-password") targetView = "FORGOT_PASSWORD";
       else if (path === "/reset-password") targetView = "RESET_PASSWORD";
       else if (path === "/verify-email") targetView = "VERIFY_EMAIL";
@@ -1107,8 +1121,8 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Top Header for Logged-Out Public Pages (hidden on Login / Sign-up portal, Home, and Auth screens) */}
-      {!currentUser && !["HOME", "DASHBOARD", "FORGOT_PASSWORD", "RESET_PASSWORD", "VERIFY_EMAIL", "AUTH_ACTION", "ADMIN_LOGIN", "ADMIN_DASHBOARD"].includes(currentView) && (
+      {/* Top Header for Logged-Out Public Pages (hidden on Login / Sign-up portal, Home, Auth, and Admin screens) */}
+      {!currentUser && !currentView.startsWith("ADMIN_") && !["HOME", "DASHBOARD", "FORGOT_PASSWORD", "RESET_PASSWORD", "VERIFY_EMAIL", "AUTH_ACTION"].includes(currentView) && (
         <header className="w-full bg-white border-b border-[#E5E7EB] py-4 px-6 md:px-12 sticky top-0 z-50 shadow-xs">
           <div className="max-w-7xl mx-auto flex items-center justify-between">
             {/* Logo */}
@@ -1126,142 +1140,11 @@ export default function App() {
               <button 
                 onClick={() => {
                   navigateToView("HOME");
-                  setTimeout(() => {
-                    document.getElementById("solutions-section")?.scrollIntoView({ behavior: "smooth" });
-                  }, 100);
                 }}
-                className={`text-xs font-bold transition-colors cursor-pointer bg-transparent border-none ${
-                  currentView === "HOME" ? "text-[#4B5563] hover:text-[#0F2D5C]" : "text-[#4B5563] hover:text-[#0F2D5C]"
-                }`}
+                className="text-xs font-bold transition-colors cursor-pointer bg-transparent border-none text-[#4B5563] hover:text-[#0F2D5C]"
               >
-                Solutions
+                Home
               </button>
-              <div className="relative">
-                <button 
-                  onClick={() => {
-                    setShowServicesSummaryDropdown(!showServicesSummaryDropdown);
-                  }}
-                  className={`text-xs font-bold transition-colors cursor-pointer bg-transparent border-none flex items-center gap-1.5 ${
-                    currentView === "SERVICES" || showServicesSummaryDropdown ? "text-[#0F2D5C]" : "text-[#4B5563] hover:text-[#0F2D5C]"
-                  }`}
-                >
-                  <span>Services</span>
-                  <svg
-                    className={`h-3 w-3 transition-transform duration-200 ${showServicesSummaryDropdown ? "rotate-180 text-[#0F2D5C]" : "text-[#9CA3AF]"}`}
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                  >
-                    <path
-                      fillRule="evenodd"
-                      d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
-                      clipRule="evenodd"
-                    />
-                  </svg>
-                </button>
-
-                {showServicesSummaryDropdown && (
-                  <>
-                    {/* Click-away overlay */}
-                    <div 
-                      className="fixed inset-0 z-40 cursor-default" 
-                      onClick={() => setShowServicesSummaryDropdown(false)}
-                    />
-                    <div className="absolute left-1/2 -translate-x-1/2 mt-3 w-[460px] bg-white border border-[#E5E7EB]/80 rounded-2xl shadow-xl p-5 z-50 text-left">
-                      <div className="flex items-center justify-between border-b border-[#E5E7EB] pb-3 mb-3">
-                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#4B5563] font-mono">
-                          Smart Link Nigeria Services Summary
-                        </span>
-                        {currentUser ? (
-                          <button
-                            onClick={() => {
-                              navigateToView("SERVICES");
-                              setShowServicesSummaryDropdown(false);
-                            }}
-                            className="text-[10px] font-bold text-[#0F2D5C] hover:underline bg-transparent border-none cursor-pointer"
-                          >
-                            View Full Portal
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => {
-                              navigateToView("DASHBOARD");
-                              setShowServicesSummaryDropdown(false);
-                            }}
-                            className="text-[10px] font-bold text-[#0F2D5C] hover:underline bg-transparent border-none cursor-pointer"
-                          >
-                            Sign In / Login
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
-                        {/* 1. Identity & KYC */}
-                        <div className="p-3 bg-[#F5F7FA] rounded-xl border border-[#E5E7EB] space-y-1 hover:bg-[#E5E7EB] transition-colors">
-                          <span className="text-[11px] font-black text-[#0F2D5C] block">Identity & KYC</span>
-                          <p className="text-[10px] text-[#4B5563] leading-normal">
-                            NIN verification/validation, VNIN slips, and instant secure BVN lookup.
-                          </p>
-                        </div>
-
-                        {/* 2. CAC Registration */}
-                        <div className="p-3 bg-[#F5F7FA] rounded-xl border border-[#E5E7EB] space-y-1 hover:bg-[#E5E7EB] transition-colors">
-                          <span className="text-[11px] font-black text-[#0F2D5C] block">Corporate Registry (CAC)</span>
-                          <p className="text-[10px] text-[#4B5563] leading-normal">
-                            Incorporate Business Names, Private Limited Companies, and NGO status.
-                          </p>
-                        </div>
-
-                        {/* 3. Education Scratch Cards */}
-                        <div className="p-3 bg-[#F5F7FA] rounded-xl border border-[#E5E7EB] space-y-1 hover:bg-[#E5E7EB] transition-colors">
-                          <span className="text-[11px] font-black text-[#0F2D5C] block">Education Portal</span>
-                          <p className="text-[10px] text-[#4B5563] leading-normal">
-                            Official printable result checker scratch cards for WAEC, NECO, & JAMB.
-                          </p>
-                        </div>
-
-                        {/* 4. Telecom & VTU */}
-                        <div className="p-3 bg-[#F5F7FA] rounded-xl border border-[#E5E7EB] space-y-1 hover:bg-[#E5E7EB] transition-colors">
-                          <span className="text-[11px] font-black text-[#0F2D5C] block">Telecom & VTU</span>
-                          <p className="text-[10px] text-[#4B5563] leading-normal">
-                            Instant airtime dispatch, highly discounted internet data, and TV subs.
-                          </p>
-                        </div>
-
-                        {/* 5. Government Portals */}
-                        <div className="p-3 bg-[#F5F7FA] rounded-xl border border-[#E5E7EB] space-y-1 hover:bg-[#E5E7EB] transition-colors">
-                          <span className="text-[11px] font-black text-[#0F2D5C] block">Government Portal</span>
-                          <p className="text-[10px] text-[#4B5563] leading-normal">
-                            FRSC drivers licenses, international passports, and corporate filings.
-                          </p>
-                        </div>
-
-                        {/* 6. ICT & Business Branding */}
-                        <div className="p-3 bg-[#F5F7FA] rounded-xl border border-[#E5E7EB] space-y-1 hover:bg-[#E5E7EB] transition-colors">
-                          <span className="text-[11px] font-black text-[#0F2D5C] block">ICT & Branding</span>
-                          <p className="text-[10px] text-[#4B5563] leading-normal">
-                            Web development, computer maintenance/repairs, and brand design.
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="mt-4 pt-3.5 border-t border-[#E5E7EB] flex items-center justify-between text-[11px] text-[#4B5563] font-medium">
-                        <span>Need full portal access? Sign in to your node.</span>
-                        <button
-                          onClick={() => {
-                            setCurrentView("DASHBOARD");
-                            setIsRegistering(false);
-                            setShowServicesSummaryDropdown(false);
-                          }}
-                          className="px-3 py-1 bg-[#0F2D5C] hover:bg-[#17407E] text-white font-bold rounded-lg transition-colors cursor-pointer text-[10px]"
-                        >
-                          Secure Sign In
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
               <button 
                 onClick={() => {
                   setCurrentView("HOME");
@@ -1314,8 +1197,7 @@ export default function App() {
             if (currentUser) {
               navigateToView("SERVICES");
             } else {
-              const el = document.getElementById("services-section");
-              if (el) el.scrollIntoView({ behavior: "smooth" });
+              navigateToView("PUBLIC_EXPLORE_SERVICES");
             }
           }}
           onSelectService={(serviceId) => {
@@ -1771,8 +1653,24 @@ export default function App() {
             {/* Public SEO & Marketing Views */}
             {currentView === "PUBLIC_EXPLORE_SERVICES" && (
               <ExploreServicesPublicView
-                onNavigateHome={() => navigateToView(currentUser ? "DASHBOARD" : "HOME")}
-                onSelectService={(service) => {
+                onNavigateHome={(targetSection) => {
+                  if (targetSection) {
+                    if (targetSection === "api-section" || targetSection === "api") {
+                      navigateToView("PUBLIC_API_DOCS");
+                      return;
+                    }
+                    try {
+                      sessionStorage.setItem("smartlink_pending_scroll", targetSection);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  navigateToView(currentUser ? "DASHBOARD" : "HOME");
+                }}
+                onGetStarted={() => handleGetStartedWithLoader(true)}
+                onNavigateLegal={navigateToLegal}
+                onOpenApiDocs={() => navigateToView("PUBLIC_API_DOCS")}
+                onSelectServiceItem={(service) => {
                   if (currentUser) {
                     handleSelectServiceWithLoader(service);
                   } else {
@@ -1792,7 +1690,27 @@ export default function App() {
 
             {currentView === "PUBLIC_BILLS" && (
               <BillsPublicView
-                onNavigateHome={() => navigateToView(currentUser ? "DASHBOARD" : "HOME")}
+                onNavigateHome={(targetSection) => {
+                  if (targetSection) {
+                    if (targetSection === "services-section") {
+                      navigateToView("PUBLIC_EXPLORE_SERVICES");
+                      return;
+                    }
+                    if (targetSection === "api-section" || targetSection === "api") {
+                      navigateToView("PUBLIC_API_DOCS");
+                      return;
+                    }
+                    try {
+                      sessionStorage.setItem("smartlink_pending_scroll", targetSection);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  navigateToView(currentUser ? "DASHBOARD" : "HOME");
+                }}
+                onGetStarted={() => handleGetStartedWithLoader(true)}
+                onNavigateLegal={navigateToLegal}
+                onOpenApiDocs={() => navigateToView("PUBLIC_API_DOCS")}
                 onSelectService={(service) => {
                   if (currentUser) {
                     handleSelectServiceWithLoader(service);
@@ -1813,7 +1731,27 @@ export default function App() {
 
             {currentView === "PUBLIC_VERIFICATION" && (
               <VerificationPublicView
-                onNavigateHome={() => navigateToView(currentUser ? "DASHBOARD" : "HOME")}
+                onNavigateHome={(targetSection) => {
+                  if (targetSection) {
+                    if (targetSection === "services-section") {
+                      navigateToView("PUBLIC_EXPLORE_SERVICES");
+                      return;
+                    }
+                    if (targetSection === "api-section" || targetSection === "api") {
+                      navigateToView("PUBLIC_API_DOCS");
+                      return;
+                    }
+                    try {
+                      sessionStorage.setItem("smartlink_pending_scroll", targetSection);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  navigateToView(currentUser ? "DASHBOARD" : "HOME");
+                }}
+                onGetStarted={() => handleGetStartedWithLoader(true)}
+                onNavigateLegal={navigateToLegal}
+                onOpenApiDocs={() => navigateToView("PUBLIC_API_DOCS")}
                 onSelectService={(service) => {
                   if (currentUser) {
                     handleSelectServiceWithLoader(service);
@@ -1836,6 +1774,7 @@ export default function App() {
               <ApiDocsPublicView
                 currentUser={currentUser}
                 onNavigateHome={() => navigateToView(currentUser ? "DASHBOARD" : "HOME")}
+                onNavigateLegal={navigateToLegal}
                 onLogin={() => {
                   navigateToView(currentUser ? "DASHBOARD" : "HOME");
                   setIsRegistering(false);

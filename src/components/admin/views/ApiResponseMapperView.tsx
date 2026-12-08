@@ -41,7 +41,8 @@ const PROVIDER_OPTIONS = [
   "Squad",
   "Interswitch",
   "Palmpay",
-  "Prembly",
+  "Identro",
+  "LumiID",
   "VerifyMe",
   "Custom Provider"
 ];

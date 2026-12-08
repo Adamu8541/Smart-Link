@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS service_prices (
   category TEXT NOT NULL,
   description TEXT,
   price REAL NOT NULL DEFAULT 0,
+  api_price REAL,
   cost_price REAL NOT NULL DEFAULT 0,
   service_charge REAL NOT NULL DEFAULT 0,
   commission_rate REAL NOT NULL DEFAULT 0,

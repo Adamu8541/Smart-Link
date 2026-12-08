@@ -497,43 +497,13 @@ export class SupabaseAuthService {
     userId?: string
   ): Promise<OtpRequestResponse> {
     const session = await this.getSession();
-
-    // 1. If Supabase is configured and has an active user session, use Supabase native reauthenticate()
-    // This sends the email using Supabase's "Reauthentication" template ("Ask users to verify their identity before a sensitive operation")
-    if (this.isConfigured() && session?.user) {
-      try {
-        const client = await this.getClient(true);
-        if (client) {
-          const { error } = await client.auth.reauthenticate();
-
-          if (!error) {
-            const userEmail = session.user.email || "";
-            return {
-              success: true,
-              message: `A 6-digit verification code has been dispatched to ${this.maskEmail(userEmail)} via Supabase Reauthentication template.`,
-              emailMasked: this.maskEmail(userEmail),
-              resendCooldownSeconds: 60,
-              expiresInSeconds: 600,
-            };
-          }
-
-          console.warn("[SupabaseAuth] client.auth.reauthenticate error:", error.message);
-          // If rate limit or user error from Supabase, throw to inform the user
-          const errMsg = (error.message || "").toLowerCase();
-          if (errMsg.includes("rate limit") || (error as any).status === 429) {
-            throw new Error("Too many verification attempts. Please wait a minute before requesting another code.");
-          }
-        }
-      } catch (reauthErr: any) {
-        console.warn("[SupabaseAuth] Native reauthenticate attempt failed, trying backend fallback:", reauthErr?.message);
-        if (reauthErr?.message && reauthErr.message.includes("Too many")) {
-          throw reauthErr;
-        }
-      }
-    }
-
-    // 2. Server-side endpoint fallback for non-Supabase sessions
-    const token = session?.access_token || localStorage.getItem("smartlink_session_token") || localStorage.getItem("auth_token") || "";
+    const token =
+      session?.access_token ||
+      localStorage.getItem("smartlink_token") ||
+      localStorage.getItem("token") ||
+      localStorage.getItem("smartlink_session_token") ||
+      localStorage.getItem("auth_token") ||
+      "";
     const resolvedUserId = session?.user?.id || userId || localStorage.getItem("current_user_id") || "";
 
     const headers: Record<string, string> = {
@@ -541,9 +511,6 @@ export class SupabaseAuthService {
     };
     if (token) {
       headers["Authorization"] = `Bearer ${token}`;
-    }
-    if (resolvedUserId) {
-      headers["x-user-id"] = resolvedUserId;
     }
 
     const res = await fetch("/api/auth/otp/request", {
@@ -566,68 +533,19 @@ export class SupabaseAuthService {
 
   /**
    * Verify 6-digit Email OTP and complete sensitive account change.
-   * If reauthenticated via Supabase, validates the nonce with Supabase Auth first,
-   * then updates the backend system state.
    */
   static async verifySensitiveActionOtp(
     payload: OtpVerifyAndChangePayload,
     userId?: string
   ): Promise<OtpVerifyResponse> {
     const session = await this.getSession();
-    let reauthenticatedViaSupabase = false;
-
-    // 1. If Supabase is configured and active session exists, verify nonce via Supabase
-    if (this.isConfigured() && session?.user) {
-      const client = await this.getClient(true);
-      if (client) {
-        try {
-          if (payload.purpose === "CHANGE_PASSWORD" && payload.payload.newPassword) {
-            const { error } = await client.auth.updateUser({
-              password: payload.payload.newPassword,
-              ...(payload.otp ? { nonce: payload.otp.trim() } : {}),
-            });
-            if (error) throw error;
-            reauthenticatedViaSupabase = true;
-          } else if (payload.purpose === "CHANGE_EMAIL" && payload.payload.newEmail) {
-            const { error } = await client.auth.updateUser({
-              email: payload.payload.newEmail.trim().toLowerCase(),
-              ...(payload.otp ? { nonce: payload.otp.trim() } : {}),
-            });
-            if (error) throw error;
-            reauthenticatedViaSupabase = true;
-          } else if (payload.purpose === "CHANGE_PHONE" && payload.payload.newPhoneNumber) {
-            const { error } = await client.auth.updateUser({
-              data: { phone_number: payload.payload.newPhoneNumber.trim() },
-              ...(payload.otp ? { nonce: payload.otp.trim() } : {}),
-            });
-            if (error) throw error;
-            reauthenticatedViaSupabase = true;
-          } else if (payload.purpose === "CHANGE_PIN") {
-            const { error } = await client.auth.updateUser({
-              data: { has_transaction_pin: true, pin_required_for_transactions: false },
-              ...(payload.otp ? { nonce: payload.otp.trim() } : {}),
-            });
-            if (error) throw error;
-            reauthenticatedViaSupabase = true;
-          } else if (payload.purpose === "TOGGLE_PIN_REQUIREMENT") {
-            const { error } = await client.auth.updateUser({
-              data: { pin_required_for_transactions: payload.payload.pinRequiredForTransactions },
-              ...(payload.otp ? { nonce: payload.otp.trim() } : {}),
-            });
-            if (error) throw error;
-            reauthenticatedViaSupabase = true;
-          }
-        } catch (supaErr: any) {
-          console.warn("[SupabaseAuth] client.auth.updateUser with nonce attempt note:", supaErr.message);
-          // Supabase reauth template was either not dispatched by Supabase or project uses backend email OTP.
-          // Fall back to backend EmailOtpService verification.
-          reauthenticatedViaSupabase = false;
-        }
-      }
-    }
-
-    // 2. Synchronize with backend database, audit trail, and user record
-    const token = session?.access_token || localStorage.getItem("smartlink_session_token") || localStorage.getItem("auth_token") || "";
+    const token =
+      session?.access_token ||
+      localStorage.getItem("smartlink_token") ||
+      localStorage.getItem("token") ||
+      localStorage.getItem("smartlink_session_token") ||
+      localStorage.getItem("auth_token") ||
+      "";
     const resolvedUserId = session?.user?.id || userId || localStorage.getItem("current_user_id") || "";
 
     const headers: Record<string, string> = {
@@ -636,9 +554,6 @@ export class SupabaseAuthService {
     if (token) {
       headers["Authorization"] = `Bearer ${token}`;
     }
-    if (resolvedUserId) {
-      headers["x-user-id"] = resolvedUserId;
-    }
 
     const res = await fetch("/api/auth/otp/verify-and-change", {
       method: "POST",
@@ -646,7 +561,6 @@ export class SupabaseAuthService {
       body: JSON.stringify({
         ...payload,
         userId: resolvedUserId,
-        reauthenticatedViaSupabase,
       }),
     });
 
@@ -673,7 +587,11 @@ export class SupabaseAuthService {
    */
   static async stepUpVerify(payload: StepUpVerifyPayload): Promise<StepUpVerifyResponse> {
     const session = await this.getSession();
-    const token = session?.access_token;
+    const token =
+      session?.access_token ||
+      localStorage.getItem("smartlink_token") ||
+      localStorage.getItem("token") ||
+      "";
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };

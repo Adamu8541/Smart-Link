@@ -89,9 +89,15 @@ export class WalletService {
         };
       }
 
+      let headers: Record<string, string> = { "Content-Type": "application/json" };
+      try {
+        const { getAuthHeaders } = await import("./providerService");
+        headers = { ...(await getAuthHeaders(userId)), "Content-Type": "application/json" };
+      } catch {}
+
       const response = await fetch("/api/wallet/validate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ userId, amount }),
       });
 
@@ -367,8 +373,14 @@ export class WalletService {
       if (filters?.type) queryParams.set("type", filters.type);
       if (filters?.status) queryParams.set("status", filters.status);
 
-      const url = `/api/wallet/history/${userId}?${queryParams.toString()}`;
-      const response = await fetch(url);
+      let headers: Record<string, string> = { "Content-Type": "application/json" };
+      try {
+        const { getAuthHeaders } = await import("./providerService");
+        headers = await getAuthHeaders(userId);
+      } catch {}
+
+      const url = `/api/wallet/history/${encodeURIComponent(userId)}?${queryParams.toString()}`;
+      const response = await fetch(url, { headers });
       const data = await response.json();
 
       if (!response.ok || data.error) {

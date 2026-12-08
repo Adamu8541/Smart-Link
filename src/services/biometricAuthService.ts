@@ -190,7 +190,11 @@ export class BiometricAuthService {
 
     const response = credential.response as AuthenticatorAttestationResponse;
     const credentialId = bufferToBase64Url(credential.rawId);
-    const publicKey = response.getPublicKey ? bufferToBase64Url(response.getPublicKey()!) : credentialId;
+    const spkiBuffer = typeof response.getPublicKey === "function" ? response.getPublicKey() : null;
+    if (!spkiBuffer) {
+      throw new Error("Your browser did not expose the hardware public key (SPKI) needed for secure biometric registration.");
+    }
+    const publicKey = bufferToBase64Url(spkiBuffer);
 
     // Detect device name
     const defaultDeviceName =
@@ -318,6 +322,11 @@ export class BiometricAuthService {
     }
 
     const credentialId = bufferToBase64Url(assertion.rawId);
+    const assertionResponse = assertion.response as AuthenticatorAssertionResponse;
+    const authenticatorData = bufferToBase64Url(assertionResponse.authenticatorData);
+    const clientDataJSON = bufferToBase64Url(assertionResponse.clientDataJSON);
+    const signature = bufferToBase64Url(assertionResponse.signature);
+    const userHandle = assertionResponse.userHandle ? bufferToBase64Url(assertionResponse.userHandle) : undefined;
 
     // 4. Verify signature on backend & log in
     const verifyRes = await fetch("/api/auth/passkeys/login-verify", {
@@ -326,6 +335,10 @@ export class BiometricAuthService {
       body: JSON.stringify({
         credentialId,
         challenge: rawOptions.challenge,
+        authenticatorData,
+        clientDataJSON,
+        signature,
+        userHandle,
       }),
     });
 

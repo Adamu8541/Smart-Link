@@ -95,7 +95,7 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
       return;
     }
 
-    const filename = cachedFilename || `Official_${serviceTitle.replace(/\s+/g, "_")}_Slip.pdf`;
+    const filename = cachedFilename || `${serviceTitle.replace(/\s+/g, "_")}_Slip.pdf`;
 
     if (cachedBlob) {
       SlipPrintEngine.triggerBlobDownload(cachedBlob, filename);
@@ -157,7 +157,7 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
     if (!result) {
       setEmailStatus({
         success: false,
-        message: "Official verification slip not available to email.",
+        message: "Verification slip not available to email.",
       });
       setIsSendingEmail(false);
       setTimeout(() => setEmailStatus(null), 6000);
@@ -183,13 +183,13 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
         verificationResult: result,
         formatType: (result as any).formatId || (result as any).slipType || "NIN_REGULAR",
         pdfBase64: base64Pdf,
-        pdfFilename: cachedFilename || "Official_ID_Slip.pdf",
+        pdfFilename: cachedFilename || "ID_Slip.pdf",
       });
 
       if (res.success) {
         setEmailStatus({
           success: true,
-          message: `Official slip automatically dispatched to ${targetEmail}`,
+          message: `Slip dispatched to ${targetEmail}`,
         });
       } else {
         setEmailStatus({

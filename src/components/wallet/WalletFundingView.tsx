@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import {
   Wallet as WalletIcon,
   Plus,
@@ -318,9 +319,10 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
     }
     setLoadingDynamicBank(true);
     try {
+      const headers = await getAuthHeaders(currentUser.uid);
       const res = await fetch("/api/wallet/virtual-account/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: currentUser.uid,
           provider: "DYNAMIC_BANK",
@@ -371,9 +373,10 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
     setIsCardProcessing(true);
     try {
       const amt = parseFloat(cardAmount);
+      const headers = await getAuthHeaders(currentUser.uid);
       const res = await fetch("/api/wallet/fund/card", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: currentUser.uid,
           amount: amt,
@@ -582,7 +585,7 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
   });
 
   return (
-    <div className="space-y-4 sm:space-y-6 animate-fadeIn pb-4">
+    <div className="w-full max-w-4xl mx-auto my-auto space-y-4 sm:space-y-6 pb-4">
       {/* Top Banner & Wallet Balance */}
       <div className="relative overflow-hidden rounded-2xl sm:rounded-3xl bg-[#0F2D5C] p-3.5 sm:p-6 text-white shadow-xl border border-[#0F2D5C]">
         <div className="absolute top-0 right-0 -mr-16 -mt-16 w-64 h-64 rounded-full bg-white/5 blur-3xl pointer-events-none" />
@@ -1199,9 +1202,10 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
       </div>
 
       {/* 3D Secure OTP Modal for Card Payment */}
-      {show3DSModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs animate-fadeIn overflow-hidden">
-          <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-6 max-w-sm w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col shadow-2xl relative">
+      {show3DSModal &&
+        createPortal(
+          <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs overflow-y-auto">
+            <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-6 max-w-sm w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col shadow-2xl relative my-auto">
             <button
               onClick={() => setShow3DSModal(false)}
               className="absolute right-3.5 top-3.5 p-1 text-[#9CA3AF] hover:text-[#4B5563] rounded-full cursor-pointer"
@@ -1254,13 +1258,15 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* QR Code Modal */}
-      {showQrModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs animate-fadeIn overflow-hidden">
-          <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-5 max-w-xs sm:max-w-sm w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col text-center shadow-2xl relative">
+      {showQrModal &&
+        createPortal(
+          <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs overflow-y-auto">
+            <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-5 max-w-xs sm:max-w-sm w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col text-center shadow-2xl relative my-auto">
             <button
               onClick={() => setShowQrModal(false)}
               className="absolute right-3.5 top-3.5 p-1 text-[#9CA3AF] hover:text-[#4B5563] rounded-full cursor-pointer"
@@ -1288,13 +1294,15 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* Official Receipt Modal */}
-      {selectedReceipt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs animate-fadeIn overflow-hidden">
-          <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-6 max-w-lg w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col shadow-2xl relative text-left">
+      {selectedReceipt &&
+        createPortal(
+          <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-2.5 sm:p-4 bg-[#111827]/75 backdrop-blur-xs overflow-y-auto">
+            <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-6 max-w-lg w-full max-h-[82dvh] sm:max-h-[85vh] flex flex-col shadow-2xl relative text-left my-auto">
             <button
               onClick={() => setSelectedReceipt(null)}
               className="absolute right-3.5 top-3.5 p-1 text-[#9CA3AF] hover:text-[#4B5563] rounded-full cursor-pointer"
@@ -1354,8 +1362,9 @@ export const WalletFundingView: React.FC<WalletFundingViewProps> = ({
               </div>
             </div>
           </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

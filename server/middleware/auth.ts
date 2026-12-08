@@ -103,26 +103,6 @@ export async function verifyUserOrAdminSession(
   const rawBearerToken = extractAuthToken(req);
 
   if (!rawBearerToken) {
-    const fallbackUid = (targetUserId || req.headers["x-user-id"] || req.body?.userId) as string;
-    if (fallbackUid && typeof fallbackUid === "string" && fallbackUid.trim()) {
-      try {
-        const u = await usersStore.getUserById(fallbackUid.trim());
-        if (u && u.status !== "SUSPENDED" && u.status !== "INACTIVE") {
-          const isUserAdmin = Boolean(
-            (u.email && SUPER_ADMIN_EMAILS.includes(u.email.toLowerCase().trim())) ||
-            u.role === "SUPER_ADMIN" ||
-            u.role === "ADMIN" ||
-            u.role === "SUB_ADMIN"
-          );
-          return {
-            authorized: true,
-            isAdmin: isUserAdmin,
-            authenticatedUid: u.uid || u.id,
-            email: u.email || "",
-          };
-        }
-      } catch {}
-    }
     return { authorized: false, isAdmin: false, reason: "Authentication required. Missing token in Authorization or session header." };
   }
 
@@ -218,8 +198,8 @@ export async function requireAuth(req: express.Request, res: express.Response, n
   // Verify that the user account is not suspended or inactive
   try {
     const dbUser = await usersStore.getUserById(session.uid);
-    if (dbUser && (dbUser.status === "SUSPENDED" || dbUser.status === "BANNED")) {
-      return res.status(403).json({ success: false, error: "Account is suspended. Please contact support." });
+    if (dbUser && (dbUser.status === "SUSPENDED" || dbUser.status === "BANNED" || dbUser.status === "INACTIVE" || dbUser.status === "DELETED")) {
+      return res.status(403).json({ success: false, error: "Account is suspended or inactive. Please contact support." });
     }
     (req as any).dbUser = dbUser;
   } catch (err) {
@@ -266,17 +246,24 @@ export async function requireAdmin(req: express.Request, res: express.Response, 
   const decodedPermissions = session.permissions || [];
 
   const isSuperAdminEmail = Boolean(email && SUPER_ADMIN_EMAILS.includes(email));
+  const ADMIN_ROLES_SET = new Set(["SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "STAFF", "FINANCE_MANAGER", "SUPPORT_OFFICER", "VERIFICATION_OFFICER", "READ_ONLY_AUDITOR", ...Object.keys(ADMIN_ROLES_CONFIG)]);
 
   let adminData: any = null;
+  let dbUserFound: any = null;
 
-  // 1. Check users store for admin roles
+  // 1. Check users store for authoritative admin role & status
   try {
     let uDoc: any = await usersStore.getUserById(uid);
     if (!uDoc && email) {
       uDoc = await usersStore.getUserByEmail(email);
     }
+    dbUserFound = uDoc;
 
-    if (uDoc && (uDoc.role === "SUPER_ADMIN" || uDoc.role === "ADMIN" || uDoc.role === "SUB_ADMIN" || isSuperAdminEmail)) {
+    if (uDoc && (uDoc.status === "SUSPENDED" || uDoc.status === "INACTIVE" || uDoc.status === "BANNED" || uDoc.status === "DELETED")) {
+      return res.status(403).json({ success: false, error: "Access denied. Administrator account is suspended or inactive." });
+    }
+
+    if (uDoc && (ADMIN_ROLES_SET.has(String(uDoc.role || "").toUpperCase()) || isSuperAdminEmail)) {
       const effectiveRole = isSuperAdminEmail || uDoc.role === "SUPER_ADMIN" ? "SUPER_ADMIN" : uDoc.role;
       adminData = {
         uid: uid || uDoc.uid || uDoc.id,
@@ -293,26 +280,15 @@ export async function requireAdmin(req: express.Request, res: express.Response, 
     console.warn("[requireAdmin] Error querying users store:", e);
   }
 
-  // 4. Default bootstrap for designated Super Admin emails or decoded Super Admin role
-  if (!adminData && (isSuperAdminEmail || decodedRole === "SUPER_ADMIN")) {
+  // 4. Only bootstrap if user isn't downgraded in DB, and either email is SUPER_ADMIN_EMAIL or JWT was explicitly issued as an admin role
+  if (!adminData && !dbUserFound && (isSuperAdminEmail || (decodedRole && ADMIN_ROLES_SET.has(String(decodedRole).toUpperCase())))) {
+    const roleKey = isSuperAdminEmail ? "SUPER_ADMIN" : (decodedRole as AdminRoleType);
     adminData = {
       uid: uid || "usr_sa_primary",
       email: email,
-      fullName: ((req as any).user?.fullName as string) || email.split("@")[0] || "Super Admin",
-      role: "SUPER_ADMIN",
-      permissions: ["*"],
-      status: "ACTIVE",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-  } else if (!adminData && decodedRole && ((decodedRole as string) === "ADMIN" || (decodedRole as string) === "SUB_ADMIN" || (decodedRole as string) in ADMIN_ROLES_CONFIG)) {
-    const roleKey = decodedRole as AdminRoleType;
-    adminData = {
-      uid: uid,
-      email: email,
-      fullName: email.split("@")[0] || "Administrator",
-      role: decodedRole,
-      permissions: decodedPermissions.length > 0 ? decodedPermissions : (ADMIN_ROLES_CONFIG[roleKey]?.permissions || ["VIEW_DASHBOARD"]),
+      fullName: ((req as any).user?.fullName as string) || email.split("@")[0] || "Administrator",
+      role: roleKey,
+      permissions: roleKey === "SUPER_ADMIN" ? ["*"] : (decodedPermissions.length > 0 ? decodedPermissions : (ADMIN_ROLES_CONFIG[roleKey]?.permissions || ["VIEW_DASHBOARD"])),
       status: "ACTIVE",
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()

@@ -1,6 +1,5 @@
 import crypto from "crypto";
-
-const QR_SIGNING_SECRET = process.env.QR_SIGNING_SECRET || "smartlink_secure_qr_signing_key_2026_internal_fallback";
+import { safeTimingCompare } from "./securityUtils";
 
 export interface QRPayload {
   nin: string;
@@ -10,25 +9,31 @@ export interface QRPayload {
   dob: string;
 }
 
+function computeQrDigest(payload: {
+  nin: string;
+  fn: string;
+  sn: string;
+  mn?: string;
+  dob: string;
+}): string {
+  const rawString = `smartlink-qr-v1|${payload.nin}|${payload.fn}|${payload.sn}|${payload.mn || ""}|${payload.dob}`;
+  return crypto.createHash("sha256").update(rawString).digest("hex").substring(0, 32);
+}
+
 export function signQRPayload(data: QRPayload): string {
   const payload = {
-    nin: data.nin,
-    fn: data.firstName,
-    sn: data.surname,
+    nin: data.nin || "",
+    fn: data.firstName || "",
+    sn: data.surname || "",
     mn: data.middleName || "",
-    dob: data.dob,
+    dob: data.dob || "",
   };
 
-  // Canonical string for signing
-  const rawString = `${payload.nin}|${payload.fn}|${payload.sn}|${payload.mn}|${payload.dob}`;
-
-  const hmac = crypto.createHmac("sha256", QR_SIGNING_SECRET);
-  hmac.update(rawString);
-  const signature = hmac.digest("hex").substring(0, 32); // Take first 32 chars for brevity
+  const signature = computeQrDigest(payload);
 
   return JSON.stringify({
     ...payload,
-    sig: signature
+    sig: signature,
   });
 }
 
@@ -39,12 +44,9 @@ export function verifyQRPayload(jsonStr: string): { valid: boolean; data?: QRPay
 
     if (!nin || !fn || !sn || !dob || !sig) return { valid: false };
 
-    const rawString = `${nin}|${fn}|${sn}|${mn || ""}|${dob}`;
-    const hmac = crypto.createHmac("sha256", QR_SIGNING_SECRET);
-    hmac.update(rawString);
-    const expectedSig = hmac.digest("hex").substring(0, 32);
+    const expectedSig = computeQrDigest({ nin, fn, sn, mn, dob });
 
-    if (sig === expectedSig) {
+    if (safeTimingCompare(String(sig), expectedSig)) {
       return {
         valid: true,
         data: {
@@ -52,12 +54,12 @@ export function verifyQRPayload(jsonStr: string): { valid: boolean; data?: QRPay
           firstName: fn,
           surname: sn,
           middleName: mn,
-          dob
-        }
+          dob,
+        },
       };
     }
     return { valid: false };
-  } catch (e) {
+  } catch {
     return { valid: false };
   }
 }

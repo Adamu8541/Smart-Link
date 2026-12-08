@@ -4,6 +4,7 @@
  */
 
 import { safeFetchJson } from "../utils/authErrorHandler";
+import { getAuthHeaders } from "./providerService";
 import {
   LegalAcceptanceRecord,
   LegalAcceptanceType,
@@ -76,8 +77,10 @@ export class LegalConsentService {
 
     // 2. Write to backend API
     try {
+      const headers = await getAuthHeaders(userId);
       await safeFetchJson("/api/legal/accept", {
         method: "POST",
+        headers,
         body: JSON.stringify(record)
       });
     } catch (apiErr) {
@@ -119,8 +122,10 @@ export class LegalConsentService {
 
     // Backend bulk sync
     try {
+      const headers = await getAuthHeaders(userId);
       const res = await safeFetchJson("/api/legal/batch-accept", {
         method: "POST",
+        headers,
         body: JSON.stringify({
           userId,
           userEmail,
@@ -163,7 +168,8 @@ export class LegalConsentService {
 
     // Try backend first
     try {
-      const res = await safeFetchJson(`/api/legal/user-acceptances/${userId}`);
+      const headers = await getAuthHeaders(userId);
+      const res = await safeFetchJson(`/api/legal/user-acceptances/${userId}`, { headers });
       if (res.data?.acceptances && Array.isArray(res.data.acceptances)) {
         return res.data.acceptances;
       }
@@ -265,7 +271,8 @@ export class LegalConsentService {
     policies: LegalPolicyVersion[];
   } | null> {
     try {
-      const res = await safeFetchJson("/api/legal/admin/stats");
+      const headers = await getAuthHeaders();
+      const res = await safeFetchJson("/api/legal/admin/stats", { headers });
       if (res.data?.stats) {
         return res.data;
       }
@@ -280,8 +287,10 @@ export class LegalConsentService {
    */
   static async updatePolicyVersion(policy: Partial<LegalPolicyVersion>): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders();
       const res = await safeFetchJson("/api/legal/admin/update-policy", {
         method: "POST",
+        headers,
         body: JSON.stringify(policy)
       });
       return !!res.data?.success;
@@ -296,7 +305,8 @@ export class LegalConsentService {
    */
   static async getMarketingConsent(userId: string): Promise<MarketingConsentSettings> {
     try {
-      const res = await safeFetchJson(`/api/legal/marketing-consent/${userId}`);
+      const headers = await getAuthHeaders(userId);
+      const res = await safeFetchJson(`/api/legal/marketing-consent/${userId}`, { headers });
       if (res.data?.consent) {
         return res.data.consent;
       }
@@ -321,8 +331,10 @@ export class LegalConsentService {
     whatsapp: boolean;
   }): Promise<boolean> {
     try {
+      const headers = await getAuthHeaders(settings.userId);
       const res = await safeFetchJson("/api/legal/marketing-consent", {
         method: "POST",
+        headers,
         body: JSON.stringify(settings)
       });
       return !!res.data?.success;

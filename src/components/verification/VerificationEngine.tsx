@@ -192,7 +192,7 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
   };
 
   return (
-    <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-3xl shadow-xl overflow-hidden max-w-2xl mx-auto">
+    <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#111827] rounded-3xl shadow-xl overflow-hidden w-full max-w-2xl mx-auto my-auto">
       {/* Top Header Bar */}
       <div className="p-4 sm:p-5 border-b border-[#E5E7EB] dark:border-[#111827] flex items-center justify-between bg-[#F5F7FA]/50 dark:bg-[#111827]/30">
         <div className="flex items-center gap-3">

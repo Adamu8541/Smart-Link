@@ -52,20 +52,6 @@ export const DEFAULT_SERVICES_CATALOG = [
     sortOrder: 3,
   },
   {
-    id: "svc_airtime_vtu",
-    code: "AIRTIME_VTU",
-    name: "Airtime Recharge",
-    category: "TELECOM_DATA",
-    description: "Instant airtime top-up across MTN, Airtel, Glo, and 9mobile networks.",
-    provider: "Aspfiy VTU API",
-    costPrice: 97,
-    sellingFee: 100,
-    serviceCharge: 0,
-    commissionRate: 3.0,
-    isActive: true,
-    sortOrder: 4,
-  },
-  {
     id: "svc_data_bundle",
     code: "DATA_BUNDLE",
     name: "SME & Corporate Data",
@@ -99,7 +85,7 @@ export const DEFAULT_SERVICES_CATALOG = [
     name: "Cable TV Subscription",
     category: "UTILITY_BILLS",
     description: "Instant subscription renewal for DStv, GOtv, and StarTimes.",
-    provider: "VTpass / Baxi",
+    provider: "Bigisub / Clubkonnect",
     costPrice: 3500,
     sellingFee: 3500,
     serviceCharge: 100,
@@ -126,6 +112,14 @@ export const DEFAULT_SERVICES_CATALOG = [
 export function seedDefaultServicesCatalogIfEmpty(db: any) {
   if (!db.servicesCatalog || db.servicesCatalog.length === 0) {
     db.servicesCatalog = [...DEFAULT_SERVICES_CATALOG];
+  } else {
+    db.servicesCatalog = db.servicesCatalog.filter(
+      (s: any) =>
+        s.id !== "svc_airtime_vtu" &&
+        s.code !== "AIRTIME_VTU" &&
+        s.code !== "VTU_AIRTIME" &&
+        !String(s.name || "").toLowerCase().includes("airtime")
+    );
   }
 }
 
@@ -586,14 +580,13 @@ export async function resolveVtuPlanAndPricing(
     amount?: any;
   }
 ) {
-  const { type, provider = "", extra = "", amount } = options;
-  const isAirtime = type === "AIRTIME" || type === "VTU_AIRTIME";
+  const { provider = "", extra = "" } = options;
   let priceMatrix = db.priceMatrix || {};
   let globalSettings: any = db.siteSettings || {};
 
   let markupFee = 20.0;
   try {
-    const tursoDataService = await ServicePriceRepository.getPriceByServiceId(isAirtime ? "vtu_airtime" : "vtu_data");
+    const tursoDataService = await ServicePriceRepository.getPriceByServiceId("vtu_data");
     if (tursoDataService && tursoDataService.is_active && tursoDataService.service_charge !== undefined) {
       markupFee = Number(tursoDataService.service_charge);
     } else if (typeof globalSettings?.vtuMarkupMargin === "number") {
@@ -626,50 +619,40 @@ export async function resolveVtuPlanAndPricing(
   let planName = extra;
   let network = provider || "";
 
-  if (isAirtime) {
-    const faceValue = Math.max(10, parseFloat(amount) || parseFloat(extra) || 100);
-    const netUpper = (provider || "").toUpperCase().trim();
-    const discount = priceMatrix.airtimeDiscountPercent?.[netUpper] ?? 2;
-    baseCost = Math.round(faceValue * (1 - discount / 100) * 100) / 100;
-    providerPlanId = `AIRTIME_${netUpper || "TELCO"}_${faceValue}`;
-    planName = `${provider || "Telecom"} ₦${faceValue} Airtime`;
-    network = netUpper;
+  const livePlan = await getLiveDataPlanById(db, extra);
+  if (livePlan) {
+    baseCost = livePlan.baseCost;
+    markupFee = livePlan.profitMargin; // 15 naira (<1GB) or 30 naira (>=1GB)
+    providerPlanId = livePlan.planCode || livePlan.id;
+    planName = livePlan.planName;
+    network = livePlan.providerCode || provider || "";
   } else {
-    const livePlan = await getLiveDataPlanById(db, extra);
-    if (livePlan) {
-      baseCost = livePlan.baseCost;
-      markupFee = livePlan.profitMargin; // 15 naira (<1GB) or 30 naira (>=1GB)
-      providerPlanId = livePlan.planCode || livePlan.id;
-      planName = livePlan.planName;
-      network = livePlan.providerCode || provider || "";
-    } else {
-      const plans: any[] = Array.isArray(priceMatrix.dataPlans) ? priceMatrix.dataPlans : [];
-      const matchedPlan = plans.find((p: any) => {
-        if (!p) return false;
-        const cleanExtra = String(extra).toLowerCase().trim();
-        const pId = String(p.id || "").toLowerCase().trim();
-        const pPlanId = String(p.planId || "").toLowerCase().trim();
-        const pProvId = String(p.providerPlanId || "").toLowerCase().trim();
-        const pName = String(p.planName || p.name || "").toLowerCase().trim();
-        return pId === cleanExtra || pPlanId === cleanExtra || pProvId === cleanExtra || pName === cleanExtra;
-      });
+    const plans: any[] = Array.isArray(priceMatrix.dataPlans) ? priceMatrix.dataPlans : [];
+    const matchedPlan = plans.find((p: any) => {
+      if (!p) return false;
+      const cleanExtra = String(extra).toLowerCase().trim();
+      const pId = String(p.id || "").toLowerCase().trim();
+      const pPlanId = String(p.planId || "").toLowerCase().trim();
+      const pProvId = String(p.providerPlanId || "").toLowerCase().trim();
+      const pName = String(p.planName || p.name || "").toLowerCase().trim();
+      return pId === cleanExtra || pPlanId === cleanExtra || pProvId === cleanExtra || pName === cleanExtra;
+    });
 
-      if (matchedPlan) {
-        baseCost = Number(
-          matchedPlan.agentPrice ??
-            matchedPlan.wholesalePrice ??
-            matchedPlan.costPrice ??
-            matchedPlan.baseCost ??
-            (matchedPlan.customerPrice ? matchedPlan.customerPrice - markupFee : 240)
-        );
-        providerPlanId = matchedPlan.providerPlanId || matchedPlan.planId || matchedPlan.id || extra;
-        planName = matchedPlan.planName || matchedPlan.name || extra;
-        network = matchedPlan.network || provider || "";
-      } else {
-        baseCost = 240;
-        providerPlanId = extra;
-        planName = extra || "Data Bundle";
-      }
+    if (matchedPlan) {
+      baseCost = Number(
+        matchedPlan.agentPrice ??
+          matchedPlan.wholesalePrice ??
+          matchedPlan.costPrice ??
+          matchedPlan.baseCost ??
+          (matchedPlan.customerPrice ? matchedPlan.customerPrice - markupFee : 240)
+      );
+      providerPlanId = matchedPlan.providerPlanId || matchedPlan.planId || matchedPlan.id || extra;
+      planName = matchedPlan.planName || matchedPlan.name || extra;
+      network = matchedPlan.network || provider || "";
+    } else {
+      baseCost = 240;
+      providerPlanId = extra;
+      planName = extra || "Data Bundle";
     }
   }
 

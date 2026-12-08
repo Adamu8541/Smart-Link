@@ -67,47 +67,80 @@ app.disable("x-powered-by");
 app.use(compression() as any);
 const PORT = 3000;
 
-// Security Headers: Hardened configuration while maintaining iFrame compatibility
+const isProdEnv = process.env.NODE_ENV === "production";
+
+// Security Headers: Hardened configuration while maintaining iFrame & TWA compatibility
 app.use(helmet({
-  frameguard: false, // Required for AI Studio preview iframe embedding
-  contentSecurityPolicy: false, // Allows Vite development HMR and cross-origin public CDNs
+  frameguard: false, // Controlled via frameAncestors in CSP
+  contentSecurityPolicy: isProdEnv ? {
+    directives: {
+      defaultSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      imgSrc: ["'self'", "data:", "blob:", "https:"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", "https://accounts.google.com", "https://apis.google.com"],
+      scriptSrcAttr: ["'unsafe-inline'"],
+      connectSrc: ["'self'", "https:", "wss:"],
+      frameAncestors: ["'self'", "https://aistudio.google.com", "https://*.googleusercontent.com", "https://*.google.com"],
+    },
+  } : false,
   crossOriginOpenerPolicy: false,
   crossOriginResourcePolicy: false,
   xContentTypeOptions: true,
   dnsPrefetchControl: { allow: false },
   referrerPolicy: { policy: "strict-origin-when-cross-origin" },
-  hsts: process.env.NODE_ENV === "production" ? {
+  hsts: isProdEnv ? {
     maxAge: 31536000,
     includeSubDomains: true,
     preload: true,
   } : false,
 }));
 
-// CORS setup: Strict validation for trusted domains, preview environments, and local dev
+// CORS setup: Strict explicit allowlist (no broad wildcard suffixes in production)
+const configuredOrigins = new Set<string>([
+  "https://smartlinkng.com.ng",
+  "https://www.smartlinkng.com.ng",
+  "http://smartlinkng.com.ng",
+  "http://www.smartlinkng.com.ng",
+]);
+if (process.env.APP_URL) {
+  try {
+    configuredOrigins.add(new URL(process.env.APP_URL.trim()).origin);
+  } catch {}
+}
+if (process.env.ALLOWED_ORIGINS) {
+  for (const entry of process.env.ALLOWED_ORIGINS.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      configuredOrigins.add(new URL(trimmed).origin);
+    } catch {
+      configuredOrigins.add(trimmed);
+    }
+  }
+}
+
 app.use((req, res, next) => {
-  const allowedOrigins = [
-    "https://smartlinkng.com.ng",
-    "https://www.smartlinkng.com.ng",
-    "http://smartlinkng.com.ng",
-    "http://www.smartlinkng.com.ng"
-  ];
   const origin = req.headers.origin;
   if (origin) {
-    const isAllowed =
-      allowedOrigins.includes(origin) ||
-      origin.endsWith(".onrender.com") ||
-      origin.endsWith(".run.app") ||
-      origin.includes("localhost") ||
-      origin.includes("127.0.0.1") ||
-      process.env.NODE_ENV !== "production";
+    let isDevOrigin = false;
+    if (!isProdEnv) {
+      try {
+        const parsed = new URL(origin);
+        isDevOrigin = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+      } catch {}
+    }
 
-    if (isAllowed) {
+    if (configuredOrigins.has(origin) || isDevOrigin) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
     }
   }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, x-admin-token, x-internal-secret");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Idempotency-Key, Accept, x-admin-token, x-internal-secret");
   if (req.method === "OPTIONS") {
     return res.sendStatus(204);
   }
@@ -167,10 +200,18 @@ const transactionLimiter = rateLimit({
   }
 });
 
-// Mount Rate Limiters (webhooks exempted from strict client rate limits)
+const EXACT_WEBHOOK_PATHS = new Set([
+  "/api/webhooks/aspfiy",
+  "/api/webhooks/paystack",
+  "/api/webhooks/monnify",
+  "/api/webhooks/flutterwave",
+  "/api/webhooks/provider",
+]);
+
+// Mount Rate Limiters (only exact POST webhook receivers are exempted from client rate limits)
 app.use((req, res, next) => {
   const p = req.path.toLowerCase();
-  if (p.includes("webhook") || p.includes("reconcil")) {
+  if (req.method === "POST" && EXACT_WEBHOOK_PATHS.has(p)) {
     return next();
   }
   return generalApiLimiter(req, res, next);
@@ -184,6 +225,28 @@ app.use([
   "/api/admin/auth/login"
 ], authLimiter);
 app.use("/api/ai", aiLimiter);
+const developerApiLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 120, // 120 API calls per minute per IP/key
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false },
+  keyGenerator: (req) => {
+    const auth = String(req.headers["authorization"] || "");
+    if (auth.toLowerCase().startsWith("bearer ") && auth.length > 16) {
+      return `key:${auth.slice(7, 24)}`;
+    }
+    return req.ip || "unknown";
+  },
+  message: {
+    status: "error",
+    code: 429,
+    error: "Developer API rate limit exceeded. Maximum 120 requests per minute.",
+    errorCode: "RATE_LIMIT_EXCEEDED"
+  }
+});
+
+app.use("/api/v1", developerApiLimiter);
 app.use([
   "/api/bills/pay",
   "/api/services/vtu",
@@ -192,20 +255,32 @@ app.use([
   "/api/verify"
 ], transactionLimiter);
 
-// JSON and URL-encoded body parser with generous limit for document attachments
+const jsonVerify = (req: any, _res: any, buf: Buffer) => {
+  req.rawBody = buf ? buf.toString("utf8") : "";
+  req.rawBodyBuffer = buf;
+};
+
+// Higher payload limit strictly scoped to file upload & PDF endpoints
 app.use(
-  express.json({
-    limit: "50mb",
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf ? buf.toString("utf8") : "";
-      req.rawBodyBuffer = buf;
-    },
-  })
+  [
+    "/api/storage/upload",
+    "/api/manual-services/submit",
+    "/api/slips/generate-overlay-pdf",
+    "/api/verification/send-email-slip",
+    "/api/ai/ocr",
+    "/api/admin/emails/send",
+    "/api/admin/emails/campaigns",
+    "/api/admin/emails/dispatch",
+  ],
+  express.json({ limit: "25mb", verify: jsonVerify })
 );
+
+// Tight default payload limits for standard JSON and form API routes
+app.use(express.json({ limit: "2mb", verify: jsonVerify }));
 
 app.use(
   express.urlencoded({
-    limit: "50mb",
+    limit: "2mb",
     extended: true,
   })
 );
@@ -214,14 +289,11 @@ app.use(
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (err) {
     const p = req.path.toLowerCase();
-    if (p.includes("webhook") || p.includes("reconcil")) {
+    if (req.method === "POST" && EXACT_WEBHOOK_PATHS.has(p)) {
       console.warn(`[Webhook Body Error] ${req.method} ${req.path}:`, err.message || err);
-      return res.status(200).json({
-        status: "SUCCESS",
-        success: true,
-        responseCode: "0",
-        message: "Webhook payload received and acknowledged safely.",
-        warning: err.message || "Malformed payload handled safely.",
+      return res.status(400).json({
+        success: false,
+        error: "Invalid webhook payload.",
       });
     }
 
@@ -235,7 +307,7 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
       }
       return res.status(err.status || 400).json({
         success: false,
-        error: err.message || "Invalid submission payload.",
+        error: isProdEnv ? "Invalid submission payload." : (err.message || "Invalid submission payload."),
       });
     }
   }
@@ -243,10 +315,20 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 });
 
 // Search Engine Crawler & Privacy Directives Middleware
+const PUBLIC_DISCOVERY_API_PATHS = new Set([
+  "/api/v1/services",
+  "/api/v1/providers/status",
+  "/api/v1/openapi.json",
+  "/api/v1/postman.json",
+  "/api/v1/vtu/data/plans",
+  "/api/v1/bills/cable/plans",
+  "/api/health",
+]);
+
 app.use((req, res, next) => {
-  const p = req.path.toLowerCase();
-  // Strictly target private backend/session endpoints without matching public pages like /api-docs or /wallet-terms
-  const isPrivateApi = p === "/api" || p.startsWith("/api/");
+  const p = req.path.toLowerCase().replace(/\/+$/, "") || "/";
+  // Strictly target private backend/session endpoints while allowing public read-only discovery specs/catalogs
+  const isPrivateApi = (p === "/api" || p.startsWith("/api/")) && !PUBLIC_DISCOVERY_API_PATHS.has(p);
   const isPrivateAdmin = p === "/admin" || p.startsWith("/admin/");
   const isPrivateDashboard = p === "/dashboard" || p.startsWith("/dashboard/");
   const isPrivateWallet = p === "/wallet" || (p.startsWith("/wallet/") && !p.startsWith("/wallet-terms"));
@@ -299,18 +381,18 @@ app.all("/api/*", (req, res) => {
   });
 });
 
-// Global API Error Handler: Guarantees any unhandled error in /api routes returns JSON, never HTML
+// Global API Error Handler: Guarantees any unhandled error in /api routes returns JSON, never HTML or raw internal traces
 app.use("/api", (err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   console.error(`[API Unhandled Error] ${req.method} ${req.originalUrl}:`, err);
   if (res.headersSent) {
     return next(err);
   }
   const statusCode = typeof err.status === "number" ? err.status : typeof err.statusCode === "number" ? err.statusCode : 500;
+  const exposeMessage = !isProdEnv || statusCode < 500;
   return res.status(statusCode).json({
     success: false,
-    error: err?.message || "Internal server error processing API request.",
+    error: exposeMessage ? (err?.message || "Internal server error processing API request.") : "Internal server error processing API request.",
     errorCode: err?.code || "INTERNAL_API_ERROR",
-    details: err?.details || undefined,
   });
 });
 
@@ -343,6 +425,7 @@ app.get("/llms.txt", (_req, res) => {
   const filePath = path.join(process.cwd(), "public", "llms.txt");
   if (fs.existsSync(filePath)) {
     res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+    res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=86400");
     return res.sendFile(filePath);
   }
@@ -353,10 +436,60 @@ app.get("/llms-full.txt", (_req, res) => {
   const filePath = path.join(process.cwd(), "public", "llms-full.txt");
   if (fs.existsSync(filePath)) {
     res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+    res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=86400");
     return res.sendFile(filePath);
   }
   res.status(404).send("llms-full.txt not found");
+});
+
+app.get(["/openapi.json", "/.well-known/openapi.json"], (_req, res) => {
+  const filePath = path.join(process.cwd(), "public", "openapi.json");
+  if (fs.existsSync(filePath)) {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.sendFile(filePath);
+  }
+  res.status(404).json({ error: "openapi.json not found" });
+});
+
+app.get(["/mcp.json", "/.well-known/mcp.json"], (_req, res) => {
+  const filePaths = [
+    path.join(process.cwd(), "public", ".well-known", "mcp.json"),
+    path.join(process.cwd(), "public", "mcp.json"),
+  ];
+  for (const fp of filePaths) {
+    if (fs.existsSync(fp)) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      return res.sendFile(fp);
+    }
+  }
+  res.status(404).json({ error: "mcp.json not found" });
+});
+
+app.get(["/security.txt", "/.well-known/security.txt"], (_req, res) => {
+  const filePath = path.join(process.cwd(), "public", ".well-known", "security.txt");
+  if (fs.existsSync(filePath)) {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.sendFile(filePath);
+  }
+  res.status(404).send("security.txt not found");
+});
+
+app.get("/humans.txt", (_req, res) => {
+  const filePath = path.join(process.cwd(), "public", "humans.txt");
+  if (fs.existsSync(filePath)) {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.sendFile(filePath);
+  }
+  res.status(404).send("humans.txt not found");
 });
 
 app.get(["/ai-catalog.json", "/.well-known/ai-catalog.json"], (_req, res) => {
@@ -560,9 +693,18 @@ async function startServer() {
       }
     }));
 
-    // Dedicated fallback route for public/assets files (NIN slips, BVN cards, etc.)
+    // Dedicated fallback route for public/assets files (NIN slips, BVN cards, etc.) with path traversal guard
     app.get("/assets/:filename", (req, res, next) => {
-      const filename = decodeURIComponent(req.params.filename);
+      let decodedName = "";
+      try {
+        decodedName = decodeURIComponent(req.params.filename);
+      } catch {
+        return res.status(400).send("Invalid asset path.");
+      }
+      const filename = path.basename(decodedName);
+      if (!filename || decodedName.includes("..") || decodedName.includes("/") || decodedName.includes("\\")) {
+        return res.status(403).send("Invalid asset path.");
+      }
       // Strictly skip any compiled Vite production asset extensions
       if (
         filename.endsWith(".js") ||
@@ -577,15 +719,15 @@ async function startServer() {
       }
 
       const searchDirs = [
-        path.join(publicPath, "assets"),
-        path.join(process.cwd(), "public", "assets"),
-        path.join(process.cwd(), "assets"),
+        path.resolve(publicPath, "assets"),
+        path.resolve(process.cwd(), "public", "assets"),
+        path.resolve(process.cwd(), "assets"),
       ];
-      
-      // 1. Exact match
+
+      // 1. Exact match (strict directory containment)
       for (const dir of searchDirs) {
-        const exactPath = path.join(dir, filename);
-        if (fs.existsSync(exactPath) && fs.statSync(exactPath).isFile()) {
+        const exactPath = path.resolve(dir, filename);
+        if (exactPath.startsWith(dir + path.sep) && fs.existsSync(exactPath) && fs.statSync(exactPath).isFile()) {
           res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
           return res.sendFile(exactPath);
         }
@@ -599,9 +741,11 @@ async function startServer() {
             const files = fs.readdirSync(dir);
             const found = files.find(f => f.toLowerCase() === lowerName);
             if (found) {
-              const fullPath = path.join(dir, found);
-              res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-              return res.sendFile(fullPath);
+              const fullPath = path.resolve(dir, found);
+              if (fullPath.startsWith(dir + path.sep) && fs.statSync(fullPath).isFile()) {
+                res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+                return res.sendFile(fullPath);
+              }
             }
           } catch {}
         }
@@ -676,8 +820,23 @@ async function startServer() {
     startReconciliationWorker();
   });
 
+  serverInstance.keepAliveTimeout = 65000;
+  serverInstance.headersTimeout = 66000;
+
   return serverInstance;
 }
+
+// Render Free Tier Stability Guards: Prevent stray upstream network rejections from crashing the single Node worker
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process Guard] Unhandled Promise Rejection:", reason);
+});
+
+process.on("uncaughtException", (err: any) => {
+  console.error("[Process Guard] Uncaught Exception:", err?.stack || err);
+  if (err?.code === "EADDRINUSE") {
+    process.exit(1);
+  }
+});
 
 startServer();
 

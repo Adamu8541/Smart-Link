@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useModalBackHandler } from "../services/navigationManager";
 import {
   Wallet,
@@ -97,8 +98,8 @@ import {
   PassportOfficialCardLogo,
   CbnOfficialCardLogo,
   ExamPinsOfficialCardLogo,
-  AirtimeOfficialCardLogo,
-  DataBundlesOfficialCardLogo
+  DataBundlesOfficialCardLogo,
+  FloatingHelpWidget
 } from "./common/ScreenshotServiceLogos";
 import {
   ResponsiveContainer,
@@ -922,7 +923,7 @@ export default function Dashboards({
     { id: "ALL", label: "All Solutions", icon: Layers },
     { id: "IDENTITY", label: "NIN & Identity", icon: Fingerprint },
     { id: "BANKING", label: "BVN & Banking", icon: Landmark },
-    { id: "VTU", label: "Airtime & Utilities", icon: Wifi },
+    { id: "VTU", label: "Data & Utilities", icon: Wifi },
     { id: "EDUCATION", label: "Exam PINs & Cards", icon: GraduationCap },
     { id: "CAC", label: "CAC & Corporate", icon: Building2 },
     { id: "ICT", label: "ICT & Portals", icon: Sparkles }
@@ -934,7 +935,6 @@ export default function Dashboards({
     { id: "id_bvn_ver", label: "BVN Identity", sub: "Bank BVN Lookup", icon: ShieldCheck, color: "bg-blue-500/10 text-blue-600 border-blue-200" },
     { id: "id_slip_gen", label: "NIN Slip & Card", sub: "Standard Printout", icon: FileText, color: "bg-teal-500/10 text-teal-600 border-teal-200" },
     { id: "id_premium_slip", label: "BVN Slip & Card", sub: "Verified BVN ID", icon: ShieldCheck, color: "bg-indigo-500/10 text-indigo-600 border-indigo-200" },
-    { id: "vtu_airtime", label: "Airtime VTU", sub: "Instant Top-up", icon: Smartphone, color: "bg-amber-500/10 text-amber-600 border-amber-200" },
     { id: "vtu_data", label: "Data Bundles", sub: "SME & Direct", icon: Wifi, color: "bg-sky-500/10 text-sky-600 border-sky-200" },
     { id: "vtu_electricity", label: "Electricity", sub: "Prepaid Tokens", icon: Lightbulb, color: "bg-yellow-500/10 text-yellow-600 border-yellow-200" },
     { id: "edu_waec", label: "WAEC / JAMB", sub: "Instant ePINs", icon: GraduationCap, color: "bg-rose-500/10 text-rose-600 border-rose-200" },
@@ -947,7 +947,6 @@ export default function Dashboards({
     { id: "id_slip_gen", name: "NIN Standard Slip", desc: "Color PDF Card", badge: "Printable" },
     { id: "id_premium_slip", name: "BVN Card / Slip", desc: "Digital ID", badge: "Verified" },
     { id: "vtu_data", name: "Glo / MTN Data", desc: "SME Data", badge: "Hot" },
-    { id: "vtu_airtime", name: "Airtime Top-up", desc: "Instant Top-up", badge: "Fast" },
     { id: "vtu_electricity", name: "Ikeja Electric", desc: "Prepaid Tokens", badge: "24/7" },
     { id: "edu_waec", name: "WAEC Result PIN", desc: "Scratch Card", badge: "Direct" },
   ];
@@ -959,7 +958,6 @@ export default function Dashboards({
     if (srvId.includes("tax") || srvId.includes("tin") || srvId.includes("nrs")) return <NrsOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId.includes("bvn") || srvId.includes("nibss")) return <NibssOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId.includes("nin") || srvId.includes("nimc") || srvId.includes("slip")) return <NimcOfficialCardLogo className="w-full h-full object-contain" />;
-    if (srvId === "vtu_airtime") return <AirtimeOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId === "vtu_data") return <DataBundlesOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId === "vtu_electricity") return <ElectricityOfficialCardLogo className="w-full h-full object-contain" />;
     if (srvId === "gov_passport") return <PassportOfficialCardLogo className="w-full h-full object-contain" />;
@@ -1157,16 +1155,16 @@ export default function Dashboards({
                   </span>
                 </button>
 
-                {/* 3. Airtime */}
+                {/* 3. NIN Slip */}
                 <button
-                  onClick={() => handleServiceCardClick("vtu_airtime")}
+                  onClick={() => handleServiceCardClick("id_slip_gen")}
                   className="flex flex-col items-center justify-start relative group active:scale-95 cursor-pointer text-center select-none py-1"
                 >
                   <div className="w-11 h-11 sm:w-13 sm:h-13 rounded-xl sm:rounded-2xl bg-[#0F2D5C]/10 text-[#0F2D5C] flex items-center justify-center mb-1 sm:mb-1.5 transition-transform group-hover:scale-105 shadow-2xs">
-                    <Smartphone className="h-5 w-5 sm:h-6 sm:w-6 stroke-[2]" />
+                    <FileText className="h-5 w-5 sm:h-6 sm:w-6 stroke-[2]" />
                   </div>
                   <span className="text-[10.5px] sm:text-xs font-semibold text-[#1E293B] group-hover:text-[#0F2D5C] leading-tight">
-                    Airtime
+                    NIN Slip
                   </span>
                 </button>
 
@@ -1395,7 +1393,7 @@ export default function Dashboards({
                 </div>
                 <h3 className="text-sm sm:text-base font-bold text-white">Integrate Smart Link NG into your App or Website</h3>
                 <p className="text-xs text-blue-100/90 leading-relaxed max-w-xl">
-                  Automate NIN/BVN lookups, telecom VTU airtime/data, and electricity meter recharge with sub-450ms turnaround using your live API key.
+                  Automate NIN/BVN lookups, SME mobile data bundles, and electricity meter recharge with sub-450ms turnaround using your live API key.
                 </p>
               </div>
 
@@ -1434,14 +1432,15 @@ export default function Dashboards({
         {/* ======================================================== */}
         {/* 💳 FUND WALLET MODAL (VIRTUAL ACCOUNT DETAILS)           */}
         {/* ======================================================== */}
-        {showSuggestionModal && (
-          <div 
-            id="suggestion-modal"
-            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn overflow-y-auto"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setShowSuggestionModal(false);
-            }}
-          >
+        {showSuggestionModal &&
+          createPortal(
+            <div
+              id="suggestion-modal"
+              className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowSuggestionModal(false);
+              }}
+            >
             <div 
               className="bg-white w-full max-w-md rounded-2xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 animate-scaleIn text-left my-auto p-5 sm:p-6 space-y-4"
               onClick={(e) => e.stopPropagation()}
@@ -1563,20 +1562,22 @@ export default function Dashboards({
                 </form>
               )}
             </div>
-          </div>
+          </div>,
+          document.body
         )}
 
         {/* ======================================================== */}
         {/* 📞 SMART LINK NG CONTACT INFORMATION MODAL               */}
         {/* ======================================================== */}
-        {showContactInfoModal && (
-          <div 
-            id="contact-info-modal"
-            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn overflow-y-auto"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setShowContactInfoModal(false);
-            }}
-          >
+        {showContactInfoModal &&
+          createPortal(
+            <div
+              id="contact-info-modal"
+              className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowContactInfoModal(false);
+              }}
+            >
             <div 
               className="bg-white w-full max-w-lg rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 animate-scaleIn text-left my-auto p-5 sm:p-7 space-y-5"
               onClick={(e) => e.stopPropagation()}
@@ -1728,19 +1729,21 @@ export default function Dashboards({
                 </button>
               </div>
             </div>
-          </div>
+          </div>,
+          document.body
         )}
 
         {/* 💳 FUND WALLET MODAL (VIRTUAL ACCOUNT DETAILS)           */}
         {/* ======================================================== */}
-        {showFundModal && (
-          <div 
-            id="fund-wallet-modal"
-            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn overflow-y-auto"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setShowFundModal(false);
-            }}
-          >
+        {showFundModal &&
+          createPortal(
+            <div
+              id="fund-wallet-modal"
+              className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowFundModal(false);
+              }}
+            >
             <div 
               className="bg-white w-full max-w-lg rounded-2xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 animate-scaleIn text-left my-auto max-h-[92vh]"
               onClick={(e) => e.stopPropagation()}
@@ -1910,20 +1913,22 @@ export default function Dashboards({
                 )}
               </div>
             </div>
-          </div>
+          </div>,
+          document.body
         )}
 
         {/* ======================================================== */}
         {/* 🌟 MORE SERVICES & ALL SOLUTIONS MODAL                   */}
         {/* ======================================================== */}
-        {showMoreServicesModal && (
-          <div 
-            id="more-services-modal"
-            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn overflow-y-auto"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setShowMoreServicesModal(false);
-            }}
-          >
+        {showMoreServicesModal &&
+          createPortal(
+            <div
+              id="more-services-modal"
+              className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowMoreServicesModal(false);
+              }}
+            >
             <div 
               className="bg-white w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 animate-scaleIn text-left my-auto"
               onClick={(e) => e.stopPropagation()}
@@ -1960,7 +1965,7 @@ export default function Dashboards({
                     type="text"
                     value={dashboardSearchQuery}
                     onChange={(e) => setDashboardSearchQuery(e.target.value)}
-                    placeholder="Search NIN, BVN, Airtime, JAMB, Discos, CAC..."
+                    placeholder="Search NIN, BVN, Data, JAMB, Discos, CAC..."
                     className="w-full pl-10 pr-9 py-2.5 bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0F2D5C]/20 focus:border-[#0F2D5C]"
                     autoFocus
                   />
@@ -2036,13 +2041,17 @@ export default function Dashboards({
                 )}
               </div>
             </div>
-          </div>
+          </div>,
+          document.body
         )}
 
         </div>
 
+        {/* Floating WhatsApp Support Widget */}
+        <FloatingHelpWidget userName={currentUser.fullName} />
+
         {/* ======================================================== */}
-        {/* 📱 5-TAB BOTTOM NAVIGATION BAR (NIN, BVN, Airtime, Data, Wallet) */}
+        {/* 📱 4-TAB BOTTOM NAVIGATION BAR (NIN, BVN, Data, Wallet) */}
         {/* ======================================================== */}
         <nav
           id="user-dashboard-bottom-nav"
@@ -2079,21 +2088,7 @@ export default function Dashboards({
               </span>
             </button>
 
-            {/* 3. Airtime */}
-            <button
-              onClick={() => handleServiceCardClick("vtu_airtime")}
-              className="flex-1 flex flex-col items-center justify-center py-1 px-1 sm:px-2 rounded-xl transition-all text-center group cursor-pointer active:scale-95"
-              title="Airtime Topup"
-            >
-              <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-50 group-hover:bg-[#0F2D5C]/10 flex items-center justify-center transition-all group-hover:scale-105 shadow-2xs">
-                <Smartphone className="h-4.5 w-4.5 sm:h-5 sm:w-5 text-slate-600 group-hover:text-[#0F2D5C] group-active:text-[#0F2D5C] transition-colors stroke-[2]" />
-              </div>
-              <span className="text-[10px] sm:text-[11px] font-bold tracking-tight text-slate-700 group-hover:text-[#0F2D5C] transition-colors mt-0.5">
-                Airtime
-              </span>
-            </button>
-
-            {/* 4. Data */}
+            {/* 3. Data */}
             <button
               onClick={() => handleServiceCardClick("vtu_data")}
               className="flex-1 flex flex-col items-center justify-center py-1 px-1 sm:px-2 rounded-xl transition-all text-center group cursor-pointer active:scale-95"

@@ -45,9 +45,6 @@ export function verifyPassword(password: string, storedHash: string, salt?: stri
       }
     } catch {}
   }
-  if (storedHash === password) {
-    return { match: true, needsUpgrade: true };
-  }
   return { match: false, needsUpgrade: false };
 }
 

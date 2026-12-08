@@ -42,6 +42,7 @@ export interface TursoServicePrice {
   category: string;
   description?: string | null;
   price: number;
+  api_price: number;
   cost_price: number;
   service_charge: number;
   commission_rate: number;

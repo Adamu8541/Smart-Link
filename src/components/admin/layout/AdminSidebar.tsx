@@ -26,7 +26,8 @@ import {
   KeyRound,
   RotateCcw,
   ShieldCheck,
-  Mail
+  Mail,
+  X
 } from "lucide-react";
 import { AdminSession, ADMIN_ROLES_CONFIG } from "../../../services/adminAuthTypes";
 const logoImg = "/logo.png";
@@ -40,6 +41,7 @@ interface AdminSidebarProps {
   onNavigate: (routePath: string) => void;
   onLogout: () => void;
   isMobileDrawer?: boolean;
+  onCloseDrawer?: () => void;
 }
 
 export interface NavGroup {
@@ -114,6 +116,7 @@ export default function AdminSidebar({
   onNavigate,
   onLogout,
   isMobileDrawer = false,
+  onCloseDrawer,
 }: AdminSidebarProps) {
   const { config, logoUrl: configuredLogoUrl, siteName } = useSiteConfig();
   const activeLogo = config.branding?.dashboardLogoUrl || config.branding?.darkLogoUrl || config.branding?.logoUrl || configuredLogoUrl || logoImg;
@@ -128,16 +131,21 @@ export default function AdminSidebar({
     return requiredPerms.some((p) => session.permissions.includes(p));
   };
 
+  const handleSelectNav = (routePath: string) => {
+    onCloseDrawer?.();
+    onNavigate(routePath);
+  };
+
   return (
     <aside className={`h-full bg-[#0F2D5C] text-white border-r border-[#17407E]/40 flex flex-col justify-between transition-all duration-300 relative select-none shadow-[2px_0_12px_rgba(11,31,58,0.15)] ${
-        collapsed && !isMobileDrawer ? "w-20" : "w-72"
+        isMobileDrawer ? "w-full" : collapsed ? "w-20" : "w-72"
       }`}
     >
       {/* Top Header Logo */}
       <div className="p-4 border-b border-[#17407E]/50 flex items-center justify-between bg-[#0B2144] text-white">
         <div
           className="flex items-center gap-3 overflow-hidden cursor-pointer"
-          onClick={() => onNavigate("/admin/dashboard")}
+          onClick={() => handleSelectNav("/admin/dashboard")}
         >
           <div className="relative shrink-0">
             <img
@@ -158,7 +166,16 @@ export default function AdminSidebar({
           )}
         </div>
 
-        {!isMobileDrawer && (
+        {isMobileDrawer && onCloseDrawer ? (
+          <button
+            type="button"
+            onClick={onCloseDrawer}
+            aria-label="Close navigation menu"
+            className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 active:bg-white/30 text-white border border-white/10 transition-colors cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        ) : !isMobileDrawer ? (
           <button
             type="button"
             onClick={onToggleCollapse}
@@ -167,7 +184,7 @@ export default function AdminSidebar({
           >
             {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
           </button>
-        )}
+        ) : null}
       </div>
 
       {/* Admin User Card (Snapshot) */}
@@ -211,7 +228,7 @@ export default function AdminSidebar({
                     key={item.id}
                     type="button"
                     disabled={!hasAccess}
-                    onClick={() => onNavigate(item.path)}
+                    onClick={() => handleSelectNav(item.path)}
                     title={item.label + (!hasAccess ? " (Restricted)" : "")}
                     className={`w-full py-2 px-3 rounded-xl flex items-center justify-between text-xs font-semibold whitespace-nowrap overflow-hidden transition-all group ${
                       !hasAccess
@@ -274,7 +291,10 @@ export default function AdminSidebar({
 
         <button
           type="button"
-          onClick={onLogout}
+          onClick={() => {
+            onCloseDrawer?.();
+            onLogout();
+          }}
           className="w-full py-2.5 px-3 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 active:bg-rose-500/30 text-rose-200 border border-rose-400/20 font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
         >
           <LogOut className="h-4 w-4 shrink-0" />

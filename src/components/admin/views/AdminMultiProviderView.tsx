@@ -220,7 +220,6 @@ export const AdminMultiProviderView: React.FC = () => {
     const clean = String(id).toLowerCase().trim();
     if (clean === "clubkonnect" || clean === "prov_clubkonnect") return "prov_clubkonnect";
     if (clean === "bigisub" || clean === "prov_bigisub") return "prov_bigisub";
-    if (clean === "vtpass" || clean === "prov_vtpass") return "vtpass";
     if (clean === "lumiid" || clean === "prov_lumiid") return "lumiid";
     if (clean === "identro" || clean === "prov_identro") return "identro";
     if (clean === "aspfiy" || clean === "prov_aspfiy") return "aspfiy";
@@ -232,7 +231,6 @@ export const AdminMultiProviderView: React.FC = () => {
     const norm = normalizeProviderKey(id);
     if (norm === "prov_clubkonnect") return "Clubkonnect VTU & Bill Payment";
     if (norm === "prov_bigisub") return "Bigisub Digital Gateway";
-    if (norm === "vtpass") return "VTpass Digital Services";
     if (norm === "lumiid") return "LumiID Portal";
     if (norm === "identro") return "Identro Portal";
     if (norm === "aspfiy") return "Aspfiy Payment Portal";
@@ -282,7 +280,7 @@ export const AdminMultiProviderView: React.FC = () => {
                   </span>
                 </h1>
                 <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
-                  Automated Provider Failover, Latency Balancing &amp; Real-time Background Reconciliation (Aspfiy, VerifyNG, NIN API)
+                  Automated Provider Failover, Latency Balancing &amp; Real-time Background Reconciliation (LumiID, Identro, Aspfiy, Bigisub, Clubkonnect)
                 </p>
               </div>
             </div>
@@ -570,11 +568,21 @@ export const AdminMultiProviderView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#6B7280] dark:divide-[#6B7280] text-[#111827] dark:text-[#E5E7EB]">
-                {filteredRules.map((rule) => (
+                {filteredRules.map((rule) => {
+                  const lumiSupportedServices = ["NIN", "NIN_SLIP", "BVN", "CAC", "TIN", "BANK_ACCOUNT", "FACE_MATCH", "LIVENESS", "AML"];
+                  const isLumiSupported = lumiSupportedServices.includes(String(rule.service || "").toUpperCase());
+                  return (
                   <tr key={rule.id} className="hover:bg-[#F5F7FA]/50 dark:hover:bg-[#111827]/30 transition">
                     <td className="py-3.5 px-4">
                       <div>
-                        <span className="font-bold text-[#111827] dark:text-white text-sm">{rule.service}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold text-[#111827] dark:text-white text-sm">{rule.service}</span>
+                          {isLumiSupported && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 dark:bg-blue-950/60 text-[#0F2D5C] dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                              LumiID Ready
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">{rule.serviceName}</p>
                       </div>
                     </td>
@@ -648,7 +656,8 @@ export const AdminMultiProviderView: React.FC = () => {
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -896,10 +905,9 @@ export const AdminMultiProviderView: React.FC = () => {
                     className="w-full p-2 rounded-lg border border-[#E5E7EB] dark:border-[#4B5563] bg-white dark:bg-[#111827] text-[#111827] dark:text-white"
                   >
                     <option value="">None (No Provider Assigned)</option>
-                    <optgroup label="VTU, Telecom & Bills (Airtime, Data, Electricity, Cable)">
+                    <optgroup label="VTU, Telecom & Bills (Data, Electricity, Cable)">
                       <option value="prov_clubkonnect">Clubkonnect VTU &amp; Bill Payment</option>
                       <option value="prov_bigisub">Bigisub Digital Gateway</option>
-                      <option value="vtpass">VTpass Digital Services</option>
                     </optgroup>
                     <optgroup label="Identity & Verification Portals">
                       <option value="lumiid">LumiID Portal</option>
@@ -925,10 +933,9 @@ export const AdminMultiProviderView: React.FC = () => {
                     className="w-full p-2 rounded-lg border border-[#E5E7EB] dark:border-[#4B5563] bg-white dark:bg-[#111827] text-[#111827] dark:text-white"
                   >
                     <option value="">None (No Failover)</option>
-                    <optgroup label="VTU, Telecom & Bills (Airtime, Data, Electricity, Cable)">
+                    <optgroup label="VTU, Telecom & Bills (Data, Electricity, Cable)">
                       <option value="prov_clubkonnect">Clubkonnect VTU &amp; Bill Payment</option>
                       <option value="prov_bigisub">Bigisub Digital Gateway</option>
-                      <option value="vtpass">VTpass Digital Services</option>
                     </optgroup>
                     <optgroup label="Identity & Verification Portals">
                       <option value="lumiid">LumiID Portal</option>
@@ -954,10 +961,9 @@ export const AdminMultiProviderView: React.FC = () => {
                     className="w-full p-2 rounded-lg border border-[#E5E7EB] dark:border-[#4B5563] bg-white dark:bg-[#111827] text-[#111827] dark:text-white"
                   >
                     <option value="">None (No Tertiary Failover)</option>
-                    <optgroup label="VTU, Telecom & Bills (Airtime, Data, Electricity, Cable)">
+                    <optgroup label="VTU, Telecom & Bills (Data, Electricity, Cable)">
                       <option value="prov_clubkonnect">Clubkonnect VTU &amp; Bill Payment</option>
                       <option value="prov_bigisub">Bigisub Digital Gateway</option>
-                      <option value="vtpass">VTpass Digital Services</option>
                     </optgroup>
                     <optgroup label="Identity & Verification Portals">
                       <option value="lumiid">LumiID Portal</option>
@@ -969,6 +975,17 @@ export const AdminMultiProviderView: React.FC = () => {
                   </select>
                 </div>
               </div>
+
+              {(normalizeProviderKey(selectedRule.primaryProviderId) === "lumiid" ||
+                normalizeProviderKey(selectedRule.secondaryProviderId) === "lumiid" ||
+                normalizeProviderKey(selectedRule.tertiaryProviderId) === "lumiid") &&
+                !["NIN", "NIN_SLIP", "BVN", "CAC", "TIN", "BANK_ACCOUNT", "FACE_MATCH", "LIVENESS", "AML"].includes(
+                  String(selectedRule.service || "").toUpperCase()
+                ) && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-[11px]">
+                  Note: LumiID does not offer a live API for {selectedRule.service}. Use Identro Portal for this service or ensure Identro is assigned for failover.
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -1057,9 +1074,13 @@ export const AdminMultiProviderView: React.FC = () => {
                 >
                   <option value="NIN">NIN Identity Verification</option>
                   <option value="BVN">BVN Banking Verification</option>
-                  <option value="PHONE">Phone KYC Lookup</option>
                   <option value="CAC">CAC Corporate Verification</option>
                   <option value="TIN">TIN Tax ID Verification</option>
+                  <option value="BANK_ACCOUNT">Bank Account (NUBAN) Verification</option>
+                  <option value="FACE_MATCH">Biometric 1:1 Face Match</option>
+                  <option value="LIVENESS">Passive Liveness Detection</option>
+                  <option value="AML">AML / Watchlist Screening</option>
+                  <option value="PHONE">Phone KYC Lookup</option>
                   <option value="DRIVER_LICENSE">Driver License Validation</option>
                   <option value="PASSPORT">International Passport</option>
                 </select>

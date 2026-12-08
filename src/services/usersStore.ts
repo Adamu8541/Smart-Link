@@ -35,7 +35,11 @@ export async function ensureAuthColumns() {
     "ALTER TABLE users ADD COLUMN salt TEXT;",
     "ALTER TABLE users ADD COLUMN reset_token TEXT;",
     "ALTER TABLE users ADD COLUMN reset_token_expires INTEGER;",
-    "ALTER TABLE users ADD COLUMN reset_otp TEXT;"
+    "ALTER TABLE users ADD COLUMN reset_otp TEXT;",
+    "ALTER TABLE users ADD COLUMN api_key TEXT;",
+    "ALTER TABLE users ADD COLUMN webhook_secret TEXT;",
+    "ALTER TABLE users ADD COLUMN webhook_url TEXT;",
+    "ALTER TABLE users ADD COLUMN ip_whitelist TEXT;"
   ];
   for (const q of queries) {
     try {
@@ -68,6 +72,25 @@ function sanitizeUserRecord(row: any): UserDoc {
     try { perms = JSON.parse(perms); } catch { perms = []; }
   }
 
+  let parsedWhitelist: string[] = [];
+  const rawWhitelist = row.ip_whitelist !== undefined ? row.ip_whitelist : row.ipWhitelist;
+  if (Array.isArray(rawWhitelist)) {
+    parsedWhitelist = rawWhitelist.map((v: any) => String(v || "").trim()).filter(Boolean);
+  } else if (typeof rawWhitelist === "string" && rawWhitelist.trim()) {
+    try {
+      const parsed = JSON.parse(rawWhitelist);
+      if (Array.isArray(parsed)) {
+        parsedWhitelist = parsed.map((v: any) => String(v || "").trim()).filter(Boolean);
+      }
+    } catch {
+      parsedWhitelist = rawWhitelist.split(",").map((v: string) => v.trim()).filter(Boolean);
+    }
+  }
+
+  const apiKeyVal = row.api_key !== undefined ? (row.api_key || "") : (row.apiKey || "");
+  const webhookSecretVal = row.webhook_secret !== undefined ? (row.webhook_secret || "") : (row.webhookSecret || "");
+  const webhookUrlVal = row.webhook_url !== undefined ? (row.webhook_url || "") : (row.webhookUrl || "");
+
   return {
     ...row,
     id: uid,
@@ -89,6 +112,14 @@ function sanitizeUserRecord(row: any): UserDoc {
     reset_token_expires: resetTokenExpires,
     resetOtp: resetOtp,
     reset_otp: resetOtp,
+    apiKey: apiKeyVal,
+    api_key: apiKeyVal,
+    webhookSecret: webhookSecretVal,
+    webhook_secret: webhookSecretVal,
+    webhookUrl: webhookUrlVal,
+    webhook_url: webhookUrlVal,
+    ipWhitelist: parsedWhitelist,
+    ip_whitelist: parsedWhitelist,
     permissions: Array.isArray(perms) ? perms : (row.role === "SUPER_ADMIN" ? ["*"] : undefined),
     hasTransactionPin: hasPin,
     transactionPinHash: pinHash,
@@ -180,7 +211,34 @@ export async function getUserByPhone(phoneNumber: string): Promise<UserDoc | nul
   return null;
 }
 
+export async function getUserByApiKey(apiKey: string): Promise<UserDoc | null> {
+  if (!apiKey) return null;
+  const cleanKey = String(apiKey).trim();
+  if (!cleanKey) return null;
+  await ensureAuthColumns();
+  const res = await executeTurso("SELECT * FROM users WHERE api_key = ? LIMIT 1;", [cleanKey]);
+  if (res.rows && res.rows.length > 0) {
+    const user = sanitizeUserRecord(res.rows[0]);
+    try {
+      const walRes = await executeTurso(
+        "SELECT balance FROM wallets WHERE user_id = ? OR wallet_id = ? OR id = ? LIMIT 1;",
+        [user.uid, user.uid, user.uid]
+      );
+      if (walRes.rows && walRes.rows.length > 0) {
+        const walBal = Number(walRes.rows[0].balance || 0);
+        if (walBal > (user.walletBalance || 0)) {
+          user.walletBalance = walBal;
+          user.wallet_balance = walBal;
+        }
+      }
+    } catch {}
+    return user;
+  }
+  return null;
+}
+
 export async function createUser(user: UserDoc): Promise<UserDoc> {
+  await ensureAuthColumns();
   const uid = user.uid || user.id || `usr_${Date.now()}`;
   const now = new Date().toISOString();
   const cleanEmail = user.email ? user.email.toLowerCase().trim() : "";
@@ -252,11 +310,17 @@ export async function createUser(user: UserDoc): Promise<UserDoc> {
   const cleanReferralCode = cleanUser.referralCode && cleanUser.referralCode.trim()
     ? cleanUser.referralCode.trim()
     : null;
+  const initialApiKey = cleanUser.apiKey || cleanUser.api_key || null;
+  const initialWebhookSecret = cleanUser.webhookSecret || cleanUser.webhook_secret || null;
+  const initialWebhookUrl = cleanUser.webhookUrl || cleanUser.webhook_url || null;
+  const initialWhitelist = Array.isArray(cleanUser.ipWhitelist || cleanUser.ip_whitelist)
+    ? JSON.stringify(cleanUser.ipWhitelist || cleanUser.ip_whitelist)
+    : null;
 
   try {
     await executeTurso(
-      `INSERT INTO users (id, uid, email, phone_number, full_name, role, wallet_balance, referral_code, is_verified, status, has_transaction_pin, transaction_pin_hash, pin_required_for_transactions, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO users (id, uid, email, phone_number, full_name, role, wallet_balance, referral_code, is_verified, status, has_transaction_pin, transaction_pin_hash, pin_required_for_transactions, api_key, webhook_secret, webhook_url, ip_whitelist, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(uid) DO UPDATE SET
          email=excluded.email,
          phone_number=excluded.phone_number,
@@ -268,6 +332,10 @@ export async function createUser(user: UserDoc): Promise<UserDoc> {
          has_transaction_pin=excluded.has_transaction_pin,
          transaction_pin_hash=excluded.transaction_pin_hash,
          pin_required_for_transactions=excluded.pin_required_for_transactions,
+         api_key=COALESCE(excluded.api_key, users.api_key),
+         webhook_secret=COALESCE(excluded.webhook_secret, users.webhook_secret),
+         webhook_url=COALESCE(excluded.webhook_url, users.webhook_url),
+         ip_whitelist=COALESCE(excluded.ip_whitelist, users.ip_whitelist),
          updated_at=excluded.updated_at;`,
       [
         uid,
@@ -283,6 +351,10 @@ export async function createUser(user: UserDoc): Promise<UserDoc> {
         hasPin,
         pinHash,
         pinReq,
+        initialApiKey,
+        initialWebhookSecret,
+        initialWebhookUrl,
+        initialWhitelist,
         cleanUser.createdAt || now,
         cleanUser.updatedAt || now,
       ]
@@ -359,6 +431,21 @@ export async function updateUser(uid: string, updates: Partial<UserDoc>): Promis
   const hasResetOtp = updates.resetOtp !== undefined || updates.reset_otp !== undefined;
   const resetOtpVal = updates.resetOtp !== undefined ? updates.resetOtp : (updates.reset_otp !== undefined ? updates.reset_otp : null);
 
+  const hasApiKey = updates.apiKey !== undefined || updates.api_key !== undefined;
+  const apiKeyVal = updates.apiKey !== undefined ? (updates.apiKey || null) : (updates.api_key !== undefined ? (updates.api_key || null) : null);
+
+  const hasWebhookSecret = updates.webhookSecret !== undefined || updates.webhook_secret !== undefined;
+  const webhookSecretVal = updates.webhookSecret !== undefined ? (updates.webhookSecret || null) : (updates.webhook_secret !== undefined ? (updates.webhook_secret || null) : null);
+
+  const hasWebhookUrl = updates.webhookUrl !== undefined || updates.webhook_url !== undefined;
+  const webhookUrlVal = updates.webhookUrl !== undefined ? (updates.webhookUrl || "") : (updates.webhook_url !== undefined ? (updates.webhook_url || "") : null);
+
+  const hasIpWhitelist = updates.ipWhitelist !== undefined || updates.ip_whitelist !== undefined;
+  const rawWhitelistUpdate = updates.ipWhitelist !== undefined ? updates.ipWhitelist : updates.ip_whitelist;
+  const ipWhitelistVal = hasIpWhitelist
+    ? JSON.stringify(Array.isArray(rawWhitelistUpdate) ? rawWhitelistUpdate : [])
+    : null;
+
   await executeTurso(
     `UPDATE users SET 
        full_name = COALESCE(?, full_name),
@@ -375,6 +462,10 @@ export async function updateUser(uid: string, updates: Partial<UserDoc>): Promis
        reset_token = CASE WHEN ? = 1 THEN ? ELSE reset_token END,
        reset_token_expires = CASE WHEN ? = 1 THEN ? ELSE reset_token_expires END,
        reset_otp = CASE WHEN ? = 1 THEN ? ELSE reset_otp END,
+       api_key = CASE WHEN ? = 1 THEN ? ELSE api_key END,
+       webhook_secret = CASE WHEN ? = 1 THEN ? ELSE webhook_secret END,
+       webhook_url = CASE WHEN ? = 1 THEN ? ELSE webhook_url END,
+       ip_whitelist = CASE WHEN ? = 1 THEN ? ELSE ip_whitelist END,
        updated_at = ?
      WHERE uid = ? OR id = ?;`,
     [
@@ -397,6 +488,14 @@ export async function updateUser(uid: string, updates: Partial<UserDoc>): Promis
       resetExpiresVal,
       hasResetOtp ? 1 : 0,
       resetOtpVal,
+      hasApiKey ? 1 : 0,
+      apiKeyVal,
+      hasWebhookSecret ? 1 : 0,
+      webhookSecretVal,
+      hasWebhookUrl ? 1 : 0,
+      webhookUrlVal,
+      hasIpWhitelist ? 1 : 0,
+      ipWhitelistVal,
       now,
       uid,
       uid
@@ -605,6 +704,7 @@ export const usersStore = {
   getUserById,
   getUserByEmail,
   getUserByPhone,
+  getUserByApiKey,
   createUser,
   ensureUserExists,
   updateUser,

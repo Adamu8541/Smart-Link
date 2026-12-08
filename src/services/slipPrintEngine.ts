@@ -8,6 +8,7 @@
 import type { IdentitySlipData } from "./identitySlipPdfOverlay";
 import { generateIdentitySlipPdf } from "./identitySlipPdfOverlay";
 import type { StandardizedVerificationResult } from "../types/verification";
+import { getAuthHeaders } from "./providerService";
 
 export class SlipPrintEngine {
   /**
@@ -487,9 +488,10 @@ export class SlipPrintEngine {
         ? "NIN_REGULAR"
         : (data.slipType || "NIN_PREMIUM_WHITE");
 
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/slips/generate-overlay-pdf", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ ...data, slipType: targetSlipType }),
       });
       if (res.ok) {
@@ -618,9 +620,10 @@ export class SlipPrintEngine {
       console.error("[SlipPrintEngine] autoExportIdentitySlip error:", err);
       // Fallback try server POST
       try {
+        const headers = await getAuthHeaders();
         const res = await fetch("/api/slips/generate-overlay-pdf", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ ...slipData, slipType: effectiveType }),
         });
         if (res.ok) {

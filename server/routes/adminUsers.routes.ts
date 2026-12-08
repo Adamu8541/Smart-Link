@@ -37,9 +37,28 @@ import { deleteSupabaseUser } from "../services/supabaseAdmin";
 const router = express.Router();
 const app = router;
 
+function sanitizeUserForAdmin(u: any) {
+  if (!u || typeof u !== "object") return u;
+  const {
+    passwordHash,
+    salt,
+    transactionPinHash,
+    resetToken,
+    resetTokenHash,
+    resetOtp,
+    resetOtpHash,
+    resetTokenExpiresAt,
+    resetOtpExpiresAt,
+    sessionToken,
+    token,
+    ...safe
+  } = u;
+  return safe;
+}
+
 app.get("/api/admin/users/list", requireAdmin, async (req, res) => {
   const allUsers = await usersStore.getAllUsers();
-  const sanitizedUsers = allUsers.map(({ passwordHash, salt, ...u }: any) => u);
+  const sanitizedUsers = allUsers.map(sanitizeUserForAdmin);
   res.json({ users: sanitizedUsers });
 });
 
@@ -140,6 +159,9 @@ app.post("/api/admin/users/update", requireAdmin, async (req, res) => {
   if (permissions !== undefined) updates.permissions = permissions;
   if (walletBalance !== undefined && !isNaN(parseFloat(walletBalance))) {
     const newBal = parseFloat(walletBalance);
+    if (!Number.isFinite(newBal) || newBal < 0) {
+      return res.status(400).json({ error: "Wallet balance must be a valid non-negative number." });
+    }
     updates.walletBalance = newBal;
 
     // Sync walletsStore and db.wallets so ServerWalletEngine validation matches
@@ -202,8 +224,7 @@ app.post("/api/admin/users/update", requireAdmin, async (req, res) => {
   });
 
   writeDB(db);
-  const { passwordHash, salt, ...safeUser } = updatedUser;
-  res.json({ success: true, user: safeUser });
+  res.json({ success: true, user: sanitizeUserForAdmin(updatedUser) });
 });
 
 app.post("/api/admin/users/wallet", requireAdmin, async (req, res) => {
@@ -479,7 +500,7 @@ app.get("/api/admin/users", requireAdmin, async (req, res) => {
   res.json({
     success: true,
     totalCount: users.length,
-    users: users,
+    users: users.map(sanitizeUserForAdmin),
   });
 });
 
@@ -501,7 +522,7 @@ app.get("/api/admin/users/:userId", requireAdmin, async (req, res) => {
   res.json({
     success: true,
     user: {
-      ...user,
+      ...sanitizeUserForAdmin(user),
       transactionsCount: userTransactions.length,
       auditHistoryCount: auditLogs.length,
       recentTransactions: userTransactions.slice(0, 10),
@@ -574,7 +595,7 @@ app.put("/api/admin/users/:userId/profile", requireAdmin, async (req, res) => {
   res.json({
     success: true,
     message: `User ${updatedUser.fullName} profile updated successfully.`,
-    user: updatedUser,
+    user: sanitizeUserForAdmin(updatedUser),
     auditRecord: record,
   });
 });
@@ -648,7 +669,7 @@ app.post("/api/admin/users/:userId/status", requireAdmin, async (req, res) => {
   res.json({
     success: true,
     message: `Account status for ${user.fullName} updated to [${status}].`,
-    user,
+    user: sanitizeUserForAdmin(updatedUser),
     auditRecord: record,
   });
 });
@@ -785,7 +806,7 @@ app.post("/api/admin/users/:userId/wallet", requireAdmin, async (req, res) => {
     message: `Wallet ${action} of ₦${numAmount.toLocaleString()} executed successfully for ${user.fullName}.`,
     previousBalance,
     newBalance,
-    user,
+    user: sanitizeUserForAdmin(updatedUser),
     auditRecord: record,
   });
 });
@@ -806,13 +827,19 @@ app.post("/api/admin/users/:userId/reset-password", requireAdmin, async (req, re
     return res.status(404).json({ success: false, message: `User ${userId} not found.` });
   }
 
-  const token = `rst_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const token = `rst_${crypto.randomBytes(24).toString("hex")}`;
+  const resetTokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  await usersStore.updateUser(userId, {
+    resetTokenHash,
+    resetTokenExpiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+  });
+
   const record = recordAdminUserAction(db, {
     adminUid: admin.uid,
     adminEmail: admin.email,
     targetUserId: userId,
     action: "RESET_PASSWORD_TRIGGER",
-    details: `Triggered password reset notification for ${user.email}. Reset Token: ${token}`,
+    details: `Triggered password reset notification for ${user.email}.`,
   });
 
   writeDB(db);
@@ -820,7 +847,6 @@ app.post("/api/admin/users/:userId/reset-password", requireAdmin, async (req, re
   res.json({
     success: true,
     message: `Password reset link dispatched to ${user.email}.`,
-    resetToken: token,
     auditRecord: record,
   });
 });

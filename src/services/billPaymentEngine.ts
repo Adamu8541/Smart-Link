@@ -180,16 +180,6 @@ export class BillPaymentEngine {
   private static getDefaultCategories(): BillCategory[] {
     return [
       {
-        id: "AIRTIME",
-        name: "Airtime Top-Up",
-        description: "Instant Virtual Top-Up (VTU) for MTN, Glo, Airtel & 9mobile.",
-        icon: "Smartphone",
-        estimatedProcessingTime: "Instant (~1.2s)",
-        providerStatus: "ONLINE",
-        requiresValidation: false,
-        fields: [],
-      },
-      {
         id: "DATA",
         name: "Data Bundles",
         description: "SME, Corporate Gifting & Direct Data bundles with max validity.",
@@ -307,13 +297,6 @@ export class BillPaymentEngine {
       case "DATA":
         return [
           { id: "all_networks", code: "ALL", name: "All Networks", category, status: "ACTIVE" },
-          { id: "mtn", code: "MTN", name: "MTN Nigeria", category, status: "ACTIVE" },
-          { id: "glo", code: "GLO", name: "Glo Nigeria", category, status: "ACTIVE" },
-          { id: "airtel", code: "AIRTEL", name: "Airtel Nigeria", category, status: "ACTIVE" },
-          { id: "9mobile", code: "9MOBILE", name: "9mobile Nigeria", category, status: "ACTIVE" },
-        ];
-      case "AIRTIME":
-        return [
           { id: "mtn", code: "MTN", name: "MTN Nigeria", category, status: "ACTIVE" },
           { id: "glo", code: "GLO", name: "Glo Nigeria", category, status: "ACTIVE" },
           { id: "airtel", code: "AIRTEL", name: "Airtel Nigeria", category, status: "ACTIVE" },

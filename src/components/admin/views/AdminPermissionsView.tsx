@@ -43,7 +43,7 @@ interface AdminPermissionsViewProps {
 const ALL_PERMISSIONS: { id: SubAdminPermission; label: string; desc: string }[] = [
   { id: SubAdminPermission.MANAGE_USERS, label: "Users & KYC", desc: "View and manage user accounts, status & KYC" },
   { id: SubAdminPermission.MANAGE_TRANSACTIONS, label: "Transactions", desc: "View, approve & refund user wallet transactions" },
-  { id: SubAdminPermission.MANAGE_SERVICES, label: "VTU Services", desc: "Manage VTU data, airtime, power & cable services" },
+  { id: SubAdminPermission.MANAGE_SERVICES, label: "VTU Services", desc: "Manage SME data, power, cable & exam PIN services" },
   { id: SubAdminPermission.MANAGE_PRICES, label: "Provider APIs", desc: "Configure portal providers & API credentials" },
   { id: SubAdminPermission.MANAGE_THEME, label: "System Settings", desc: "Configure system maintenance & site branding" },
   { id: SubAdminPermission.MANAGE_CAC, label: "CAC Verification", desc: "Process identity and CAC business verification" },

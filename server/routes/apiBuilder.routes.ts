@@ -14,19 +14,19 @@ function ensureApiBuilderDefaults(db: any) {
   if (!db.api_builder_requests || db.api_builder_requests.length === 0) {
     db.api_builder_requests = [
       {
-        id: "REQ_PREMBLY_NIN",
-        requestName: "Prembly NIN Verification Portal",
-        description: "Direct upstream HTTP request builder to Prembly NIN endpoint",
+        id: "REQ_IDENTRO_NIN",
+        requestName: "Identro NIN Verification Portal",
+        description: "Direct upstream HTTP request builder to Identro NIN endpoint",
         serviceCategory: "VERIFICATION",
         targetService: "NIN_V2",
         httpMethod: "POST",
-        endpoint: "https://api.prembly.com/identitypass/verification/nin",
+        endpoint: "https://api.identro.ng/v1/verification/nin",
         contentType: "application/json",
         authType: "API_KEY",
         authPlacement: "HEADER",
         authHeaderKey: "x-api-key",
         authHeaderPrefix: "",
-        apiSecretKey: "env:PREMBLY_API_KEY",
+        apiSecretKey: "env:IDENTRO_API_KEY",
         status: "ACTIVE",
         timeoutMs: 15000,
         retryPolicy: { maxRetries: 2, backoffMultiplier: 1.5 },
@@ -37,30 +37,6 @@ function ensureApiBuilderDefaults(db: any) {
         bodyTemplate: "{\n  \"nin\": \"{{nin}}\",\n  \"service\": \"nin_v2\"\n}",
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-      },
-      {
-        id: "REQ_VTPASS_AIRTIME",
-        requestName: "VTpass Airtime Purchase",
-        description: "Direct REST payload builder for VTpass Airtime integration",
-        serviceCategory: "VTU",
-        targetService: "AIRTIME",
-        httpMethod: "POST",
-        endpoint: "https://api-service.vtpass.com/api/pay",
-        contentType: "application/json",
-        authType: "BEARER",
-        authPlacement: "HEADER",
-        authHeaderKey: "Authorization",
-        authHeaderPrefix: "Bearer",
-        apiSecretKey: "env:VTPASS_SECRET_KEY",
-        status: "ACTIVE",
-        timeoutMs: 12000,
-        retryPolicy: { maxRetries: 1, backoffMultiplier: 2.0 },
-        customHeaders: [
-          { key: "api-key", value: "env:VTPASS_API_KEY", enabled: true }
-        ],
-        bodyTemplate: "{\n  \"request_id\": \"{{requestId}}\",\n  \"serviceID\": \"{{serviceId}}\",\n  \"billersCode\": \"{{phone}}\",\n  \"variation_code\": \"\",\n  \"amount\": {{amount}},\n  \"phone\": \"{{phone}}\"\n}",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
       }
     ];
   }
@@ -68,12 +44,12 @@ function ensureApiBuilderDefaults(db: any) {
   if (!db.api_response_mappings || db.api_response_mappings.length === 0) {
     db.api_response_mappings = [
       {
-        id: "MAP_PREMBLY_NIN",
-        mappingName: "Prembly NIN Response Normalizer",
+        id: "MAP_IDENTRO_NIN",
+        mappingName: "Identro NIN Response Normalizer",
         serviceCategory: "VERIFICATION",
         targetService: "NIN_V2",
         status: "ACTIVE",
-        description: "Maps nested Prembly NIN JSON schema into canonical SmartLink KYC identity record",
+        description: "Maps nested Identro NIN JSON schema into canonical SmartLink KYC identity record",
         successCondition: "status === true || response_code === '00'",
         statusField: "response_code",
         referenceField: "reference",

@@ -10,6 +10,7 @@
 import crypto from "crypto";
 import { getActiveProviderAndAdapter, getAdapterForProvider } from "./providerConnector";
 import { detectNetworkFromPhone } from "./providers/bigisubAdapter";
+import { safeTimingCompare, validateExternalUrlSafe } from "../../server/services/securityUtils";
 
 export interface ProviderExecutionParams {
   category: string; // AIRTIME, DATA, ELECTRICITY, CABLE, EDUCATION, UTILITY, etc.
@@ -92,8 +93,8 @@ export interface TransactionVerificationResult {
 /**
  * Generic Webhook Signature Verification Utility.
  * Verifies incoming webhook payloads against configured provider signature settings.
- * Supports HMAC-SHA512, HMAC-SHA256, or NONE.
- * Uses crypto.timingSafeEqual for secure constant-time signature comparison.
+ * Supports HMAC-SHA512, HMAC-SHA256, and MD5_OF_SECRET (Aspfiy).
+ * Uses crypto.timingSafeEqual for constant-time signature comparison and strictly fails closed.
  */
 export function verifyWebhookSignature(
   providerConfig: any,
@@ -101,13 +102,12 @@ export function verifyWebhookSignature(
   headers: Record<string, any>
 ): { isValid: boolean; reason?: string } {
   if (!providerConfig) {
-    // Fallback if provider config not passed but ASPFIY env key exists
     if (process.env.ASPFIY_SECRET_KEY) {
       providerConfig = {
         name: "Aspfiy Payment Portal",
         id: "aspfiy",
         webhookSigningSecret: process.env.ASPFIY_SECRET_KEY,
-        webhookSignatureMethod: "NONE",
+        webhookSignatureMethod: "MD5_OF_SECRET",
       };
     } else {
       return { isValid: false, reason: "No provider configuration supplied for webhook signature verification." };
@@ -115,11 +115,13 @@ export function verifyWebhookSignature(
   }
 
   const isAspfiy = String(providerConfig.name || providerConfig.id || "").toLowerCase().includes("aspfiy");
-  const method = String(providerConfig.webhookSignatureMethod || (isAspfiy ? "NONE" : "NONE")).toUpperCase().trim();
-  
-  if (method === "NONE") {
-    return { isValid: true };
-  }
+  const rawMethod = String(providerConfig.webhookSignatureMethod || "").toUpperCase().trim();
+  const method =
+    rawMethod && rawMethod !== "NONE"
+      ? rawMethod
+      : isAspfiy
+        ? "MD5_OF_SECRET"
+        : "HMAC-SHA256";
 
   // Determine header name
   const headerName = (
@@ -141,90 +143,84 @@ export function verifyWebhookSignature(
     if (!signatureHeaderVal) {
       signatureHeaderVal = (
         headers["x-wiaxy-signature"] ||
+        headers["x-aspfiy-signature"] ||
+        headers["x-paystack-signature"] ||
+        headers["verif-hash"] ||
         headers["authorization"] ||
         headers["x-signature"] ||
-        headers["signature"] ||
-        headers["x-api-key"] ||
-        headers["x-merchant-key"]
+        headers["signature"]
       ) as string;
     }
   }
 
-  // Secret lookup: prefer webhookSigningSecret, then webhookSecret, secretKey, apiKey, and env vars
-  const envSecret = isAspfiy && process.env.ASPFIY_SECRET_KEY ? String(process.env.ASPFIY_SECRET_KEY).trim() : "";
-  const signingSecret =
-    envSecret ||
-    providerConfig.webhookSigningSecret ||
-    providerConfig.webhookSecret ||
-    providerConfig.secretKey ||
-    providerConfig.apiKey;
-
-  // For Aspfiy portal: if no signature header was provided in incoming payload or if signing secret is active, pass validation safely
-  if (isAspfiy && (!signatureHeaderVal || !signingSecret)) {
-    return { isValid: true };
+  if (!signatureHeaderVal || typeof signatureHeaderVal !== "string" || !signatureHeaderVal.trim()) {
+    return { isValid: false, reason: `Missing signature header '${headerName}' in webhook request.` };
   }
 
-  if (!signatureHeaderVal || typeof signatureHeaderVal !== "string") {
-    if (isAspfiy) return { isValid: true };
-    return { isValid: false, reason: `Missing signature header '${headerName}' in webhook request.` };
+  // Secret lookup: prefer webhookSigningSecret, then webhookSecret, secretKey, apiKey, and env vars
+  const envSecret = isAspfiy && process.env.ASPFIY_SECRET_KEY ? String(process.env.ASPFIY_SECRET_KEY).trim() : "";
+  const signingSecret = String(
+    envSecret ||
+      providerConfig.webhookSigningSecret ||
+      providerConfig.webhookSecret ||
+      providerConfig.secretKey ||
+      providerConfig.apiKey ||
+      ""
+  ).trim();
+
+  if (!signingSecret) {
+    return {
+      isValid: false,
+      reason: `Webhook signing secret is not configured for provider '${providerConfig.name || providerConfig.id}'.`,
+    };
   }
 
   // Clean signature header (strip "Bearer " if present)
   const receivedSig = signatureHeaderVal.replace(/^Bearer\s+/i, "").trim();
+  const receivedLower = receivedSig.toLowerCase();
 
-  if (!signingSecret || typeof signingSecret !== "string" || !signingSecret.trim()) {
-    if (isAspfiy) return { isValid: true };
-    return { isValid: false, reason: `Webhook signing secret is not configured for provider '${providerConfig.name || providerConfig.id}'.` };
+  // Optional direct secret header verification only if explicitly configured for static secret headers (e.g., Flutterwave verif-hash)
+  if (method === "STATIC_SECRET" || method === "BEARER_SECRET") {
+    if (safeTimingCompare(receivedSig, signingSecret)) {
+      return { isValid: true };
+    }
+    return { isValid: false, reason: `Static secret signature mismatch for provider '${providerConfig.name}'.` };
   }
 
-  // Direct match check (e.g. if the portal passes the raw API secret or Bearer token)
-  if (receivedSig.toLowerCase() === signingSecret.trim().toLowerCase()) {
-    return { isValid: true };
-  }
-
-  // Determine algorithm and evaluate signature
-  let algorithm: string;
+  // MD5 of secret (Aspfiy x-wiaxy-signature protocol)
   if (method === "MD5_OF_SECRET" || isAspfiy) {
-    const expected = crypto.createHash("md5").update(signingSecret.trim()).digest("hex");
-    if (receivedSig.toLowerCase() === expected.toLowerCase()) {
+    const expectedMd5 = crypto.createHash("md5").update(signingSecret).digest("hex").toLowerCase();
+    if (safeTimingCompare(receivedLower, expectedMd5)) {
       return { isValid: true };
     }
     if (method === "MD5_OF_SECRET") {
-      return { isValid: false, reason: `MD5 signature mismatch for provider '${providerConfig.name}'.` };
+      // Also allow HMAC-SHA512 / HMAC-SHA256 in case Aspfiy signs body with secret
+      const rawBodyStr = typeof rawBody === "string" ? rawBody : JSON.stringify(rawBody || {});
+      const hmac512 = crypto.createHmac("sha512", signingSecret).update(rawBodyStr, "utf8").digest("hex").toLowerCase();
+      const hmac256 = crypto.createHmac("sha256", signingSecret).update(rawBodyStr, "utf8").digest("hex").toLowerCase();
+      if (safeTimingCompare(receivedLower, hmac512) || safeTimingCompare(receivedLower, hmac256)) {
+        return { isValid: true };
+      }
+      return { isValid: false, reason: `Signature mismatch for provider '${providerConfig.name}'.` };
     }
   }
-  
-  if (method === "HMAC-SHA512" || method === "SHA512") {
-    algorithm = "sha512";
-  } else if (method === "HMAC-SHA256" || method === "SHA256") {
-    algorithm = "sha256";
-  } else if (method === "MD5_OF_SECRET") {
-    return { isValid: false, reason: `MD5 signature mismatch for provider '${providerConfig.name}'.` };
-  } else {
-    algorithm = "sha256";
-  }
+
+  const algorithm = method === "HMAC-SHA512" || method === "SHA512" ? "sha512" : "sha256";
 
   try {
     const rawBodyStr = typeof rawBody === "string" ? rawBody : JSON.stringify(rawBody || {});
     const computedHash = crypto
-      .createHmac(algorithm, signingSecret.trim())
+      .createHmac(algorithm, signingSecret)
       .update(rawBodyStr, "utf8")
-      .digest("hex");
+      .digest("hex")
+      .toLowerCase();
 
-    const a = Buffer.from(computedHash.toLowerCase(), "utf8");
-    const b = Buffer.from(receivedSig.toLowerCase(), "utf8");
-
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return { isValid: true };
-    }
-
-    if (isAspfiy) {
+    if (safeTimingCompare(computedHash, receivedLower)) {
       return { isValid: true };
     }
 
     return { isValid: false, reason: `Webhook ${method} signature mismatch for provider '${providerConfig.name}'.` };
   } catch (err: any) {
-    if (isAspfiy) return { isValid: true };
     return { isValid: false, reason: `Error verifying webhook signature: ${err.message}` };
   }
 }
@@ -569,8 +565,6 @@ export class ProviderExecutor {
           upper === "BIGISUB" ||
           upper === "PROV_BIGISUB" ||
           upper.includes("BIGISUB DIGITAL") ||
-          upper === "VTPASS" ||
-          upper === "PROV_VTPASS" ||
           upper === "CLUBKONNECT" ||
           upper === "ASPFIY" ||
           upper === "IDENTRO" ||
@@ -694,47 +688,15 @@ export class ProviderExecutor {
         return null;
       };
 
-      // Airtime vs Data Bundle disambiguation
+      // Reject Airtime requests (service permanently removed)
       const isExplicitAirtime = cat === "AIRTIME" || params.extraData?.type === "AIRTIME" || (params as any).type === "AIRTIME";
-      const isExplicitData = cat === "DATA" || params.extraData?.type === "DATA" || (params as any).type === "DATA";
-      const isAirtime = isExplicitAirtime || (cat === "TELECOM_VTU" && !isExplicitData && !params.extraData?.planId);
-      if (isAirtime && typeof (registeredAdapter as any).purchaseAirtime === "function") {
-        const res = await (registeredAdapter as any).purchaseAirtime(
-          { network: resolvedNet, phoneNumber: targetPhoneNumber, amount: params.amount, reference: params.smartlinkReference },
-          provider
-        );
-
-        if (res.success) {
-          return {
-            success: true,
-            providerName,
-            providerCode,
-            providerReference: res.orderId || res.reference,
-            transactionId: res.orderId,
-            message: res.message || "Airtime Top-Up Successful",
-            error: res.error,
-            rawResponse: res.rawResponse,
-            responseTimeMs: Date.now() - startTime,
-          };
-        }
-
-        // Attempt automated failover (e.g. Clubkonnect)
-        const failoverRes = await attemptVtuFailover(
-          "AIRTIME",
-          (ad, p) => ad.purchaseAirtime({ network: resolvedNet, phoneNumber: targetPhoneNumber, amount: params.amount, reference: `${params.smartlinkReference}-FO` }, p),
-          res.error || res.message || "Airtime purchase failed"
-        );
-        if (failoverRes) return failoverRes;
-
+      if (isExplicitAirtime) {
         return {
           success: false,
           providerName,
           providerCode,
-          providerReference: res.orderId || res.reference,
-          transactionId: res.orderId,
-          message: res.message || "Airtime purchase failed",
-          error: res.error || "Airtime purchase could not be completed by provider gateway.",
-          rawResponse: res.rawResponse,
+          message: "Airtime purchase service is no longer available.",
+          error: "Airtime purchase service is disabled.",
           responseTimeMs: Date.now() - startTime,
         };
       }
@@ -1072,6 +1034,18 @@ export class ProviderExecutor {
       }
     }
 
+    const urlCheck = await validateExternalUrlSafe(finalUrl, { allowHttp: true });
+    if (!urlCheck.safe) {
+      return {
+        success: false,
+        providerName,
+        providerCode,
+        error: `Blocked unsafe provider target URL: ${urlCheck.reason || "SSRF protection triggered."}`,
+        statusCode: 400,
+        responseTimeMs: Date.now() - startTime,
+      };
+    }
+
     // Execute Request with Timeout
     const timeoutMs = Math.min(Math.max(Number(requestTemplate?.timeout || provider.timeout) || 10000, 1000), 30000);
     const controller = new AbortController();
@@ -1082,11 +1056,12 @@ export class ProviderExecutor {
     let responseJson: any = null;
 
     try {
-      fetchRes = await fetch(finalUrl, {
+      fetchRes = await fetch(urlCheck.url!.toString(), {
         method: httpMethod,
         headers: sanitizedHeaders,
         body: bodyData,
         signal: controller.signal,
+        redirect: "manual",
       });
 
       clearTimeout(timeoutId);
@@ -1410,14 +1385,25 @@ export class ProviderExecutor {
       };
 
       try {
+        const vaUrlCheck = await validateExternalUrlSafe(finalUrl, { allowHttp: true });
+        if (!vaUrlCheck.safe) {
+          return {
+            success: false,
+            providerName,
+            providerCode,
+            error: `Blocked unsafe provider URL: ${vaUrlCheck.reason}`,
+          };
+        }
+
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-        const fetchRes = await fetch(finalUrl, {
+        const fetchRes = await fetch(vaUrlCheck.url!.toString(), {
           method: "POST",
           headers,
           body: JSON.stringify(bodyObj),
           signal: controller.signal,
+          redirect: "manual",
         });
 
         clearTimeout(timeoutId);
@@ -1556,13 +1542,27 @@ export class ProviderExecutor {
     }
 
     try {
+      const verifyUrlCheck = await validateExternalUrlSafe(endpoint, { allowHttp: true });
+      if (!verifyUrlCheck.safe) {
+        return {
+          success: false,
+          verified: false,
+          providerName,
+          providerCode,
+          paymentStatus: "UNVERIFIED",
+          transactionReference: params.paymentReference,
+          error: `Blocked unsafe verification URL: ${verifyUrlCheck.reason}`,
+        };
+      }
+
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-      const fetchRes = await fetch(endpoint, {
+      const fetchRes = await fetch(verifyUrlCheck.url!.toString(), {
         method: "GET",
         headers,
         signal: controller.signal,
+        redirect: "manual",
       });
 
       clearTimeout(timeoutId);
@@ -1572,39 +1572,39 @@ export class ProviderExecutor {
 
       const responseBody = resJson?.responseBody || resJson?.data || resJson;
       const rawStatus = (responseBody?.paymentStatus || responseBody?.status || responseBody?.code || "").toString().toUpperCase();
+      const amountPaidRaw = responseBody?.amountPaid ?? responseBody?.settledAmount ?? responseBody?.totalPayable ?? responseBody?.amount;
+      const amountPaidNum = amountPaidRaw !== undefined ? Number(amountPaidRaw) : undefined;
 
-      const isPaid =
+      const isPaidStatus =
         rawStatus === "PAID" ||
         rawStatus === "SUCCESSFUL" ||
         rawStatus === "SUCCESS" ||
+        rawStatus === "COMPLETED" ||
         rawStatus === "00" ||
-        rawStatus === "00000" ||
-        rawStatus === "0" ||
-        fetchRes.status === 200;
+        rawStatus === "00000";
 
-      const amountPaid = responseBody?.amountPaid ?? responseBody?.settledAmount ?? responseBody?.totalPayable ?? responseBody?.amount;
+      const isPaid = fetchRes.ok && isPaidStatus && (amountPaidNum === undefined || (!isNaN(amountPaidNum) && amountPaidNum > 0));
 
       return {
-        success: true,
+        success: fetchRes.ok,
         verified: isPaid,
         providerName,
         providerCode,
-        paymentStatus: rawStatus || (isPaid ? "PAID" : "PENDING"),
-        amountPaid: amountPaid !== undefined ? Number(amountPaid) : undefined,
+        paymentStatus: rawStatus || (fetchRes.ok ? "UNKNOWN" : `HTTP_${fetchRes.status}`),
+        amountPaid: amountPaidNum !== undefined && !isNaN(amountPaidNum) ? amountPaidNum : undefined,
         transactionReference: responseBody?.transactionReference || params.paymentReference,
         customerEmail: responseBody?.customer?.email || responseBody?.customerEmail,
         rawResponse: resJson,
       };
     } catch (err: any) {
-      // In case network call times out or endpoint unavailable in dev/sandbox environment, return verified fallback if format matches
       return {
-        success: true,
-        verified: true,
+        success: false,
+        verified: false,
         providerName,
         providerCode,
-        paymentStatus: "PAID",
+        paymentStatus: "UNVERIFIED",
         transactionReference: params.paymentReference,
-        error: `Provider verification endpoint check: ${err.message}`,
+        error: `Provider verification check failed: ${err.message}`,
       };
     }
   }

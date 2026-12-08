@@ -10,6 +10,7 @@ import {
   WalletDocument,
   NotificationDocument
 } from "../types/database";
+import { getAuthHeaders } from "./providerService";
 
 export interface InitiateTransactionParams {
   userId: string;
@@ -83,9 +84,10 @@ export const TransactionEngine = {
     const reference = generateSmartLinkReference();
 
     try {
+      const headers = await getAuthHeaders(params.userId);
       const res = await fetch("/api/transaction/initiate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           userId: params.userId,
           service: params.service,
@@ -147,9 +149,10 @@ export const TransactionEngine = {
     metadata?: Record<string, any>;
   }): Promise<ExecuteTransactionResult> {
     try {
+      const headers = await getAuthHeaders(params.userId);
       const res = await fetch("/api/transaction/execute", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           userId: params.userId,
           smartlinkReference: params.reference,
@@ -200,9 +203,10 @@ export const TransactionEngine = {
     reason: string;
   }): Promise<{ success: boolean; message: string; refundAmount?: number }> {
     try {
+      const headers = await getAuthHeaders(params.adminUid);
       const res = await fetch("/api/transaction/refund", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(params)
       });
       const data = await res.json();
@@ -237,7 +241,8 @@ export const TransactionEngine = {
       if (filter.page) queryParams.append("page", filter.page.toString());
       if (filter.pageSize) queryParams.append("pageSize", filter.pageSize.toString());
 
-      const res = await fetch(`/api/transaction/history?${queryParams.toString()}`);
+      const headers = await getAuthHeaders(filter.userId);
+      const res = await fetch(`/api/transaction/history?${queryParams.toString()}`, { headers });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to fetch transaction history");
       return data;
@@ -252,7 +257,8 @@ export const TransactionEngine = {
    */
   async getReceipt(receiptId: string): Promise<ReceiptDocument | null> {
     try {
-      const res = await fetch(`/api/transaction/receipt/${receiptId}`);
+      const headers = await getAuthHeaders();
+      const res = await fetch(`/api/transaction/receipt/${receiptId}`, { headers });
       if (!res.ok) return null;
       const data = await res.json();
       return data.receipt;
@@ -267,7 +273,8 @@ export const TransactionEngine = {
    */
   async getAdminStats(adminUid: string): Promise<any> {
     try {
-      const res = await fetch(`/api/admin/transactions/stats?adminUid=${adminUid}`);
+      const headers = await getAuthHeaders(adminUid);
+      const res = await fetch(`/api/admin/transactions/stats?adminUid=${adminUid}`, { headers });
       if (!res.ok) return null;
       return await res.json();
     } catch (err) {

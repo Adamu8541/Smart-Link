@@ -7,6 +7,8 @@ import { verifyUserOrAdminSession, requireAdmin } from "../middleware/auth";
 import { ServerWalletEngine } from "../../src/services/serverWalletEngine";
 import { DEFAULT_MANUAL_ADMIN_EMAIL } from "../../src/data/manualServicesConfig";
 import { getResolvedSmtpConfig, sendPlatformEmail } from "../services/email.service";
+import { escapeHtml } from "../services/securityUtils";
+import { DEFAULT_SERVICES_CATALOG } from "../services/sharedHelpers";
 
 const router = express.Router();
 const app = router;
@@ -136,17 +138,38 @@ app.post("/api/manual-services/submit", async (req, res) => {
     effectiveUserId = `anon_${Date.now()}`;
   }
 
-  // 2. Check wallet balance and debit required filing fee
-  let resolvedFee = Number(fee) || 0;
-  if (resolvedFee <= 0) {
-    if (serviceId === "cac_biz_name" || serviceId === "id_cac_registration") {
-      resolvedFee = 28000;
-    } else if (serviceId === "cac_ltd_co") {
-      resolvedFee = 35000;
-    }
+  // 2. Compute authoritative filing fee from server catalog / pricing table
+  const rawClientFee = Number(fee ?? 0);
+  if (!Number.isFinite(rawClientFee) || rawClientFee < 0) {
+    return res.status(400).json({ error: "Invalid service fee value." });
   }
 
-  const numericFee = resolvedFee;
+  const catalogList = Array.isArray(db.servicesCatalog) && db.servicesCatalog.length > 0
+    ? db.servicesCatalog
+    : DEFAULT_SERVICES_CATALOG;
+  const matchedCatalog = catalogList.find(
+    (s: any) =>
+      String(s.id || "").toLowerCase() === String(serviceId).toLowerCase() ||
+      String(s.code || "").toLowerCase() === String(serviceId).toLowerCase() ||
+      String(s.name || "").toLowerCase() === String(serviceName).toLowerCase()
+  );
+
+  const minimumManualFeeMap: Record<string, number> = {
+    cac_biz_name: 28000,
+    id_cac_registration: 28000,
+    cac_ltd_co: 35000,
+  };
+  const catalogPrice = Number(matchedCatalog?.sellingPrice ?? matchedCatalog?.price ?? 0);
+  const authoritativeMinFee = Math.max(
+    catalogPrice > 0 ? catalogPrice : 0,
+    minimumManualFeeMap[String(serviceId)] || 0
+  );
+
+  if (authoritativeMinFee > 0 && rawClientFee > 0 && rawClientFee < authoritativeMinFee) {
+    return res.status(400).json({ error: `Fee cannot be lower than the configured service fee (₦${authoritativeMinFee.toLocaleString()}).` });
+  }
+
+  const numericFee = authoritativeMinFee > 0 ? authoritativeMinFee : rawClientFee;
   const reference = `SML-MANUAL-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
   let debitResult: any = null;
@@ -170,26 +193,39 @@ app.post("/api/manual-services/submit", async (req, res) => {
   // 3. Process and save uploaded files to local disk storage (NO cloud storage)
   const savedAttachments: { filename: string; path: string; contentType: string; size: number }[] = [];
   const filesSummary: { [key: string]: string } = {};
+  const MAX_ATTACHMENTS = 10;
+  const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+  const resolvedAttachmentsDir = path.resolve(MANUAL_ATTACHMENTS_DIR);
 
   if (filesData && typeof filesData === "object") {
-    for (const [fieldKey, fileObj] of Object.entries<any>(filesData)) {
-      if (fileObj && fileObj.base64) {
+    const entries = Object.entries<any>(filesData).slice(0, MAX_ATTACHMENTS);
+    for (const [fieldKey, fileObj] of entries) {
+      if (fileObj && typeof fileObj.base64 === "string" && fileObj.base64) {
         try {
           const rawBase64 = fileObj.base64.replace(/^data:([a-zA-Z0-9\/\-+.]+);base64,/, "");
           const buffer = Buffer.from(rawBase64, "base64");
-          const safeName = `${Date.now()}_${fieldKey}_${(fileObj.fileName || "attachment.dat").replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-          const filePath = path.join(MANUAL_ATTACHMENTS_DIR, safeName);
+          if (buffer.length > MAX_ATTACHMENT_BYTES) {
+            return res.status(400).json({ error: `Attachment '${fieldKey}' exceeds the 10MB file size limit.` });
+          }
+
+          const safeFieldKey = String(fieldKey).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+          const safeFileBase = String(fileObj.fileName || "attachment.dat").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+          const safeName = `${Date.now()}_${safeFieldKey}_${safeFileBase}`;
+          const filePath = path.resolve(resolvedAttachmentsDir, safeName);
+          if (!filePath.startsWith(resolvedAttachmentsDir + path.sep)) {
+            return res.status(400).json({ error: "Invalid attachment path." });
+          }
 
           fs.writeFileSync(filePath, buffer);
 
           savedAttachments.push({
-            filename: fileObj.fileName || `${fieldKey}.png`,
+            filename: safeFileBase || `${safeFieldKey}.png`,
             path: filePath,
-            contentType: fileObj.mimeType || "application/octet-stream",
+            contentType: String(fileObj.mimeType || "application/octet-stream").replace(/[\r\n]/g, ""),
             size: buffer.length,
           });
 
-          filesSummary[fieldKey] = `Attached (${fileObj.fileName || "File"} - ${(buffer.length / 1024).toFixed(1)} KB)`;
+          filesSummary[fieldKey] = `Attached (${safeFileBase || "File"} - ${(buffer.length / 1024).toFixed(1)} KB)`;
         } catch (fileErr) {
           console.error(`Error saving attachment ${fieldKey}:`, fileErr);
         }
@@ -204,14 +240,16 @@ app.post("/api/manual-services/submit", async (req, res) => {
   // 5. Construct Beautiful HTML Email
   const timestamp = new Date().toLocaleString("en-NG", { timeZone: "Africa/Lagos", dateStyle: "full", timeStyle: "medium" });
 
-  // Format form entries into table rows
+  // Format form entries into table rows safely escaped
   const formRowsHtml = Object.entries(formData)
     .map(([key, val]) => {
-      const readableKey = key
-        .replace(/([A-Z])/g, " $1")
-        .replace(/^./, (str) => str.toUpperCase())
-        .trim();
-      const valueStr = String(val ?? "").replace(/\n/g, "<br/>");
+      const readableKey = escapeHtml(
+        key
+          .replace(/([A-Z])/g, " $1")
+          .replace(/^./, (str) => str.toUpperCase())
+          .trim()
+      );
+      const valueStr = escapeHtml(String(val ?? "")).replace(/\n/g, "<br/>");
       return `
         <tr style="border-bottom: 1px solid #E5E7EB;">
           <td style="padding: 10px 14px; font-weight: 600; color: #374151; background-color: #F9FAFB; width: 35%;">${readableKey}</td>
@@ -227,19 +265,26 @@ app.post("/api/manual-services/submit", async (req, res) => {
           (att) => `
           <tr style="border-bottom: 1px solid #E5E7EB;">
             <td style="padding: 8px 14px; font-weight: 600; color: #0F2D5C; background-color: #EFF6FF;">Attached File</td>
-            <td style="padding: 8px 14px; color: #111827;">📎 <strong>${att.filename}</strong> (${(att.size / 1024).toFixed(1)} KB) — <em>See Email Attachments</em></td>
+            <td style="padding: 8px 14px; color: #111827;">📎 <strong>${escapeHtml(att.filename)}</strong> (${(att.size / 1024).toFixed(1)} KB) — <em>See Email Attachments</em></td>
           </tr>
         `
         )
         .join("")
     : "";
 
+  const safeServiceName = escapeHtml(serviceName);
+  const safeReference = escapeHtml(reference);
+  const safeUserFullName = escapeHtml(userFullName);
+  const safeUserEmail = escapeHtml(userEmail);
+  const safeEffectiveUserId = escapeHtml(effectiveUserId);
+  const safeTargetEmail = escapeHtml(targetEmail);
+
   const emailHtml = `
     <!DOCTYPE html>
     <html>
     <head>
       <meta charset="utf-8">
-      <title>New Service Filing - ${serviceName}</title>
+      <title>New Service Filing - ${safeServiceName}</title>
     </head>
     <body style="font-family: Arial, sans-serif; background-color: #F3F4F6; margin: 0; padding: 24px; color: #111827;">
       <div style="max-width: 680px; margin: 0 auto; background-color: #FFFFFF; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.08); border: 1px solid #E5E7EB;">
@@ -253,10 +298,10 @@ app.post("/api/manual-services/submit", async (req, res) => {
         <!-- Banner Alert -->
         <div style="background-color: #EFF6FF; border-left: 4px solid #2563EB; padding: 14px 20px;">
           <p style="margin: 0; font-size: 14px; color: #1E40AF; font-weight: bold;">
-            🚀 New Order: ${serviceName}
+            🚀 New Order: ${safeServiceName}
           </p>
           <p style="margin: 4px 0 0 0; font-size: 12px; color: #4B5563;">
-            Reference ID: <strong style="font-family: monospace;">${reference}</strong> | Submitted: ${timestamp}
+            Reference ID: <strong style="font-family: monospace;">${safeReference}</strong> | Submitted: ${escapeHtml(timestamp)}
           </p>
         </div>
 
@@ -266,9 +311,9 @@ app.post("/api/manual-services/submit", async (req, res) => {
           <!-- User Summary Card -->
           <div style="background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 16px; margin-bottom: 24px;">
             <h3 style="margin: 0 0 10px 0; font-size: 14px; text-transform: uppercase; color: #64748B; letter-spacing: 0.5px;">Customer Overview</h3>
-            <p style="margin: 0 0 4px 0; font-size: 14px;"><strong>Full Name:</strong> ${userFullName}</p>
-            <p style="margin: 0 0 4px 0; font-size: 14px;"><strong>Account Email:</strong> ${userEmail}</p>
-            <p style="margin: 0 0 4px 0; font-size: 14px;"><strong>User ID:</strong> <code style="background: #E2E8F0; padding: 2px 6px; border-radius: 4px;">${effectiveUserId}</code></p>
+            <p style="margin: 0 0 4px 0; font-size: 14px;"><strong>Full Name:</strong> ${safeUserFullName}</p>
+            <p style="margin: 0 0 4px 0; font-size: 14px;"><strong>Account Email:</strong> ${safeUserEmail}</p>
+            <p style="margin: 0 0 4px 0; font-size: 14px;"><strong>User ID:</strong> <code style="background: #E2E8F0; padding: 2px 6px; border-radius: 4px;">${safeEffectiveUserId}</code></p>
             <p style="margin: 0; font-size: 14px;"><strong>Fee Paid:</strong> ₦${numericFee.toLocaleString()} (Debited from User Wallet)</p>
           </div>
 
@@ -296,7 +341,7 @@ app.post("/api/manual-services/submit", async (req, res) => {
         <!-- Footer -->
         <div style="background-color: #F9FAFB; padding: 16px 24px; border-top: 1px solid #E5E7EB; text-align: center; font-size: 12px; color: #6B7280;">
           <p style="margin: 0;">SmartLink Digital Services • Automated Manual Services Dispatcher</p>
-          <p style="margin: 4px 0 0 0;">Delivered directly to: ${targetEmail}</p>
+          <p style="margin: 4px 0 0 0;">Delivered directly to: ${safeTargetEmail}</p>
         </div>
 
       </div>
@@ -319,12 +364,16 @@ app.post("/api/manual-services/submit", async (req, res) => {
         contentType: att.contentType,
       }));
 
+      const stripHeaderCrlf = (val: unknown) => String(val || "").replace(/[\r\n]+/g, " ").trim();
       const senderEmail = db.system_settings?.email?.smtpUser || process.env.SMTP_USER || "notifications@smartlink.ng";
+      const replyToCandidate = stripHeaderCrlf(formData.applicantEmail || formData.proprietorEmail || formData.contactEmail || userEmail);
+      const safeReplyTo = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(replyToCandidate) ? replyToCandidate : userEmail;
+      const subjectLabel = stripHeaderCrlf(formData.proposedName1 || formData.companyName1 || formData.fullName || userFullName);
       const mailOptions = {
         from: `"SmartLink Services" <${senderEmail}>`,
         to: targetEmail,
-        replyTo: formData.applicantEmail || formData.proprietorEmail || formData.contactEmail || userEmail,
-        subject: `[NEW FILING] ${serviceName} - ${formData.proposedName1 || formData.companyName1 || formData.fullName || userFullName} (${reference})`,
+        replyTo: safeReplyTo,
+        subject: `[NEW FILING] ${stripHeaderCrlf(serviceName)} - ${subjectLabel} (${reference})`,
         html: emailHtml,
         attachments: mailAttachments,
       };

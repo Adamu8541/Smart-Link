@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import {
   Shield,
   Key,
@@ -163,6 +164,22 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
     setLocalPinRequired(currentUser.pinRequiredForTransactions !== false && Boolean(currentUser.hasTransactionPin));
   }, [currentUser.pinRequiredForTransactions, currentUser.hasTransactionPin]);
 
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
+
+  useEffect(() => {
+    if (toggleResendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setToggleResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [toggleResendCooldown]);
+
   const resetFormStates = () => {
     setOtpStep(false);
     setOtpCode("");
@@ -184,34 +201,28 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
     const targetState = !currentRequirement;
     const targetUid = currentUser?.uid || (currentUser as any)?.id || "";
     setIsTogglingOtpRequest(true);
+    setStatusMessage(null);
+    setToggleError(null);
 
     try {
-      const res = await SupabaseAuthService.verifySensitiveActionOtp(
-        {
-          purpose: "TOGGLE_PIN_REQUIREMENT",
-          otp: "BYPASS",
-          payload: {
-            pinRequiredForTransactions: targetState,
-          },
-        },
+      const res = await SupabaseAuthService.requestSensitiveActionOtp(
+        "TOGGLE_PIN_REQUIREMENT",
+        String(targetState),
         targetUid
       );
 
-      soundFx.playSuccessSound();
-      setLocalPinRequired(targetState);
-      setStatusMessage({
-        type: "success",
-        text: res.message || `Transaction PIN requirement has been successfully turned ${targetState ? "ON" : "OFF"}!`,
-      });
-
-      if (onRefreshUser) {
-        onRefreshUser(targetUid);
-      }
+      setToggleTargetValue(targetState);
+      setToggleMaskedEmail(res.emailMasked || currentUser.email || "");
+      setToggleResendCooldown(res.resendCooldownSeconds || 60);
+      setToggleOtp("");
+      setToggleNewPin("");
+      setShowToggleModal(true);
+      soundFx.playTapSound();
     } catch (err: any) {
       soundFx.playErrorSound();
       setStatusMessage({
         type: "error",
-        text: err.message || "Failed to update PIN requirement setting.",
+        text: err.message || "Failed to initiate PIN requirement verification.",
       });
     } finally {
       setIsTogglingOtpRequest(false);
@@ -306,14 +317,15 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
         return "CHANGE_PHONE";
       case "PIN":
         return "CHANGE_PIN";
+      default:
+        return "CHANGE_PASSWORD";
     }
   };
 
-  // Direct Update - OTP requirement removed project-wide
+  // Step 1: Validate inputs and dispatch 6-digit Email OTP
   const handleRequestOtp = async () => {
     setStatusMessage(null);
 
-    // Validation before updating
     if (activeTab === "PASSWORD") {
       if (!newPassword || newPassword.length < 6) {
         setStatusMessage({ type: "error", text: "New password must be at least 6 characters long." });
@@ -360,7 +372,47 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
 
     setIsRequestingOtp(true);
     const purpose = getPurposeForTab(activeTab);
-    const payload: any = {};
+    let targetVal: string | undefined;
+    if (activeTab === "EMAIL") targetVal = newEmail.trim().toLowerCase();
+    if (activeTab === "PHONE") targetVal = newPhone.trim();
+    if (activeTab === "PIN") targetVal = newPin.trim();
+    const targetUid = currentUser?.uid || (currentUser as any)?.id || "";
+
+    try {
+      const res = await SupabaseAuthService.requestSensitiveActionOtp(purpose, targetVal, targetUid);
+      setMaskedEmail(res.emailMasked || currentUser.email || "");
+      setResendCooldown(res.resendCooldownSeconds || 60);
+      setOtpCode("");
+      setOtpStep(true);
+      soundFx.playTapSound();
+      setStatusMessage({
+        type: "info",
+        text: res.message || "A 6-digit verification code has been dispatched to your registered email.",
+      });
+    } catch (err: any) {
+      soundFx.playErrorSound();
+      setStatusMessage({
+        type: "error",
+        text: err.message || "Failed to send verification code. Please try again.",
+      });
+    } finally {
+      setIsRequestingOtp(false);
+    }
+  };
+
+  // Step 2: Verify 6-digit OTP and apply security update
+  const handleVerifyAndApply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatusMessage(null);
+
+    if (!otpCode || !/^\d{6}$/.test(otpCode.trim())) {
+      setStatusMessage({ type: "error", text: "Please enter the complete 6-digit verification code." });
+      return;
+    }
+
+    setIsVerifying(true);
+    const purpose = getPurposeForTab(activeTab);
+    const payload: Record<string, any> = {};
     if (activeTab === "PASSWORD") payload.newPassword = newPassword;
     if (activeTab === "EMAIL") payload.newEmail = newEmail.trim().toLowerCase();
     if (activeTab === "PHONE") payload.newPhoneNumber = newPhone.trim();
@@ -368,11 +420,14 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
     const targetUid = currentUser?.uid || (currentUser as any)?.id || "";
 
     try {
-      const res = await SupabaseAuthService.verifySensitiveActionOtp({
-        purpose,
-        otp: "BYPASS",
-        payload,
-      }, targetUid);
+      const res = await SupabaseAuthService.verifySensitiveActionOtp(
+        {
+          purpose,
+          otp: otpCode.trim(),
+          payload,
+        },
+        targetUid
+      );
 
       soundFx.playSuccessSound();
       setStatusMessage({
@@ -380,7 +435,6 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
         text: res.message || "Account security changes successfully updated!",
       });
 
-      // Reset form and refresh user profile
       setTimeout(() => {
         resetFormStates();
         if (onRefreshUser) {
@@ -391,17 +445,11 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
       soundFx.playErrorSound();
       setStatusMessage({
         type: "error",
-        text: err.message || "Update failed. Please try again.",
+        text: err.message || "Verification failed. Please check the code and try again.",
       });
     } finally {
-      setIsRequestingOtp(false);
+      setIsVerifying(false);
     }
-  };
-
-  // Step 2: Fallback direct applier if form submitted
-  const handleVerifyAndApply = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await handleRequestOtp();
   };
 
   return (
@@ -647,12 +695,12 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
                     {isRequestingOtp ? (
                       <>
                         <RefreshCw className="h-4 w-4 animate-spin" />
-                        Updating Password...
+                        Sending Code...
                       </>
                     ) : (
                       <>
                         <KeyRound className="h-4 w-4" />
-                        Update Password
+                        Send Verification Code
                       </>
                     )}
                   </button>
@@ -768,12 +816,12 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
                     {isRequestingOtp ? (
                       <>
                         <RefreshCw className="h-4 w-4 animate-spin" />
-                        Updating Email...
+                        Sending Verification Code...
                       </>
                     ) : (
                       <>
                         <CheckCircle2 className="h-4 w-4" />
-                        Update Email Address
+                        Send Verification Code
                       </>
                     )}
                   </button>
@@ -890,12 +938,12 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
                     {isRequestingOtp ? (
                       <>
                         <RefreshCw className="h-4 w-4 animate-spin" />
-                        Updating Phone Number...
+                        Sending Verification Code...
                       </>
                     ) : (
                       <>
                         <CheckCircle2 className="h-4 w-4" />
-                        Update Phone Number
+                        Send Verification Code
                       </>
                     )}
                   </button>
@@ -1046,9 +1094,10 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
               </div>
 
               {/* REAUTHENTICATION MODAL FOR TOGGLE PIN */}
-              {showToggleModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#111827]/70 backdrop-blur-xs animate-fadeIn">
-                  <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#374151] rounded-2xl p-6 sm:p-7 max-w-md w-full space-y-5 shadow-2xl relative">
+              {showToggleModal &&
+                createPortal(
+                  <div className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center p-4 bg-[#111827]/70 backdrop-blur-xs overflow-y-auto">
+                    <div className="bg-white dark:bg-[#111827] border border-[#E5E7EB] dark:border-[#374151] rounded-2xl p-6 sm:p-7 max-w-md w-full space-y-5 shadow-2xl relative my-auto">
                     <button
                       type="button"
                       onClick={() => setShowToggleModal(false)}
@@ -1157,7 +1206,8 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
                       </div>
                     </form>
                   </div>
-                </div>
+                </div>,
+                document.body
               )}
 
               {/* SECTION 2: CONFIGURE / CHANGE 4-DIGIT PIN */}
@@ -1219,12 +1269,12 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps>= ({
                       {isRequestingOtp ? (
                         <>
                           <RefreshCw className="h-4 w-4 animate-spin" />
-                          Saving PIN...
+                          Sending Code...
                         </>
                       ) : (
                         <>
                           <Lock className="h-4 w-4" />
-                          Save 4-Digit PIN
+                          Send Verification Code
                         </>
                       )}
                     </button>
