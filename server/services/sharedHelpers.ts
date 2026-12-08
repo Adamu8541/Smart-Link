@@ -132,7 +132,7 @@ export function seedDefaultTransactionsIfEmpty(db: any) {
 }
 
 export function recordAdminUserAction(
-  db: any,
+  _db: any,
   params: {
     adminUid: string;
     adminEmail: string;
@@ -144,9 +144,10 @@ export function recordAdminUserAction(
     newValues?: any;
   }
 ) {
-  if (!db.admin_user_actions) db.admin_user_actions = [];
+  const id = `ACT_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const timestamp = new Date().toISOString();
   const record = {
-    id: `ACT_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    id,
     adminUid: params.adminUid,
     adminEmail: params.adminEmail,
     targetUserId: params.targetUserId,
@@ -155,21 +156,9 @@ export function recordAdminUserAction(
     ipAddress: params.ipAddress || "127.0.0.1",
     oldValues: params.oldValues || null,
     newValues: params.newValues || null,
-    timestamp: new Date().toISOString(),
+    timestamp,
   };
-  db.admin_user_actions.unshift(record);
 
-  if (!db.activityLogs) db.activityLogs = [];
-  db.activityLogs.unshift({
-    id: record.id,
-    userId: params.adminUid,
-    targetUserId: params.targetUserId,
-    activityType: `ADMIN_${params.action}`,
-    description: params.details,
-    timestamp: record.timestamp,
-  });
-
-  // Record to Turso audit_logs table
   try {
     AuditLogRepository.recordLog({
       id: record.id,
@@ -212,16 +201,44 @@ export function isInvalidPhoneAccount(accNum?: string, _phone?: string): boolean
   return !isValidVirtualAccount(accNum);
 }
 
+async function resolveTursoProviderRows(): Promise<any[]> {
+  try {
+    const { ProviderRepository, SettingsRepository } = await import("../turso/repositories");
+    const rows = await ProviderRepository.listAll().catch(() => []);
+    const list: any[] = (rows || []).map((r: any) => {
+      let cfg: any = {};
+      try {
+        cfg = typeof r.config === "string" ? JSON.parse(r.config) : (r.config || {});
+      } catch {}
+      return {
+        ...cfg,
+        id: r.provider_id || r.id,
+        name: r.name,
+        baseUrl: r.base_url || cfg.baseUrl,
+        isActive: r.is_active !== 0,
+      };
+    });
+    for (const key of ["api_providers", "apiProviders"]) {
+      const s = await SettingsRepository.get(key).catch(() => null);
+      if (s?.value) {
+        const arr = typeof s.value === "string" ? JSON.parse(s.value) : s.value;
+        if (Array.isArray(arr)) {
+          list.push(...arr);
+        }
+      }
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
 export async function getOrCreateUserVirtualAccount(
   userId: string,
   userFallback?: any,
   amount?: number,
   options?: { forceRegenerate?: boolean }
 ): Promise<VirtualAccountResult> {
-  const db = readDB();
-  if (!db.virtualAccounts) db.virtualAccounts = [];
-  if (!db.walletAccounts) db.walletAccounts = [];
-
   const forceRegenerate = Boolean(options?.forceRegenerate);
   const targetPhone = userFallback?.phone || userFallback?.phoneNumber || "";
 
@@ -256,21 +273,6 @@ export async function getOrCreateUserVirtualAccount(
             createdAt: tursoVa.created_at || new Date().toISOString(),
           };
 
-          // Synchronize in-memory cache and db.json
-          if (!Array.isArray(db.virtualAccounts)) db.virtualAccounts = [];
-          if (!Array.isArray(db.walletAccounts)) db.walletAccounts = [];
-          const cleanAccNum = accNum.replace(/\D/g, "");
-          const vaIdx = db.virtualAccounts.findIndex(
-            (va: any) => String(va.accountNumber || va.account_number || "").replace(/\D/g, "") === cleanAccNum
-          );
-          if (vaIdx === -1) {
-            db.virtualAccounts.push(existingAccount);
-            db.walletAccounts.push(existingAccount);
-            writeDB(db);
-          } else {
-            db.virtualAccounts[vaIdx] = { ...db.virtualAccounts[vaIdx], ...existingAccount };
-          }
-
           return {
             success: true,
             account: existingAccount,
@@ -288,31 +290,7 @@ export async function getOrCreateUserVirtualAccount(
     }
   }
 
-  // 2. Check in-memory / JSON database (unless forceRegenerate is true)
-  if (!forceRegenerate) {
-    let existingAccount =
-      (db.virtualAccounts || []).find(
-        (acc: any) => acc && acc.userId === userId && !isInvalidPhoneAccount(acc.accountNumber || acc.account_number, targetPhone)
-      ) ||
-      (db.walletAccounts || []).find(
-        (acc: any) => acc && acc.userId === userId && !isInvalidPhoneAccount(acc.accountNumber || acc.account_number, targetPhone)
-      );
-
-    if (existingAccount) {
-      return {
-        success: true,
-        account: existingAccount,
-        virtualAccount: existingAccount,
-        provider: {
-          name: existingAccount.providerName || existingAccount.bankName,
-          id: existingAccount.providerId || existingAccount.provider,
-        },
-        isExisting: true,
-      };
-    }
-  }
-
-  // 3. Check Storage wallets collection (unless forceRegenerate is true)
+  // 2. Check Turso wallets table (unless forceRegenerate is true)
   if (!forceRegenerate) {
     try {
       const userWallet: any = await walletsStore.getWalletByUserId(userId);
@@ -352,22 +330,19 @@ export async function getOrCreateUserVirtualAccount(
         }
       }
     } catch (err: any) {
-      console.warn(`[VirtualAccount] Storage wallet lookup note: ${err?.message}`);
+      console.warn(`[VirtualAccount] Turso wallet lookup note: ${err?.message}`);
     }
   }
 
-  // 4. Check Storage users collection (unless forceRegenerate is true)
+  // 3. Resolve user from Turso users table
   let userFromDb: any = null;
   try {
     userFromDb = await usersStore.getUserById(userId);
     if (!userFromDb && userFallback?.email) {
       userFromDb = await usersStore.getUserByEmail(userFallback.email);
     }
-  } catch (err) {
-    // ignore
-  }
+  } catch {}
 
-  // If userFromDb is still missing email or phone, check Supabase Admin directly
   if (userId && (!userFromDb?.email || !(userFromDb?.phone || userFromDb?.phoneNumber))) {
     try {
       const supaAdmin = getSupabaseAdmin();
@@ -436,21 +411,26 @@ export async function getOrCreateUserVirtualAccount(
     }
   }
 
-  // 5. Resolve Active Provider and Adapter to Generate Real Virtual Account
-  const resolved = getActiveProviderAndAdapter(db);
+  // 4. Resolve Active Provider from Turso + Env and Generate Real Virtual Account
+  const tursoProviders = await resolveTursoProviderRows();
+  const dbFallback = readDB();
+  const providerCtx = {
+    ...(dbFallback || {}),
+    api_providers: tursoProviders.length > 0 ? tursoProviders : (dbFallback?.api_providers || []),
+  };
+  const resolved = getActiveProviderAndAdapter(providerCtx);
   let result: any = null;
-  let providerInfo = resolved?.provider || { id: "prov_aspfiy", name: "Aspfiy Payment Portal" };
+  const providerInfo = resolved?.provider || { id: "prov_aspfiy", name: "Aspfiy Payment Portal" };
 
   if (resolved && resolved.adapter && resolved.adapter.createVirtualAccount) {
     try {
-      result = await resolved.adapter.createVirtualAccount(db, user, resolved.provider);
+      result = await resolved.adapter.createVirtualAccount(providerCtx, user, resolved.provider);
     } catch (adapterErr: any) {
       console.warn("[VirtualAccount] Adapter creation error:", adapterErr?.message);
       result = { success: false, error: adapterErr?.message || "Failed to communicate with Aspfiy provider." };
     }
   }
 
-  // If external provider call failed or returned no account number, report the failure directly
   if (!result || !result.success || !result.accountNumber || isInvalidPhoneAccount(result.accountNumber, user.phone)) {
     const errorMsg = result?.error || "Aspfiy provider was unable to generate a reserved virtual account right now.";
     return {
@@ -461,7 +441,6 @@ export async function getOrCreateUserVirtualAccount(
     };
   }
 
-  // Exact account name as returned by the provider or user name
   const exactAccountName = result.accountName || user.fullName || "Customer";
 
   const virtualAccount = {
@@ -483,11 +462,10 @@ export async function getOrCreateUserVirtualAccount(
     createdAt: new Date().toISOString(),
   };
 
-  // Persist to Turso Database
+  // Persist strictly to Turso Database
   try {
     const cleanEmail = (user.email || `${userId}@user.smartlink.ng`).toLowerCase().trim();
 
-    // 1. Ensure user row exists in Turso users table cleanly
     const confirmedUser = await usersStore.ensureUserExists(userId, {
       uid: userId,
       email: cleanEmail,
@@ -496,24 +474,27 @@ export async function getOrCreateUserVirtualAccount(
     });
     const targetUserId = confirmedUser?.uid || userId;
 
-    // 1.5. Guarantee targetUserId is in users table before writing child rows
     const userCheck = await executeTurso(`SELECT uid FROM users WHERE uid = ? LIMIT 1;`, [targetUserId]);
     if (!userCheck.rows || userCheck.rows.length === 0) {
-      await executeTurso(`
+      await executeTurso(
+        `
         INSERT INTO users (id, uid, email, full_name, role, wallet_balance, referral_code, is_verified, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, 'CUSTOMER', 0, NULL, 1, 'ACTIVE', datetime('now'), datetime('now'))
         ON CONFLICT(uid) DO UPDATE SET updated_at = datetime('now');
-      `, [targetUserId, targetUserId, cleanEmail, exactAccountName || "Smart Link User"]);
+      `,
+        [targetUserId, targetUserId, cleanEmail, exactAccountName || "Smart Link User"]
+      );
     }
 
-    // 2. Ensure wallet row exists in Turso wallets table
-    await executeTurso(`
+    await executeTurso(
+      `
       INSERT INTO wallets (id, wallet_id, user_id, currency, balance, held_balance, total_credits, total_debits, status, created_at, updated_at)
       VALUES (?, ?, ?, 'NGN', 0, 0, 0, 0, 'ACTIVE', datetime('now'), datetime('now'))
       ON CONFLICT(user_id) DO NOTHING;
-    `, [`wal_${targetUserId}`, `wal_${targetUserId}`, targetUserId]);
+    `,
+      [`wal_${targetUserId}`, `wal_${targetUserId}`, targetUserId]
+    );
 
-    // 3. Save virtual account into Turso user_virtual_accounts table
     await VirtualAccountRepository.create({
       id: virtualAccount.id,
       user_id: targetUserId,
@@ -530,12 +511,6 @@ export async function getOrCreateUserVirtualAccount(
     console.warn(`[Turso] Virtual account save note: ${tursoSaveErr?.message}`);
   }
 
-  if (!Array.isArray(db.virtualAccounts)) db.virtualAccounts = [];
-  if (!Array.isArray(db.walletAccounts)) db.walletAccounts = [];
-  db.virtualAccounts.push(virtualAccount);
-  db.walletAccounts.push(virtualAccount);
-  writeDB(db);
-
   try {
     await walletsStore.updateWalletAtomic(userId, () => ({
       virtualAccountNumber: result.accountNumber,
@@ -545,9 +520,7 @@ export async function getOrCreateUserVirtualAccount(
       provider: providerInfo.id || providerInfo.name,
       updatedAt: new Date().toISOString(),
     }));
-  } catch (err: any) {
-    console.warn(`[Wallet] Non-fatal: unable to update wallet with virtual account details: ${err?.message}`);
-  }
+  } catch {}
 
   try {
     await usersStore.updateUser(userId, {
@@ -557,11 +530,7 @@ export async function getOrCreateUserVirtualAccount(
       virtualAccountReference: result.providerReference || `SL-${userId}`,
       updatedAt: new Date().toISOString(),
     });
-  } catch (err: any) {
-    console.warn(`[User] Non-fatal: unable to update user with virtual account details: ${err?.message}`);
-  }
-
-  writeDB(db);
+  } catch {}
 
   return {
     success: true,

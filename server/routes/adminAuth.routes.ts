@@ -31,6 +31,7 @@ import * as usersStore from "../../src/services/usersStore";
 import * as walletsStore from "../../src/services/walletsStore";
 import * as securityStore from "../../src/services/securityStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
+import { AuditLogRepository, WalletAdminActionRepository } from "../turso/repositories";
 import { authenticateWithSupabase } from "../services/supabaseAdmin";
 
 
@@ -425,10 +426,9 @@ app.post("/api/wallet/fund/card", async (req, res) => {
   });
 });
 
-// Admin Manual Wallet Credit / Debit
+// Admin Manual Wallet Credit / Debit (100% Turso)
 app.post("/api/admin/wallet/manual-credit", requireAdmin, async (req, res) => {
   const { adminEmail, targetEmailOrUid, action = "CREDIT", amount, reason } = req.body;
-  const db = readDB();
 
   const adminUser = (req as any).admin;
   const adminUid = (req as any).authenticatedUid;
@@ -454,7 +454,7 @@ app.post("/api/admin/wallet/manual-credit", requireAdmin, async (req, res) => {
   let walletRes;
   try {
     if (action === "CREDIT") {
-      walletRes = await ServerWalletEngine.creditWallet(db, {
+      walletRes = await ServerWalletEngine.creditWallet(null, {
         userId: targetUser.uid,
         amount: amt,
         serviceName: "Admin Manual Wallet Credit",
@@ -466,7 +466,7 @@ app.post("/api/admin/wallet/manual-credit", requireAdmin, async (req, res) => {
         type: "WALLET_FUNDING",
       });
     } else {
-      walletRes = await ServerWalletEngine.debitWallet(db, {
+      walletRes = await ServerWalletEngine.debitWallet(null, {
         userId: targetUser.uid,
         amount: amt,
         serviceName: "Admin Manual Wallet Debit",
@@ -482,52 +482,40 @@ app.post("/api/admin/wallet/manual-credit", requireAdmin, async (req, res) => {
     return res.status(400).json({ error: err.message || "Manual ledger adjustment failed." });
   }
 
-  if (!db.receipts) db.receipts = [];
-  db.receipts.unshift({
-    id: `rcp_${Date.now()}`,
-    receiptId: receiptNumber,
-    reference,
-    smartlinkReference: reference,
-    providerReference: `ADMIN-AUTH-${adminUid.substring(0, 6)}`,
-    userId: targetUser.uid,
-    service: "WALLET_FUNDING",
-    serviceTitle: `Admin Ledger ${action}`,
+  const prevBal = walletRes?.transaction?.walletBalanceBefore ?? 0;
+  const newBal = walletRes?.wallet?.currentBalance ?? 0;
+
+  await WalletAdminActionRepository.record({
+    action_type: `MANUAL_${action}`,
+    user_id: targetUser.uid,
+    admin_uid: adminUid,
+    admin_email: adminEmail || adminUser.email,
     amount: amt,
-    amountPaid: amt,
-    status: "SUCCESSFUL",
-    portal: `Admin Audit (${adminEmail || adminUser.email})`,
-    timestamp: new Date().toISOString(),
-    createdAt: new Date().toISOString(),
-  });
-
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: "NOTIF_" + Date.now(),
-    notificationId: "NOTIF_" + Date.now(),
-    userId: targetUser.uid,
-    title: `Wallet Ledger ${action === "CREDIT" ? "Credited" : "Debited"}`,
-    body: `Your wallet was ${action === "CREDIT" ? "credited with" : "debited by"} ₦${amt.toLocaleString("en-NG", { minimumFractionDigits: 2 })}. Note: ${reason}`,
+    previous_balance: prevBal,
+    new_balance: newBal,
+    reason,
     reference,
-    read: false,
+  }).catch(() => {});
+
+  await notificationsStore.createNotification({
+    userId: targetUser.uid,
+    userEmail: targetUser.email,
+    title: `Wallet Ledger ${action === "CREDIT" ? "Credited" : "Debited"}`,
+    message: `Your wallet was ${action === "CREDIT" ? "credited with" : "debited by"} ₦${amt.toLocaleString("en-NG", { minimumFractionDigits: 2 })}. Note: ${reason}`,
     type: "WALLET_FUNDING",
-    createdAt: new Date().toISOString(),
-  });
+    reference,
+  }).catch(() => {});
 
-  if (!db.activityLogs) db.activityLogs = [];
-  db.activityLogs.unshift({
-    id: "ACT_" + Date.now(),
-    activityId: "ACT_" + Date.now(),
-    userId: adminUid,
-    userEmail: adminEmail || adminUser.email,
-    activityType: "ADMIN_LEDGER",
+  await AuditLogRepository.recordLog({
+    admin_uid: adminUid,
+    admin_email: adminEmail || adminUser.email,
+    user_id: targetUser.uid,
     action: `MANUAL_${action}_SUCCESS`,
-    description: `Admin executed manual ${action} of ₦${amt.toLocaleString()} for user ${targetUser.email} [Reason: ${reason}]`,
+    resource_type: "WALLET",
+    resource_id: reference,
     status: "SUCCESS",
-    ipAddress: "127.0.0.1",
-    timestamp: new Date().toISOString(),
-  });
-
-  writeDB(db);
+    details: `Admin executed manual ${action} of ₦${amt.toLocaleString()} for user ${targetUser.email} [Reason: ${reason}]`,
+  }).catch(() => {});
 
   res.json({
     success: true,
@@ -541,18 +529,6 @@ app.post("/api/admin/wallet/manual-credit", requireAdmin, async (req, res) => {
     reference,
     receiptNumber,
   });
-});
-
-// Wallet Funding History Endpoint
-app.get("/api/wallet/funding-history", requireAuth, async (req, res) => {
-  const userId = (req as any).authenticatedUid;
-  const db = readDB();
-
-  const txs = (db.transactions || []).filter(
-    (t: any) => t.userId === userId && (t.type === "WALLET_FUNDING" || t.service === "WALLET_FUNDING" || t.amount > 0)
-  );
-
-  res.json({ success: true, history: txs });
 });
 
 

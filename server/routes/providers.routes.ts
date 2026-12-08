@@ -31,7 +31,12 @@ import { BigisubAdapter } from "../../src/services/providers/bigisubAdapter";
 import { ClubKonnectAdapter } from "../../src/services/providers/clubkonnectAdapter";
 import { MultiProviderRoutingEngine } from "../../src/services/multiProviderRoutingEngine";
 import { syncFromStorage, syncToStorage } from "../../src/services/settingsStore";
-import { RoutingRuleRepository } from "../turso/repositories";
+import {
+  RoutingRuleRepository,
+  TransactionRepository,
+  ReconciliationRepository,
+  PaymentRepository,
+} from "../turso/repositories";
 import * as usersStore from "../../src/services/usersStore";
 import * as walletsStore from "../../src/services/walletsStore";
 import * as securityStore from "../../src/services/securityStore";
@@ -797,34 +802,35 @@ app.get("/api/wallet/virtual-account/:userId", async (req, res) => {
   return res.json(result);
 });
 
-// 5. Payment Verification Module Endpoint
+// 5. Payment Verification Module Endpoint (100% Turso-Backed)
 app.get("/api/wallet/verify-payment", async (req, res) => {
   const { reference } = req.query;
   if (!reference || typeof reference !== "string" || !reference.trim()) {
     return res.status(400).json({ error: "Payment reference is required" });
   }
   const db = readDB();
-  const authCheck = await verifyUserOrAdminSession(req, "", db);
+  const authCheck = await verifyUserOrAdminSession(req, "");
   if (!authCheck.authorized || !authCheck.authenticatedUid) {
     return res.status(401).json({ error: authCheck.reason || "Authentication required to verify payments." });
   }
 
-  // Restrict verification of already-recorded references to owner or admin
   const cleanRef = reference.trim();
-  const existingTx = (db.transactions || []).find((t: any) => t.reference === cleanRef || t.id === cleanRef);
-  const existingRec = (db.reconciliation_records || []).find((r: any) => r.paymentReference === cleanRef || r.providerTransactionId === cleanRef);
-  const ownerId = existingTx?.userId || existingRec?.userId;
+  const [existingTx, existingRec, existingPay] = await Promise.all([
+    TransactionRepository.findByReference(cleanRef).catch(() => null),
+    ReconciliationRepository.findByReference(cleanRef).catch(() => null),
+    PaymentRepository.findByReference(cleanRef).catch(() => null),
+  ]);
+  const ownerId = existingTx?.user_id || existingRec?.user_id || existingPay?.user_id;
   if (ownerId && !authCheck.isAdmin && ownerId !== authCheck.authenticatedUid) {
     return res.status(403).json({ error: "Forbidden: You are not authorized to verify this payment reference." });
   }
 
   const resolved = getActiveProviderAndAdapter(db);
-
   if (!resolved) {
     return res.status(400).json({
       success: false,
       error: "No active payment provider configured.",
-      code: "NO_ACTIVE_PROVIDER"
+      code: "NO_ACTIVE_PROVIDER",
     });
   }
 
@@ -833,27 +839,26 @@ app.get("/api/wallet/verify-payment", async (req, res) => {
     return res.status(400).json({
       success: false,
       error: `Active provider "${provider.name}" does not support transaction verification.`,
-      code: "NOT_SUPPORTED"
+      code: "NOT_SUPPORTED",
     });
   }
 
   const verificationResult = await adapter.verifyTransaction(db, cleanRef, provider);
 
-  // If verified by provider, ensure it is credited to the customer's wallet exactly once
   if (verificationResult.verified) {
     try {
-      await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(db, {
+      await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(null, {
         payload: {
           reference: cleanRef,
           amount: verificationResult.amountPaid,
           status: "SUCCESS",
-          ...(verificationResult.rawResponse || {})
+          ...(verificationResult.rawResponse || {}),
         },
         providerOverride: provider.name,
         internalTrustedReconcile: true,
       });
     } catch (credErr) {
-      console.warn(`[verify-payment] Auto-credit reconciliation note:`, credErr);
+      console.warn("[verify-payment] Auto-credit reconciliation note:", credErr);
     }
   }
 
@@ -868,32 +873,30 @@ app.get("/api/wallet/verify-payment", async (req, res) => {
     error: verificationResult.error,
     message: verificationResult.verified
       ? `Payment verified dynamically via Active Provider: ${provider.name}`
-      : `Payment verification failed: ${verificationResult.error || "Unverified"}`
+      : `Payment verification failed: ${verificationResult.error || "Unverified"}`,
   });
 });
 
-// 8. Deposit Records Module Endpoint
+// 8. Deposit Records Module Endpoint (Turso)
 app.get("/api/wallet/deposits/:userId", async (req, res) => {
   const { userId } = req.params;
   const db = readDB();
 
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden" });
   }
 
   const providerResult = getCentralActivePaymentProvider(db, false);
-
   if (!providerResult.success) {
-    writeDB(db);
     return res.json({
       success: false,
       error: "No active payment provider configured.",
-      code: "NO_ACTIVE_PROVIDER"
+      code: "NO_ACTIVE_PROVIDER",
     });
   }
 
-  const userTxs = await getUnifiedUserTransactions(db, userId);
+  const userTxs = await getUnifiedUserTransactions(null, userId);
   const depositTypes = ["CREDIT", "DEPOSIT", "FUNDING", "WALLET_FUNDING", "ADMIN_ADJUSTMENT"];
   const deposits = userTxs.filter(
     (t: any) =>
@@ -902,100 +905,96 @@ app.get("/api/wallet/deposits/:userId", async (req, res) => {
       String(t.service || t.serviceName || "").toUpperCase().includes("DEPOSIT")
   );
 
-  writeDB(db);
   res.json({
     success: true,
     providerName: providerResult.provider.name,
-    deposits
+    deposits,
   });
 });
 
-// 9. Withdrawal Records Module Endpoint
+// 9. Withdrawal Records Module Endpoint (Turso)
 app.get("/api/wallet/withdrawals/:userId", async (req, res) => {
   const { userId } = req.params;
   const db = readDB();
 
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden" });
   }
 
   const providerResult = getCentralActivePaymentProvider(db, false);
-
   if (!providerResult.success) {
-    writeDB(db);
     return res.json({
       success: false,
       error: "No active payment provider configured.",
-      code: "NO_ACTIVE_PROVIDER"
+      code: "NO_ACTIVE_PROVIDER",
     });
   }
 
-  const userTxs = await getUnifiedUserTransactions(db, userId);
+  const userTxs = await getUnifiedUserTransactions(null, userId);
   const withdrawalTypes = ["DEBIT", "WITHDRAWAL", "TRANSFER"];
   const withdrawals = userTxs.filter(
     (t: any) => withdrawalTypes.includes(String(t.type || "").toUpperCase())
   );
 
-  writeDB(db);
   res.json({
     success: true,
     providerName: providerResult.provider.name,
-    withdrawals
+    withdrawals,
   });
 });
 
-// 10. Payment Status Module Endpoint
+// 10. Payment Status Module Endpoint (100% Turso)
 app.get("/api/wallet/payment-status/:reference", async (req, res) => {
   const { reference } = req.params;
   const db = readDB();
-  const authCheck = await verifyUserOrAdminSession(req, "", db);
+  const authCheck = await verifyUserOrAdminSession(req, "");
   if (!authCheck.authorized || !authCheck.authenticatedUid) {
     return res.status(401).json({ success: false, error: authCheck.reason || "Authentication required." });
   }
 
   const providerResult = getCentralActivePaymentProvider(db, false);
-
   if (!providerResult.success) {
-    writeDB(db);
     return res.json({
       success: false,
       error: "No active payment provider configured.",
-      code: "NO_ACTIVE_PROVIDER"
+      code: "NO_ACTIVE_PROVIDER",
     });
   }
 
-  const tx = (db.transactions || []).find((t: any) => t.reference === reference || t.id === reference);
-  const rec = (db.reconciliation_records || []).find((r: any) => r.paymentReference === reference || r.providerTransactionId === reference);
+  const cleanRef = String(reference || "").trim();
+  const [tx, rec, pay] = await Promise.all([
+    TransactionRepository.findByReference(cleanRef).catch(() => null),
+    ReconciliationRepository.findByReference(cleanRef).catch(() => null),
+    PaymentRepository.findByReference(cleanRef).catch(() => null),
+  ]);
 
-  if (!tx && !rec) {
-    writeDB(db);
+  if (!tx && !rec && !pay) {
     return res.status(404).json({
       success: false,
       error: "Transaction reference not found.",
       code: "TRANSACTION_NOT_FOUND",
-      reference
+      reference,
     });
   }
 
-  const ownerUid = tx?.userId || rec?.userId;
+  const ownerUid = tx?.user_id || rec?.user_id || pay?.user_id;
   if (!authCheck.isAdmin && ownerUid !== authCheck.authenticatedUid) {
     return res.status(403).json({
       success: false,
-      error: "Forbidden: You do not have permission to view this payment status."
+      error: "Forbidden: You do not have permission to view this payment status.",
     });
   }
 
-  const status = tx ? (tx.status || "UNKNOWN") : (rec ? rec.status : "UNKNOWN");
-  const safeRecord = tx || (rec ? { ...rec, rawPayload: authCheck.isAdmin ? rec.rawPayload : undefined } : null);
+  const status = tx ? (tx.status || "UNKNOWN") : rec ? String(rec.status || "UNKNOWN") : (pay?.status || "UNKNOWN");
+  const safeRecord = tx || pay || (rec ? { ...rec, raw_payload: authCheck.isAdmin ? rec.raw_payload : undefined } : null);
 
-  writeDB(db);
   res.json({
     success: true,
     providerName: providerResult.provider.name,
     reference,
     status,
-    transaction: safeRecord
+    transaction: safeRecord,
   });
 });
 

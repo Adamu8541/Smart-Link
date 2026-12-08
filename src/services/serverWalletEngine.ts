@@ -1,13 +1,19 @@
 /**
  * Server Wallet Engine - Core Payment & Wallet Service Module
- * Handles atomic balance updates, wallet validation, hold/release, reversals, and transaction logging.
+ * 100% Turso-backed ACID balance updates, validation, hold/release, reversals, and ledger logging.
  */
 
 import crypto from "crypto";
-import { walletsStore, WalletDbRecord } from "./walletsStore";
+import { WalletDbRecord } from "./walletsStore";
 import * as usersStore from "./usersStore";
 import { formatNaira } from "../utils/formatUtils";
-import { UserRepository, WalletRepository, TransactionRepository, LedgerRepository, AuditLogRepository, AtomicWalletOperations } from "../../server/turso/repositories/index";
+import {
+  UserRepository,
+  WalletRepository,
+  TransactionRepository,
+  AuditLogRepository,
+  AtomicWalletOperations,
+} from "../../server/turso/repositories/index";
 import { executeTurso } from "../../server/turso/client";
 
 export type { WalletDbRecord };
@@ -47,141 +53,137 @@ export interface WalletEngineValidationResult {
   availableBalance?: number;
 }
 
+function mapTursoWalletToRecord(w: any): WalletDbRecord {
+  const bal = Number(w.balance ?? 0);
+  const held = Number(w.held_balance ?? 0);
+  const status = (String(w.status || "ACTIVE").toUpperCase() || "ACTIVE") as WalletDbRecord["status"];
+  const updatedAt = String(w.updated_at || new Date().toISOString());
+  return {
+    userId: String(w.user_id),
+    walletId: String(w.wallet_id || w.id || `wal_${w.user_id}`),
+    balance: bal,
+    currentBalance: bal,
+    heldBalance: held,
+    totalCredits: Number(w.total_credits ?? bal),
+    totalDebits: Number(w.total_debits ?? 0),
+    status,
+    walletStatus: status,
+    currency: "NGN" as const,
+    createdAt: String(w.created_at || updatedAt),
+    updatedAt,
+    lastUpdated: updatedAt,
+  };
+}
+
+function mapTursoTxToRecord(t: any, userEmail = ""): WalletTxRecord {
+  const id = String(t.id || t.transaction_id);
+  const txId = String(t.transaction_id || id);
+  return {
+    id,
+    transactionId: txId,
+    reference: String(t.reference || id),
+    userId: String(t.user_id),
+    userEmail: userEmail || t.recipient_details || "",
+    serviceName: String(t.service_name || t.description || t.service_type || "Transaction"),
+    amount: Number(t.amount || 0),
+    currency: "NGN",
+    fee: Number(t.fee || 0),
+    walletBalanceBefore: Number(t.wallet_balance_before ?? 0),
+    walletBalanceAfter: Number(t.wallet_balance_after ?? 0),
+    status: String(t.status || "SUCCESS").toUpperCase() as WalletTxRecord["status"],
+    provider: String(t.provider || "SmartLink System"),
+    description: String(t.description || t.service_name || ""),
+    createdAt: String(t.created_at || new Date().toISOString()),
+    updatedAt: String(t.updated_at || t.created_at || new Date().toISOString()),
+    type: String(t.service_type || t.service_category || "WALLET"),
+    recipientDetails: t.recipient_details || undefined,
+    idempotencyKey: t.idempotency_key || t.reference || undefined,
+    providerReference: t.provider_reference || undefined,
+    rawResponse: t.raw_response || undefined,
+    token: t.token || undefined,
+    units: t.units || undefined,
+    pins: t.pins || undefined,
+  };
+}
+
 export class ServerWalletEngine {
   /**
-   * Gets or initializes user wallet in DB. Authoritative Turso SQL primary source of truth.
+   * Resolves canonical user and ensures wallet row exists strictly in Turso SQL.
    */
-  static async getOrCreateWallet(db: any, userId: string): Promise<WalletDbRecord | null> {
+  static async getOrCreateWallet(_db: any, userId: string): Promise<WalletDbRecord | null> {
     if (!userId) return null;
 
-    // 0. Primary Authoritative Lookup directly from Turso SQL Database
     let tursoUser: any = null;
-    let tursoWallet: any = null;
     try {
       tursoUser = (await UserRepository.findByUid(userId)) || (await UserRepository.findByEmail(userId));
-      tursoWallet = await WalletRepository.findByUserId(userId);
-      if (!tursoWallet && tursoUser?.uid && tursoUser.uid !== userId) {
-        tursoWallet = await WalletRepository.findByUserId(tursoUser.uid);
-      }
+    } catch {}
+
+    const primaryUid = String(tursoUser?.uid || userId).trim();
+
+    let tursoWallet: any = null;
+    try {
+      tursoWallet = await WalletRepository.findByUserId(primaryUid);
     } catch (tErr) {
-      console.warn("[ServerWalletEngine] Turso direct lookup note:", tErr);
+      console.warn("[ServerWalletEngine] Turso wallet lookup note:", tErr);
     }
 
-    // 1. Resolve user record across all possible identifier keys (uid, id, email)
-    let user: any = null;
-    try {
-      user =
-        (await usersStore.getUserByUid(userId)) ||
-        (await usersStore.getUserById(userId)) ||
-        (await usersStore.getUserByEmail(userId));
-    } catch {}
-
-    if (!user && db?.users) {
-      user = db.users.find((u: any) => u.uid === userId || u.id === userId || (u.email && u.email.toLowerCase() === userId.toLowerCase()));
-    }
-
-    if (!user && tursoUser) {
-      user = {
-        id: tursoUser.uid || tursoUser.id,
-        uid: tursoUser.uid,
-        email: tursoUser.email,
-        fullName: tursoUser.full_name || tursoUser.fullName,
-        walletBalance: Number(tursoUser.wallet_balance || 0),
-        status: tursoUser.status || "ACTIVE",
-        role: tursoUser.role || "USER",
-      };
-    }
-
-    // 2. Resolve wallet record across userId, user.uid, and user.id
-    let wallet: WalletDbRecord | null = null;
-    try {
-      wallet = await walletsStore.getWalletByUserId(userId);
-      if (!wallet && user?.uid && user.uid !== userId) {
-        wallet = await walletsStore.getWalletByUserId(user.uid);
+    if (tursoWallet) {
+      const record = mapTursoWalletToRecord(tursoWallet);
+      if (tursoUser && Number(tursoUser.wallet_balance ?? 0) !== record.balance) {
+        UserRepository.updateBalance(primaryUid, record.balance).catch(() => {});
       }
-      if (!wallet && user?.id && user.id !== userId) {
-        wallet = await walletsStore.getWalletByUserId(user.id);
-      }
-    } catch {}
-
-    if (!wallet && db?.wallets) {
-      wallet = db.wallets.find(
-        (w: any) =>
-          w.userId === userId ||
-          w.walletId === userId ||
-          (user?.uid && (w.userId === user.uid || w.walletId === `wal_${user.uid}`)) ||
-          (user?.id && (w.userId === user.id || w.walletId === `wal_${user.id}`))
-      );
+      return record;
     }
 
+    // If user does not exist in Turso users yet, cannot satisfy FK wallets.user_id -> users(uid)
+    if (!tursoUser) {
+      const storeUser = await usersStore.getUserByUid(userId) || await usersStore.getUserByEmail(userId);
+      if (!storeUser) return null;
+      tursoUser = storeUser;
+    }
+
+    const canonicalUid = String(tursoUser.uid || primaryUid);
+    const initialBal = Math.max(0, Number(tursoUser.wallet_balance ?? tursoUser.walletBalance ?? 0));
     const now = new Date().toISOString();
-    const primaryUid = user?.uid || user?.id || userId;
-    const userBal = typeof user?.walletBalance === "number" && !isNaN(user.walletBalance) ? user.walletBalance : 0.0;
-    const hasTursoWallet = Boolean(tursoWallet && typeof tursoWallet.balance === "number" && !isNaN(Number(tursoWallet.balance)));
-    const tursoBal = hasTursoWallet
-      ? Number(tursoWallet.balance)
-      : (tursoUser && typeof tursoUser.wallet_balance === "number" ? Number(tursoUser.wallet_balance) : null);
+    const walletStatus = String(tursoUser.status || "ACTIVE").toUpperCase() === "SUSPENDED" ? "SUSPENDED" : "ACTIVE";
+    const walletId = `wal_${canonicalUid}`;
 
-    if (!wallet) {
-      const initialBal = tursoBal !== null ? tursoBal : userBal;
-      const newWallet: WalletDbRecord = {
-        userId: primaryUid,
-        walletId: `wal_${primaryUid}`,
+    try {
+      const created = await WalletRepository.create({
+        id: walletId,
+        wallet_id: walletId,
+        user_id: canonicalUid,
+        currency: "NGN",
+        balance: initialBal,
+        held_balance: 0,
+        total_credits: initialBal,
+        total_debits: 0,
+        status: walletStatus as "ACTIVE" | "SUSPENDED" | "FROZEN",
+      });
+      return mapTursoWalletToRecord(created);
+    } catch {
+      const existing = await WalletRepository.findByUserId(canonicalUid);
+      if (existing) return mapTursoWalletToRecord(existing);
+      return {
+        userId: canonicalUid,
+        walletId,
         balance: initialBal,
         currentBalance: initialBal,
-        heldBalance: 0.0,
+        heldBalance: 0,
         totalCredits: initialBal,
-        totalDebits: 0.0,
-        status: (user?.status === "SUSPENDED" || tursoUser?.status === "SUSPENDED") ? "SUSPENDED" : "ACTIVE",
-        walletStatus: (user?.status === "SUSPENDED" || tursoUser?.status === "SUSPENDED") ? "SUSPENDED" : "ACTIVE",
+        totalDebits: 0,
+        status: walletStatus,
+        walletStatus,
         currency: "NGN",
+        createdAt: now,
         updatedAt: now,
         lastUpdated: now,
-        createdAt: user?.createdAt || now,
       };
-      try {
-        wallet = await walletsStore.createWallet(newWallet);
-      } catch {
-        wallet = newWallet;
-      }
-    } else {
-      if (!wallet.walletId) wallet.walletId = `wal_${primaryUid}`;
-
-      const rawWalletBal = typeof wallet.balance === "number" && !isNaN(wallet.balance)
-        ? wallet.balance
-        : (typeof wallet.currentBalance === "number" && !isNaN(wallet.currentBalance) ? wallet.currentBalance : 0.0);
-
-      // Authoritative balance: Turso SQL wallet ledger is primary source of truth (never Math.max stale stores)
-      const reconciledBal = tursoBal !== null ? tursoBal : rawWalletBal;
-
-      wallet.balance = reconciledBal;
-      wallet.currentBalance = reconciledBal;
-
-      if (typeof wallet.heldBalance !== "number" || isNaN(wallet.heldBalance)) wallet.heldBalance = 0.0;
-      if (typeof wallet.totalCredits !== "number") wallet.totalCredits = reconciledBal;
-      if (typeof wallet.totalDebits !== "number") wallet.totalDebits = 0.0;
-      if (!wallet.status) wallet.status = wallet.walletStatus || "ACTIVE";
-      wallet.walletStatus = wallet.status;
-      wallet.currency = "NGN";
-      if (!wallet.createdAt) wallet.createdAt = now;
-      if (!wallet.updatedAt) wallet.updatedAt = wallet.lastUpdated || now;
-      wallet.lastUpdated = wallet.updatedAt;
-
-      if (user && user.walletBalance !== reconciledBal) {
-        user.walletBalance = reconciledBal;
-        usersStore.updateUser(primaryUid, { walletBalance: reconciledBal }).catch(() => {});
-      }
-
-      if (rawWalletBal !== reconciledBal) {
-        walletsStore.updateWallet(wallet).catch(() => {});
-      }
     }
-
-    return wallet;
   }
 
   /**
-   * Validate wallet before performing a debit or purchase operation
+   * Validate wallet before performing a debit or purchase operation strictly via Turso.
    */
   static async validateWalletForPurchase(db: any, userId: string, amountRequired: number): Promise<WalletEngineValidationResult> {
     try {
@@ -202,9 +204,9 @@ export class ServerWalletEngine {
         return { valid: false, error: "Your wallet is currently suspended or locked.", errorCode: "WALLET_SUSPENDED", wallet };
       }
 
-      const balance = wallet.balance || 0;
-      const held = wallet.heldBalance || 0;
-      const available = balance - held;
+      const balance = Number(wallet.balance || 0);
+      const held = Number(wallet.heldBalance || 0);
+      const available = Math.max(0, balance - held);
 
       if (available < amt) {
         return {
@@ -223,21 +225,37 @@ export class ServerWalletEngine {
   }
 
   /**
-   * Atomically credit user wallet and record transaction log.
+   * Atomically credit user wallet inside Turso ACID transaction and record ledger + transaction + audit log.
    */
-  static async creditWallet(db: any, params: {
+  static async creditWallet(_db: any, params: {
     userId: string;
     amount: number;
     serviceName?: string;
     reference?: string;
     provider?: string;
+    providerReference?: string;
     description?: string;
     recipientDetails?: string;
     type?: string;
     idempotencyKey?: string;
     fee?: number;
+    rawPayload?: any;
   }) {
-    const { userId, amount, serviceName, reference, provider = "SmartLink System", description, recipientDetails, type, idempotencyKey, fee = 0 } = params;
+    const {
+      userId,
+      amount,
+      serviceName = "Wallet Top-up",
+      reference,
+      provider = "SmartLink System",
+      providerReference,
+      description,
+      recipientDetails,
+      type = "WALLET_FUNDING",
+      idempotencyKey,
+      fee = 0,
+      rawPayload,
+    } = params;
+
     const amt = parseFloat(String(amount));
     const parsedFee = parseFloat(String(fee ?? 0));
     if (isNaN(amt) || !isFinite(amt) || amt <= 0) {
@@ -249,189 +267,62 @@ export class ServerWalletEngine {
 
     const ref = (reference || idempotencyKey || `SML-CRD-${crypto.randomBytes(6).toString("hex").toUpperCase()}`).trim();
     const cleanIdem = (idempotencyKey || ref).trim();
-    const txId = `tx_${crypto.randomBytes(8).toString("hex")}`;
-    const now = new Date().toISOString();
+    const tursoUser = (await UserRepository.findByUid(userId)) || (await UserRepository.findByEmail(userId));
+    const canonicalUserId = tursoUser?.uid || userId;
 
-    const allTxs = (db?.transactions || []).concat(db?.wallet_transactions || []);
-    const existingTx = allTxs.find((t: any) => (t.reference && t.reference === ref) || (cleanIdem && t.idempotencyKey === cleanIdem));
-    if (existingTx) {
-      throw new Error(`Duplicate transaction reference detected (${ref}). Credit operation already processed.`);
-    }
-
-    try {
-      const existingSqlTx = await TransactionRepository.findByReference(ref);
-      if (existingSqlTx) {
-        throw new Error(`Duplicate transaction reference detected (${ref}). Credit operation already processed.`);
-      }
-    } catch (sqlDupErr: any) {
-      if (sqlDupErr?.message?.includes("Duplicate transaction")) throw sqlDupErr;
-    }
-
-    const sqlRef = ref;
-    const sqlIdempotency = cleanIdem;
-
-    const user = (await usersStore.getUserByUid(userId)) || (db?.users ? db.users.find((u: any) => u.uid === userId || u.id === userId) : null);
-    const wallet = await this.getOrCreateWallet(db, userId);
-    if (!wallet) throw new Error("Wallet not found.");
-    if (wallet.status !== "ACTIVE") throw new Error("Wallet is suspended or locked.");
-
-    const balanceBefore = wallet.balance;
-    const newBal = wallet.balance + amt;
-
-    wallet.balance = newBal;
-    wallet.currentBalance = newBal;
-    wallet.totalCredits = (wallet.totalCredits || 0) + amt;
-    wallet.updatedAt = now;
-    await walletsStore.updateWallet(wallet);
-
-    if (user) {
-      user.walletBalance = newBal;
-      await usersStore.updateUser(userId, { walletBalance: newBal }).catch(() => {});
-    }
-
-    // ENFORCED TURSO SQL SYNC: Update user's wallet_balance and wallets table directly in Turso SQL
-    try {
-      await UserRepository.updateBalance(userId, newBal).catch(() => {});
-      if (user?.uid && user.uid !== userId) {
-        await UserRepository.updateBalance(user.uid, newBal).catch(() => {});
-      }
-      if (user?.id && user.id !== userId) {
-        await UserRepository.updateBalance(user.id, newBal).catch(() => {});
-      }
-      await executeTurso(
-        `UPDATE wallets SET balance = ?, total_credits = total_credits + ?, updated_at = ? WHERE user_id = ? OR id = ? OR wallet_id = ?;`,
-        [newBal, amt, now, userId, wallet.walletId || `wal_${userId}`, wallet.walletId || `wal_${userId}`]
-      ).catch(() => {});
-    } catch (uErr) {
-      console.warn(`[ServerWalletEngine] Turso wallet balance update error: ${uErr}`);
-    }
-
-    const txResult: WalletTxRecord = {
-      id: txId,
-      transactionId: txId,
-      reference: ref,
-      userId,
-      userEmail: user?.email || "",
-      serviceName: serviceName || "Wallet Top-up",
+    const atomicResult = await AtomicWalletOperations.creditWalletAtomic({
+      userId: canonicalUserId,
       amount: amt,
-      currency: "NGN",
-      fee,
-      walletBalanceBefore: balanceBefore,
-      walletBalanceAfter: newBal,
-      status: "SUCCESS",
+      reference: ref,
+      idempotencyKey: cleanIdem,
+      serviceName,
+      serviceCategory: "WALLET",
+      serviceType: type || "WALLET_FUNDING",
       provider,
+      providerReference: providerReference || ref,
       description: description || `Wallet Credited ${formatNaira(amt, true)} via ${serviceName}`,
-      createdAt: now,
-      updatedAt: now,
-      recipientDetails,
-      type: type || "WALLET_FUNDING",
-      idempotencyKey,
-    };
+      fee: parsedFee,
+      recipientDetails: recipientDetails || tursoUser?.email || undefined,
+      rawPayload: rawPayload ? (typeof rawPayload === "string" ? rawPayload : JSON.stringify(rawPayload)) : undefined,
+      metadata: { type, recipientDetails },
+    });
 
-    // ENFORCED TURSO SQL SYNC: Record transaction in Turso transactions table
-    try {
-      await TransactionRepository.create({
-        id: txId,
-        transaction_id: txId,
-        reference: sqlRef,
-        idempotency_key: sqlIdempotency,
-        user_id: user?.uid || user?.id || userId,
-        wallet_id: wallet.walletId || `wal_${userId}`,
-        service_name: serviceName || "Wallet Top-up",
-        service_category: "WALLET",
-        service_type: "CREDIT",
-        amount: amt,
-        fee,
-        total_amount: amt + fee,
-        wallet_balance_before: balanceBefore,
-        wallet_balance_after: newBal,
-        status: "SUCCESS",
-        provider: provider || "System Admin",
-        provider_reference: ref,
-        recipient_details: recipientDetails || user?.email || null,
-        description: description || `Wallet Credited ₦${amt.toLocaleString()} via ${serviceName}`,
-      }).catch((tErr) => {
-        console.warn(`[ServerWalletEngine] Turso TransactionRepository create warning: ${tErr}`);
-      });
-    } catch (tErr) {
-      console.warn(`[ServerWalletEngine] Turso TransactionRepository create error: ${tErr}`);
-    }
+    await AuditLogRepository.recordLog({
+      id: `aud_${atomicResult.txId}`,
+      user_id: atomicResult.userId,
+      action: "WALLET_TRANSACTION",
+      resource_type: "WALLET_CREDIT",
+      resource_id: atomicResult.txId,
+      status: "SUCCESS",
+      details: `Wallet Credited ₦${amt.toLocaleString()} via ${serviceName}. Ref: ${ref}. New Balance: ₦${atomicResult.newBalance.toLocaleString()}`,
+    }).catch(() => {});
 
-    // ENFORCED TURSO SQL SYNC: Record double-entry financial ledger in Turso wallet_ledger table
-    try {
-      await LedgerRepository.recordEntry({
-        id: `led_${txId}`,
-        ledger_id: `led_${txId}`,
-        wallet_id: wallet.walletId || `wal_${userId}`,
-        user_id: user?.uid || user?.id || userId,
-        entry_type: "CREDIT",
-        amount: amt,
-        fee,
-        balance_before: balanceBefore,
-        balance_after: newBal,
-        reference: sqlRef,
-        idempotency_key: sqlIdempotency,
-        service_name: serviceName || "Wallet Top-up",
-        provider: provider || "System Admin",
-        description: description || `Wallet Credited ₦${amt.toLocaleString()}`,
-      }).catch(() => {});
-    } catch (lErr) {
-      console.warn(`[ServerWalletEngine] Turso LedgerRepository recordEntry error: ${lErr}`);
-    }
-
-    // ENFORCED TURSO SQL & db.json SYNC: Record activity log for user wallet credit
-    try {
-      await AuditLogRepository.recordLog({
-        id: `aud_${txId}`,
-        user_id: user?.uid || user?.id || userId,
-        action: "WALLET_TRANSACTION",
-        resource_type: "WALLET_CREDIT",
-        resource_id: txId,
-        status: "SUCCESS",
-        details: `Wallet Credited ₦${amt.toLocaleString()} via ${serviceName || "Wallet Top-up"}. Ref: ${ref}. New Balance: ₦${newBal.toLocaleString()}`,
-      }).catch(() => {});
-    } catch {}
-
-    if (db) {
-      if (!db.transactions) db.transactions = [];
-      if (!db.transactions.some((t: any) => t.id === txId)) db.transactions.push(txResult);
-      if (!db.wallet_transactions) db.wallet_transactions = [];
-      if (!db.wallet_transactions.some((t: any) => t.id === txId)) db.wallet_transactions.push(txResult);
-
-      if (db.wallets) {
-        const idx = db.wallets.findIndex((w: any) => w.userId === userId);
-        if (idx !== -1) db.wallets[idx] = { ...db.wallets[idx], ...wallet };
-        else db.wallets.push(wallet);
-      }
-      if (db.users) {
-        const uIdx = db.users.findIndex((u: any) => u.uid === userId || u.id === userId);
-        if (uIdx !== -1) db.users[uIdx].walletBalance = newBal;
-      }
-    }
+    const updatedWallet = await this.getOrCreateWallet(null, atomicResult.userId);
+    const txResult = mapTursoTxToRecord(atomicResult.transaction, tursoUser?.email || "");
 
     return {
       success: true,
-      wallet: {
-        userId: wallet.userId,
-        walletId: wallet.walletId,
-        balance: wallet.balance,
-        currentBalance: wallet.balance,
-        heldBalance: wallet.heldBalance || 0.0,
+      wallet: updatedWallet || {
+        userId: atomicResult.userId,
+        walletId: atomicResult.walletId,
+        balance: atomicResult.newBalance,
+        currentBalance: atomicResult.newBalance,
+        heldBalance: 0,
         currency: "NGN",
-        status: wallet.status,
-        walletStatus: wallet.status,
-        createdAt: wallet.createdAt,
-        updatedAt: wallet.updatedAt,
-        lastUpdated: wallet.updatedAt,
+        status: "ACTIVE",
+        walletStatus: "ACTIVE",
+        createdAt: atomicResult.transaction.created_at,
+        updatedAt: atomicResult.transaction.updated_at,
+        lastUpdated: atomicResult.transaction.updated_at,
       },
       transaction: txResult,
     };
   }
 
   /**
-   * Atomically debit user wallet and record transaction log.
+   * Atomically debit user wallet inside Turso ACID transaction with strict overdraft guard.
    */
-  static async debitWallet(db: any, params: {
+  static async debitWallet(_db: any, params: {
     userId: string;
     amount: number;
     serviceName?: string;
@@ -448,7 +339,24 @@ export class ServerWalletEngine {
     pins?: string;
     fee?: number;
   }) {
-    const { userId, amount, serviceName, reference, provider = "SmartLink System", description, recipientDetails, type, idempotencyKey, providerReference, rawResponse, token, units, pins, fee = 0 } = params;
+    const {
+      userId,
+      amount,
+      serviceName = "Service Payment",
+      reference,
+      provider = "SmartLink System",
+      description,
+      recipientDetails,
+      type = "SERVICE_PAYMENT",
+      idempotencyKey,
+      providerReference,
+      rawResponse,
+      token,
+      units,
+      pins,
+      fee = 0,
+    } = params;
+
     const amt = parseFloat(String(amount));
     const parsedFee = parseFloat(String(fee ?? 0));
     if (isNaN(amt) || !isFinite(amt) || amt <= 0) {
@@ -459,209 +367,74 @@ export class ServerWalletEngine {
     }
 
     const ref = (reference || idempotencyKey || `SML-DBT-${crypto.randomBytes(6).toString("hex").toUpperCase()}`).trim();
-    const txId = `tx_${crypto.randomBytes(8).toString("hex")}`;
-    const now = new Date().toISOString();
+    const tursoUser = (await UserRepository.findByUid(userId)) || (await UserRepository.findByEmail(userId));
+    const canonicalUserId = tursoUser?.uid || userId;
+    const rawRespStr = rawResponse ? (typeof rawResponse === "string" ? rawResponse : JSON.stringify(rawResponse)) : undefined;
 
-    const allTxs = (db?.transactions || []).concat(db?.wallet_transactions || []);
-    const existingTx = allTxs.find((t: any) => (t.reference && t.reference === ref) || (idempotencyKey && t.idempotencyKey === idempotencyKey));
-    if (existingTx) {
-      throw new Error(`Duplicate transaction reference detected (${ref}). Debit operation already processed.`);
-    }
-
-    try {
-      const existingSqlTx = await TransactionRepository.findByReference(ref);
-      if (existingSqlTx) {
-        throw new Error(`Duplicate transaction reference detected (${ref}). Debit operation already processed.`);
-      }
-    } catch (sqlDupErr: any) {
-      if (sqlDupErr?.message?.includes("Duplicate transaction")) throw sqlDupErr;
-    }
-
-    const user = (await usersStore.getUserByUid(userId)) || (db?.users ? db.users.find((u: any) => u.uid === userId || u.id === userId) : null);
-    const wallet = await this.getOrCreateWallet(db, userId);
-    if (!wallet) throw new Error("Wallet account not found.");
-    if (wallet.status !== "ACTIVE") throw new Error("Wallet is suspended or locked.");
-
-    const balanceBefore = wallet.balance;
-    const held = wallet.heldBalance || 0;
-    const available = balanceBefore - held;
-
-    if (available < amt) {
-      throw new Error(`Insufficient wallet balance. Available: ${formatNaira(available, true)}, Requested Debit: ${formatNaira(amt, true)}.`);
-    }
-
-    // Enforce atomic conditional debit in Turso SQL when wallet row exists in Turso
-    let newBal = wallet.balance - amt;
-    try {
-      const targetWalletId = wallet.walletId || `wal_${userId}`;
-      const tursoWalRes = await executeTurso(
-        `UPDATE wallets SET balance = balance - ?, total_debits = total_debits + ?, updated_at = ? WHERE (user_id = ? OR id = ? OR wallet_id = ?) AND (balance - COALESCE(held_balance, 0)) >= ? RETURNING balance;`,
-        [amt, amt, now, userId, targetWalletId, targetWalletId, amt]
-      );
-      if (tursoWalRes.rows && tursoWalRes.rows.length > 0) {
-        newBal = Number((tursoWalRes.rows[0] as any).balance);
-      } else {
-        const checkWal = await WalletRepository.findByUserId(userId);
-        if (checkWal) {
-          throw new Error(`Insufficient wallet balance during atomic debit for user ${userId}.`);
-        }
-      }
-      await UserRepository.updateBalance(userId, newBal).catch(() => {});
-      if (user?.uid && user.uid !== userId) {
-        await UserRepository.updateBalance(user.uid, newBal).catch(() => {});
-      }
-      if (user?.id && user.id !== userId) {
-        await UserRepository.updateBalance(user.id, newBal).catch(() => {});
-      }
-    } catch (uErr: any) {
-      if (uErr?.message?.includes("Insufficient wallet balance")) {
-        throw uErr;
-      }
-      console.warn(`[ServerWalletEngine] Turso atomic wallet debit note: ${uErr?.message || uErr}`);
-    }
-
-    wallet.balance = newBal;
-    wallet.currentBalance = newBal;
-    wallet.totalDebits = (wallet.totalDebits || 0) + amt;
-    wallet.updatedAt = now;
-    await walletsStore.updateWallet(wallet);
-
-    if (user) {
-      user.walletBalance = newBal;
-      await usersStore.updateUser(userId, { walletBalance: newBal }).catch(() => {});
-    }
-
-    const txResult: WalletTxRecord = {
-      id: txId,
-      transactionId: txId,
-      reference: ref,
-      userId,
-      userEmail: user?.email || "",
-      serviceName: serviceName || "Service Payment",
+    const atomicResult = await AtomicWalletOperations.debitWalletAtomic({
+      userId: canonicalUserId,
       amount: amt,
-      currency: "NGN",
-      fee,
-      walletBalanceBefore: balanceBefore,
-      walletBalanceAfter: newBal,
-      status: "SUCCESS",
+      reference: ref,
+      idempotencyKey: (idempotencyKey || ref).trim(),
+      serviceName,
+      serviceCategory: "SERVICES",
+      serviceType: type || "SERVICE_PAYMENT",
       provider,
-      description: description || `Payment for ${serviceName}`,
-      createdAt: now,
-      updatedAt: now,
-      recipientDetails,
-      type: type || "SERVICE_PAYMENT",
-      idempotencyKey,
       providerReference,
-      rawResponse,
-      token,
-      units,
-      pins,
-    };
+      description: description || `Payment for ${serviceName}`,
+      fee: parsedFee,
+      recipientDetails: recipientDetails || tursoUser?.email || undefined,
+      rawResponse: rawRespStr,
+      metadata: { type, recipientDetails, token, units, pins },
+    });
 
-    // ENFORCED TURSO SQL SYNC: Record transaction in Turso transactions table
-    try {
-      await TransactionRepository.create({
-        id: txId,
-        transaction_id: txId,
-        reference: ref,
-        idempotency_key: idempotencyKey || ref,
-        user_id: user?.uid || user?.id || userId,
-        wallet_id: wallet.walletId || `wal_${userId}`,
-        service_name: serviceName || "Service Payment",
-        service_category: "SERVICES",
-        service_type: "DEBIT",
-        amount: amt,
-        fee,
-        total_amount: amt + fee,
-        wallet_balance_before: balanceBefore,
-        wallet_balance_after: newBal,
-        status: "SUCCESS",
-        provider: provider || "System Admin",
-        recipient_details: recipientDetails || user?.email || null,
-        description: description || `Wallet Debited ₦${amt.toLocaleString()} for ${serviceName}`,
-        token,
-        units,
-        pins,
+    if (token || units || pins) {
+      await TransactionRepository.updateFields(atomicResult.txId, {
+        token: token ?? null,
+        units: units ?? null,
+        pins: pins ?? null,
       }).catch(() => {});
-    } catch (tErr) {
-      console.warn(`[ServerWalletEngine] Turso TransactionRepository create error: ${tErr}`);
     }
 
-    // ENFORCED TURSO SQL SYNC: Record double-entry financial ledger in Turso wallet_ledger table
-    try {
-      await LedgerRepository.recordEntry({
-        id: `led_${txId}`,
-        ledger_id: `led_${txId}`,
-        wallet_id: wallet.walletId || `wal_${userId}`,
-        user_id: user?.uid || user?.id || userId,
-        entry_type: "DEBIT",
-        amount: amt,
-        fee,
-        balance_before: balanceBefore,
-        balance_after: newBal,
-        reference: ref,
-        idempotency_key: idempotencyKey || ref,
-        service_name: serviceName || "Service Payment",
-        provider: provider || "System Admin",
-        description: description || `Wallet Debited ₦${amt.toLocaleString()}`,
-      }).catch(() => {});
-    } catch (lErr) {
-      console.warn(`[ServerWalletEngine] Turso LedgerRepository recordEntry error: ${lErr}`);
-    }
+    await AuditLogRepository.recordLog({
+      id: `aud_${atomicResult.txId}`,
+      user_id: atomicResult.userId,
+      action: "WALLET_TRANSACTION",
+      resource_type: "WALLET_DEBIT",
+      resource_id: atomicResult.txId,
+      status: "SUCCESS",
+      details: `Wallet Debited ₦${amt.toLocaleString()} for ${serviceName}. Ref: ${ref}. New Balance: ₦${atomicResult.newBalance.toLocaleString()}`,
+    }).catch(() => {});
 
-    // ENFORCED TURSO SQL & db.json SYNC: Record activity log for user wallet debit
-    try {
-      await AuditLogRepository.recordLog({
-        id: `aud_${txId}`,
-        user_id: user?.uid || user?.id || userId,
-        action: "WALLET_TRANSACTION",
-        resource_type: "WALLET_DEBIT",
-        resource_id: txId,
-        status: "SUCCESS",
-        details: `Wallet Debited ₦${amt.toLocaleString()} for ${serviceName || "Service Payment"}. Ref: ${ref}. New Balance: ₦${newBal.toLocaleString()}`,
-      }).catch(() => {});
-    } catch {}
-
-    if (db) {
-      if (!db.transactions) db.transactions = [];
-      if (!db.transactions.some((t: any) => t.id === txId)) db.transactions.push(txResult);
-      if (!db.wallet_transactions) db.wallet_transactions = [];
-      if (!db.wallet_transactions.some((t: any) => t.id === txId)) db.wallet_transactions.push(txResult);
-
-      if (db.wallets) {
-        const idx = db.wallets.findIndex((w: any) => w.userId === userId);
-        if (idx !== -1) db.wallets[idx] = { ...db.wallets[idx], ...wallet };
-        else db.wallets.push(wallet);
-      }
-      if (db.users) {
-        const uIdx = db.users.findIndex((u: any) => u.uid === userId || u.id === userId);
-        if (uIdx !== -1) db.users[uIdx].walletBalance = newBal;
-      }
-    }
+    const updatedWallet = await this.getOrCreateWallet(null, atomicResult.userId);
+    const txResult = mapTursoTxToRecord(
+      { ...atomicResult.transaction, token, units, pins },
+      tursoUser?.email || ""
+    );
 
     return {
       success: true,
-      wallet: {
-        userId: wallet.userId,
-        walletId: wallet.walletId,
-        balance: wallet.balance,
-        currentBalance: wallet.balance,
-        heldBalance: wallet.heldBalance || 0.0,
+      wallet: updatedWallet || {
+        userId: atomicResult.userId,
+        walletId: atomicResult.walletId,
+        balance: atomicResult.newBalance,
+        currentBalance: atomicResult.newBalance,
+        heldBalance: 0,
         currency: "NGN",
-        status: wallet.status,
-        walletStatus: wallet.status,
-        createdAt: wallet.createdAt,
-        updatedAt: wallet.updatedAt,
-        lastUpdated: wallet.updatedAt,
+        status: "ACTIVE",
+        walletStatus: "ACTIVE",
+        createdAt: atomicResult.transaction.created_at,
+        updatedAt: atomicResult.transaction.updated_at,
+        lastUpdated: atomicResult.transaction.updated_at,
       },
       transaction: txResult,
     };
   }
 
   /**
-   * Place a temporary hold on wallet balance before asynchronous processing.
+   * Place a temporary hold on wallet balance inside Turso ACID transaction.
    */
-  static async holdWalletBalance(db: any, params: {
+  static async holdWalletBalance(_db: any, params: {
     userId: string;
     amount: number;
     serviceName: string;
@@ -675,290 +448,121 @@ export class ServerWalletEngine {
       throw new Error("Invalid hold amount.");
     }
 
-    const ref = reference || "SML-HLD-" + Math.floor(100000 + Math.random() * 900000);
-    const txId = "tx_" + Math.random().toString(36).substring(2, 9);
-    const now = new Date().toISOString();
-
-    const user = (await usersStore.getUserByUid(userId)) || (db?.users ? db.users.find((u: any) => u.uid === userId || u.id === userId) : null);
-    const wallet = await this.getOrCreateWallet(db, userId);
-    if (!wallet) throw new Error("Wallet not found");
-
-    const balanceBefore = wallet.balance;
-    const held = wallet.heldBalance || 0;
-    const available = balanceBefore - held;
-    if (available < amt) {
-      throw new Error(`Insufficient wallet balance. Available: ${formatNaira(available, true)}, Required Hold: ${formatNaira(amt, true)}.`);
-    }
-
-    wallet.heldBalance = held + amt;
-    wallet.updatedAt = now;
-    await walletsStore.updateWallet(wallet);
-
-    const txResult: WalletTxRecord = {
-      id: txId,
-      transactionId: txId,
-      reference: ref,
+    const ref = (reference || `SML-HLD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`).trim();
+    const res = await AtomicWalletOperations.holdBalanceAtomic({
       userId,
-      userEmail: user?.email || "",
-      serviceName,
       amount: amt,
-      walletBalanceBefore: balanceBefore,
-      walletBalanceAfter: balanceBefore,
-      status: "PENDING",
+      reference: ref,
+      serviceName,
       provider,
       description: description || `Held ${formatNaira(amt)} for ${serviceName}`,
-      createdAt: now,
-      updatedAt: now,
-    };
+    });
 
-    if (db) {
-      if (!db.transactions) db.transactions = [];
-      if (!db.transactions.some((t: any) => t.id === txId)) db.transactions.push(txResult);
-      if (db.wallets) {
-        const wIdx = db.wallets.findIndex((w: any) => w.userId === userId);
-        if (wIdx !== -1) db.wallets[wIdx] = { ...db.wallets[wIdx], ...wallet };
-      }
-    }
-
-    return { wallet, transaction: txResult };
+    const wallet = await this.getOrCreateWallet(null, res.transaction.user_id);
+    const tx = mapTursoTxToRecord(res.transaction);
+    return { wallet, transaction: tx };
   }
 
   /**
-   * Release held balance (either commit debit on success or unhold on failure).
+   * Release held balance inside Turso ACID transaction (either commit debit on success or unhold on failure).
    */
-  static async releaseHeldBalance(db: any, params: {
+  static async releaseHeldBalance(_db: any, params: {
     userId: string;
     reference?: string;
     transactionId?: string;
     commitDebit: boolean;
   }) {
-    const { userId, reference, transactionId, commitDebit } = params;
-    const now = new Date().toISOString();
-
-    const wallet = await this.getOrCreateWallet(db, userId);
-    if (!wallet) throw new Error("Wallet not found");
-
-    if (!db?.transactions) db.transactions = [];
-    const txIndex = db.transactions.findIndex(
-      (t: any) =>
-        t.userId === userId &&
-        ((transactionId && (t.transactionId === transactionId || t.id === transactionId)) ||
-          (reference && t.reference === reference))
-    );
-
-    if (txIndex === -1) throw new Error("Held transaction record not found for this user.");
-
-    const tx = db.transactions[txIndex];
-    if (tx.status !== "PENDING") {
-      throw new Error(`Held transaction '${tx.reference || tx.id}' has already been finalized (${tx.status}).`);
-    }
-    const amt = Number(tx.amount);
-    if (isNaN(amt) || amt <= 0) {
-      throw new Error("Invalid held transaction amount.");
-    }
-    const balanceBefore = wallet.balance;
-    const newHeld = Math.max(0, (wallet.heldBalance || 0) - amt);
-
-    if (commitDebit) {
-      if (wallet.balance < amt) {
-        throw new Error("Insufficient wallet balance to commit held transaction.");
-      }
-      const newBal = wallet.balance - amt;
-      wallet.heldBalance = newHeld;
-      wallet.balance = newBal;
-      wallet.currentBalance = newBal;
-      wallet.totalDebits = (wallet.totalDebits || 0) + amt;
-      wallet.updatedAt = now;
-
-      const user = (await usersStore.getUserByUid(userId)) || (db?.users ? db.users.find((u: any) => u.uid === userId || u.id === userId) : null);
-      if (user) {
-        user.walletBalance = newBal;
-        await usersStore.updateUser(userId, { walletBalance: newBal }).catch(() => {});
-      }
-
-      try {
-        await UserRepository.updateBalance(userId, newBal).catch(() => {});
-        await executeTurso(
-          `UPDATE wallets SET balance = ?, held_balance = ?, total_debits = total_debits + ?, updated_at = ? WHERE user_id = ? OR wallet_id = ?;`,
-          [newBal, newHeld, amt, now, userId, wallet.walletId || `wal_${userId}`]
-        ).catch(() => {});
-      } catch {}
-
-      tx.status = "SUCCESS";
-      tx.walletBalanceBefore = balanceBefore;
-      tx.walletBalanceAfter = newBal;
-    } else {
-      wallet.heldBalance = newHeld;
-      tx.status = "FAILED";
-    }
-
-    tx.updatedAt = now;
-    await walletsStore.updateWallet(wallet);
-
+    const res = await AtomicWalletOperations.releaseHoldAtomic(params);
+    const wallet = await this.getOrCreateWallet(null, res.transaction.user_id);
+    const tx = mapTursoTxToRecord(res.transaction);
     return { wallet, transaction: tx };
   }
 
   /**
-   * Reverse a completed transaction safely.
+   * Reverse a completed transaction safely inside Turso ACID transaction.
    */
-  static async reverseTransaction(db: any, params: {
+  static async reverseTransaction(_db: any, params: {
     userId: string;
     transactionId: string;
     reason?: string;
   }) {
-    const { userId, transactionId, reason } = params;
-    const now = new Date().toISOString();
+    const res = await AtomicWalletOperations.reverseTransactionAtomic(params);
 
-    const wallet = await this.getOrCreateWallet(db, userId);
-    if (!wallet) throw new Error("Wallet not found");
-
-    if (!db?.transactions) db.transactions = [];
-    const txIndex = db.transactions.findIndex(
-      (t: any) => (t.transactionId === transactionId || t.id === transactionId) && t.userId === userId
-    );
-
-    if (txIndex === -1) throw new Error("Transaction record not found for reversal");
-
-    const origTx = db.transactions[txIndex];
-    if (origTx.status === "REVERSED") {
-      throw new Error("Transaction has already been reversed");
-    }
-
-    const amt = origTx.amount;
-    const balanceBefore = wallet.balance;
-    const newBal = wallet.balance + amt;
-
-    wallet.balance = newBal;
-    wallet.currentBalance = newBal;
-    wallet.totalDebits = Math.max(0, (wallet.totalDebits || 0) - amt);
-    wallet.updatedAt = now;
-    await walletsStore.updateWallet(wallet);
-
-    const user = (await usersStore.getUserByUid(userId)) || (db?.users ? db.users.find((u: any) => u.uid === userId || u.id === userId) : null);
-    if (user) {
-      user.walletBalance = newBal;
-      await usersStore.updateUser(userId, { walletBalance: newBal }).catch(() => {});
-    }
-
-    origTx.status = "REVERSED";
-    origTx.updatedAt = now;
-
-    const revRef = "SML-REV-" + transactionId;
-    const revId = "tx_rev_" + Math.random().toString(36).substring(2, 9);
-
-    const revTxResult: WalletTxRecord = {
-      id: revId,
-      transactionId: revId,
-      reference: revRef,
-      userId,
-      userEmail: user?.email || "",
-      serviceName: `Reversal: ${origTx.serviceName || origTx.description}`,
-      amount: amt,
-      walletBalanceBefore: balanceBefore,
-      walletBalanceAfter: newBal,
+    await AuditLogRepository.recordLog({
+      id: `aud_${res.reversalTransaction.id}`,
+      user_id: res.reversalTransaction.user_id,
+      action: "WALLET_TRANSACTION",
+      resource_type: "WALLET_REVERSAL",
+      resource_id: res.reversalTransaction.id,
       status: "SUCCESS",
-      provider: "SmartLink Refund Engine",
-      description: `Reversal for Tx #${origTx.reference}. Reason: ${reason || "Service reversal"}`,
-      createdAt: now,
-      updatedAt: now,
-    };
+      details: `Wallet Reversal ₦${Number(res.reversalTransaction.amount || 0).toLocaleString()} for Tx #${res.originalTransaction.reference}. Reason: ${params.reason || "Service reversal"}. New Balance: ₦${res.newBalance.toLocaleString()}`,
+    }).catch(() => {});
 
-    // ENFORCED TURSO SQL & db.json SYNC: Record activity log for wallet transaction reversal
-    try {
-      await AuditLogRepository.recordLog({
-        id: `aud_${revId}`,
-        user_id: user?.uid || user?.id || userId,
-        action: "WALLET_TRANSACTION",
-        resource_type: "WALLET_REVERSAL",
-        resource_id: revId,
-        status: "SUCCESS",
-        details: `Wallet Reversal ₦${amt.toLocaleString()} for Tx #${origTx.reference}. Reason: ${reason || "Service reversal"}. New Balance: ₦${newBal.toLocaleString()}`,
-      }).catch(() => {});
-    } catch {}
-
-    if (db) {
-      if (!db.transactions) db.transactions = [];
-      const idx = db.transactions.findIndex((t: any) => t.id === transactionId || t.transactionId === transactionId);
-      if (idx !== -1) db.transactions[idx] = { ...db.transactions[idx], ...origTx };
-      if (!db.transactions.some((t: any) => t.id === revTxResult.id)) db.transactions.push(revTxResult);
-
-      if (db.wallets) {
-        const wIdx = db.wallets.findIndex((w: any) => w.userId === userId);
-        if (wIdx !== -1) db.wallets[wIdx] = { ...db.wallets[wIdx], ...wallet };
-      }
-      if (db.users) {
-        const uIdx = db.users.findIndex((u: any) => u.uid === userId || u.id === userId);
-        if (uIdx !== -1) db.users[uIdx].walletBalance = newBal;
-      }
-    }
-
+    const wallet = await this.getOrCreateWallet(null, res.reversalTransaction.user_id);
     return {
       wallet,
-      originalTransaction: origTx,
-      reversalTransaction: revTxResult,
+      originalTransaction: mapTursoTxToRecord(res.originalTransaction),
+      reversalTransaction: mapTursoTxToRecord(res.reversalTransaction),
     };
   }
 
   /**
-   * Fetch transaction history for a user.
+   * Fetch transaction history for a user strictly from Turso SQL.
    */
-  static getTransactionHistory(db: any, userId: string, filters?: { limit?: number; offset?: number; type?: string; status?: string }) {
-    if (!db?.transactions) return [];
-
-    let txs = db.transactions.filter((tx: any) => tx.userId === userId);
-
-    if (filters?.status) txs = txs.filter((tx: any) => tx.status === filters.status);
-    if (filters?.type) txs = txs.filter((tx: any) => tx.type === filters.type || tx.serviceName === filters.type);
-
-    txs.sort((a: any, b: any) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-
-    if (filters?.limit) {
-      const offset = filters.offset || 0;
-      txs = txs.slice(offset, offset + filters.limit);
-    }
-
-    return txs.map((t: any) => ({
-      transactionId: t.transactionId || t.id,
-      id: t.id || t.transactionId,
-      reference: t.reference,
-      userId: t.userId,
-      userEmail: t.userEmail,
-      serviceName: t.serviceName || t.description || t.type,
-      amount: t.amount,
-      fee: t.fee || 0,
-      walletBalanceBefore: t.walletBalanceBefore ?? t.amount,
-      walletBalanceAfter: t.walletBalanceAfter ?? t.amount,
-      status: t.status,
-      provider: t.provider || "SmartLink",
-      description: t.description,
-      createdAt: t.createdAt,
-      updatedAt: t.updatedAt || t.createdAt,
-      type: t.type,
-      recipientDetails: t.recipientDetails,
-    }));
+  static async getTransactionHistory(_db: any, userId: string, filters?: { limit?: number; offset?: number; type?: string; status?: string }) {
+    if (!userId) return [];
+    const tursoRes = await TransactionRepository.listFiltered({
+      userId,
+      status: filters?.status,
+      type: filters?.type,
+      limit: filters?.limit || 100,
+      offset: filters?.offset || 0,
+    });
+    return (tursoRes.transactions || []).map((t) => mapTursoTxToRecord(t));
   }
 
   /**
-   * Get wallet balance for a user.
+   * Get authoritative wallet balance directly from Turso SQL.
    */
   static async getWalletBalance(db: any, userId: string) {
     if (!userId) return { error: "User ID required" };
 
     const wallet = await ServerWalletEngine.getOrCreateWallet(db, userId);
     if (wallet) {
-      const balance = wallet.balance ?? wallet.currentBalance ?? 0;
+      const balance = Number(wallet.balance ?? wallet.currentBalance ?? 0);
+      const held = Number(wallet.heldBalance || 0);
       return {
         balance,
         currentBalance: balance,
-        availableBalance: balance - (wallet.heldBalance || 0),
-        heldBalance: wallet.heldBalance || 0,
+        availableBalance: Math.max(0, balance - held),
+        heldBalance: held,
         currency: wallet.currency || "NGN",
         userId: wallet.userId || userId,
         status: wallet.status || "ACTIVE",
-        walletStatus: wallet.walletStatus || "ACTIVE",
+        walletStatus: wallet.walletStatus || wallet.status || "ACTIVE",
         updatedAt: wallet.updatedAt || new Date().toISOString(),
       };
     }
+
+    // Fallback check directly in Turso wallets table if getOrCreateWallet returned null
+    try {
+      const row = await WalletRepository.findByUserId(userId);
+      if (row) {
+        const balance = Number(row.balance || 0);
+        const held = Number(row.held_balance || 0);
+        return {
+          balance,
+          currentBalance: balance,
+          availableBalance: Math.max(0, balance - held),
+          heldBalance: held,
+          currency: row.currency || "NGN",
+          userId: row.user_id || userId,
+          status: row.status || "ACTIVE",
+          walletStatus: row.status || "ACTIVE",
+          updatedAt: row.updated_at || new Date().toISOString(),
+        };
+      }
+    } catch {}
 
     return { balance: 0, currentBalance: 0, availableBalance: 0, heldBalance: 0, currency: "NGN", userId, status: "ACTIVE", walletStatus: "ACTIVE" };
   }
@@ -978,8 +582,8 @@ export class ServerWalletEngine {
       };
     }
     const balInfo = await ServerWalletEngine.getWalletBalance(db, userId);
-    const balance = balInfo.balance || 0;
-    if (balance >= amount) {
+    const balance = balInfo.availableBalance ?? balInfo.balance ?? 0;
+    if (balance >= amount && valResult.errorCode !== "WALLET_SUSPENDED") {
       return {
         valid: true,
         balance,

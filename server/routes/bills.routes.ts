@@ -33,7 +33,8 @@ import * as usersStore from "../../src/services/usersStore";
 import * as walletsStore from "../../src/services/walletsStore";
 import * as securityStore from "../../src/services/securityStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
-import { ServicePriceRepository, AuditLogRepository } from "../turso/repositories";
+import { ServicePriceRepository, AuditLogRepository, TransactionRepository } from "../turso/repositories";
+import { executeTurso } from "../turso/client";
 import { sanitizeErrorMessage, sanitizeUserDescription } from "../../src/utils/providerSanitizer";
 
 
@@ -1130,7 +1131,7 @@ app.post("/api/bills/pay", async (req, res) => {
   // 4. Handle Failure: Refund debit immediately and do not fabricate token/PIN (Requirement 3)
   if (!execRes.success) {
     try {
-      await ServerWalletEngine.creditWallet(db, {
+      await ServerWalletEngine.creditWallet(null, {
         userId: effectiveUserId,
         amount: totalDeduction,
         serviceName: `Bill Payment Refund - ${category}`,
@@ -1143,61 +1144,32 @@ app.post("/api/bills/pay", async (req, res) => {
       console.error("Wallet refund error during failed provider call:", refundErr);
     }
 
-    // Store failed receipt record
-    if (!db.receipts) db.receipts = [];
-    const failedReceipt = {
-      id: `rcp_${Date.now()}`,
-      receiptId,
-      reference: smartlinkReference,
-      smartlinkReference,
-      providerReference: execRes.providerReference || `PROV-${activeProvider.id || providerCode}-FAILED`,
-      userId: effectiveUserId,
-      service: category,
-      serviceTitle: `Bill Payment (${userFacingProviderName}) - FAILED`,
-      amount: effectiveAmount,
-      charge: safeCharge,
-      amountPaid: effectiveAmount,
-      totalDeducted: totalDeduction,
+    await TransactionRepository.updateFields(smartlinkReference, {
       status: "FAILED",
-      portal: userFacingProviderName,
-      customerId: customerId || phoneNumber,
-      customerName: customerName || "Customer",
-      errorReason: sanitizeErrorMessage(execRes.error || execRes.message),
-      timestamp: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-    };
-    db.receipts.unshift(failedReceipt);
+      provider_reference: execRes.providerReference || `PROV-${activeProvider.id || providerCode}-FAILED`,
+      raw_response: JSON.stringify({
+        receiptId,
+        errorReason: sanitizeErrorMessage(execRes.error || execRes.message),
+      }),
+    }).catch(() => {});
 
-    // Store failure notification
-    if (!db.notifications) db.notifications = [];
-    db.notifications.unshift({
-      id: "NOTIF_" + Date.now(),
-      notificationId: "NOTIF_" + Date.now(),
-      userId: effectiveUserId,
-      title: `${category} Bill Payment Unsuccessful`,
-      body: `Your payment of ₦${totalDeduction.toLocaleString("en-NG", { minimumFractionDigits: 2 })} for ${category} could not be completed at this time. Your wallet balance has been refunded.`,
-      reference: smartlinkReference,
-      read: false,
-      type: "BILL_PAYMENT",
-      createdAt: new Date().toISOString(),
-    });
-
-    // Store activity log
-    if (!db.activityLogs) db.activityLogs = [];
-    db.activityLogs.unshift({
-      id: "ACT_" + Date.now(),
-      activityId: "ACT_" + Date.now(),
+    await notificationsStore.createNotification({
       userId: effectiveUserId,
       userEmail: debitRes.wallet?.userEmail || "",
-      activityType: "BILL_PAYMENT",
-      action: "BILL_PAYMENT_FAILED",
-      description: `Unsuccessful payment of ₦${totalDeduction.toLocaleString()} for ${category}. Refunded to wallet.`,
-      status: "FAILED",
-      ipAddress: "127.0.0.1",
-      timestamp: new Date().toISOString(),
-    });
+      title: `${category} Bill Payment Unsuccessful`,
+      message: `Your payment of ₦${totalDeduction.toLocaleString("en-NG", { minimumFractionDigits: 2 })} for ${category} could not be completed at this time. Your wallet balance has been refunded.`,
+      reference: smartlinkReference,
+      type: "BILL_PAYMENT",
+    }).catch(() => {});
 
-    writeDB(db);
+    await AuditLogRepository.recordLog({
+      user_id: effectiveUserId,
+      action: "BILL_PAYMENT_FAILED",
+      resource_type: "BILL_PAYMENT",
+      resource_id: smartlinkReference,
+      status: "FAILURE",
+      details: `Unsuccessful payment of ₦${totalDeduction.toLocaleString()} for ${category}. Refunded to wallet.`,
+    }).catch(() => {});
 
     return res.status(400).json({
       success: false,
@@ -1213,63 +1185,39 @@ app.post("/api/bills/pay", async (req, res) => {
   const realUnits = execRes.units;
   const realPins = execRes.pins;
 
-  // Store receipt record
-  if (!db.receipts) db.receipts = [];
-  const receiptRecord = {
-    id: `rcp_${Date.now()}`,
-    receiptId,
-    reference: smartlinkReference,
-    smartlinkReference,
-    providerReference: realProviderReference,
-    userId: effectiveUserId,
-    service: category,
-    serviceTitle: `Bill Payment (${userFacingProviderName})`,
-    amount: effectiveAmount,
-    charge: safeCharge,
-    amountPaid: effectiveAmount,
-    totalDeducted: totalDeduction,
-    status: "SUCCESSFUL",
-    portal: userFacingProviderName,
-    customerId: customerId || phoneNumber,
-    customerName: customerName || "Customer",
-    token: realToken,
-    units: realUnits,
-    pins: realPins,
-    timestamp: new Date().toISOString(),
-    createdAt: new Date().toISOString(),
-  };
-  db.receipts.unshift(receiptRecord);
+  await TransactionRepository.updateFields(smartlinkReference, {
+    status: "SUCCESS",
+    provider_reference: realProviderReference,
+    token: realToken ? String(realToken) : null,
+    units: realUnits ? String(realUnits) : null,
+    pins: realPins ? (typeof realPins === "string" ? realPins : JSON.stringify(realPins)) : null,
+    raw_response: JSON.stringify({
+      receiptId,
+      customerId: customerId || phoneNumber,
+      customerName: customerName || "Customer",
+      token: realToken,
+      units: realUnits,
+      pins: realPins,
+    }),
+  }).catch(() => {});
 
-  // Store notification record
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: "NOTIF_" + Date.now(),
-    notificationId: "NOTIF_" + Date.now(),
-    userId: effectiveUserId,
-    title: `${category} Bill Payment Successful`,
-    body: `Your payment of ₦${totalDeduction.toLocaleString("en-NG", { minimumFractionDigits: 2 })} for ${userFacingProviderName} [Ref: ${smartlinkReference}] was completed successfully.`,
-    reference: smartlinkReference,
-    read: false,
-    type: "BILL_PAYMENT",
-    createdAt: new Date().toISOString(),
-  });
-
-  // Store activity log
-  if (!db.activityLogs) db.activityLogs = [];
-  db.activityLogs.unshift({
-    id: "ACT_" + Date.now(),
-    activityId: "ACT_" + Date.now(),
+  await notificationsStore.createNotification({
     userId: effectiveUserId,
     userEmail: debitRes.wallet?.userEmail || "",
-    activityType: "BILL_PAYMENT",
-    action: "BILL_PAYMENT_SUCCESS",
-    description: `Paid ₦${totalDeduction.toLocaleString()} for ${category} (${activeProvider.name || providerCode}) Target: ${customerId || phoneNumber}`,
-    status: "SUCCESS",
-    ipAddress: "127.0.0.1",
-    timestamp: new Date().toISOString(),
-  });
+    title: `${category} Bill Payment Successful`,
+    message: `Your payment of ₦${totalDeduction.toLocaleString("en-NG", { minimumFractionDigits: 2 })} for ${userFacingProviderName} [Ref: ${smartlinkReference}] was completed successfully.`,
+    reference: smartlinkReference,
+    type: "BILL_PAYMENT",
+  }).catch(() => {});
 
-  writeDB(db);
+  await AuditLogRepository.recordLog({
+    user_id: effectiveUserId,
+    action: "BILL_PAYMENT_SUCCESS",
+    resource_type: "BILL_PAYMENT",
+    resource_id: smartlinkReference,
+    status: "SUCCESS",
+    details: `Paid ₦${totalDeduction.toLocaleString()} for ${category} (${activeProvider.name || providerCode}) Target: ${customerId || phoneNumber}`,
+  }).catch(() => {});
 
   res.json({
     success: true,
@@ -1295,45 +1243,88 @@ app.post("/api/bills/pay", async (req, res) => {
   });
 });
 
-// Bill Payment History Endpoint
+// Bill Payment History Endpoint (100% Turso)
 app.get("/api/bills/history", async (req, res) => {
   const userId = req.query.userId as string;
   if (!userId) {
     return res.status(400).json({ error: "User ID is required." });
   }
 
-  const db = readDB();
-
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden" });
   }
 
-  const txs = (db.transactions || []).filter(
-    (t: any) =>
-      t.userId === userId &&
-      (t.type === "BILL_PAYMENT" ||
-        t.service === "BILL_PAYMENT" ||
-        t.service === "VTU_AIRTIME" ||
-        t.service === "VTU_DATA" ||
-        t.service === "UTILITY_ELECTRICITY" ||
-        t.service === "CABLE_TV" ||
-        t.description?.toLowerCase().includes("bill"))
-  );
+  const tursoRows = await TransactionRepository.findByUserId(userId, 500, 0).catch(() => []);
+  const txs = (tursoRows || [])
+    .filter((t: any) => {
+      const cat = String(t.service_category || "").toUpperCase();
+      const stype = String(t.service_type || "").toUpperCase();
+      const sname = String(t.service_name || "").toUpperCase();
+      const desc = String(t.description || "").toLowerCase();
+      return (
+        cat === "VTU" ||
+        cat === "BILLS" ||
+        stype.includes("BILL") ||
+        stype.includes("VTU") ||
+        stype.includes("DATA") ||
+        stype.includes("ELECTRICITY") ||
+        stype.includes("CABLE") ||
+        sname.includes("DATA") ||
+        sname.includes("ELECTRIC") ||
+        sname.includes("CABLE") ||
+        desc.includes("bill")
+      );
+    })
+    .map((t: any) => ({
+      id: t.id,
+      transactionId: t.transaction_id || t.id,
+      reference: t.reference,
+      userId: t.user_id,
+      type: t.service_type,
+      service: t.service_name,
+      category: t.service_category,
+      amount: Number(t.amount || 0),
+      fee: Number(t.fee || 0),
+      totalAmount: Number(t.total_amount || t.amount || 0),
+      status: t.status,
+      provider: t.provider,
+      providerReference: t.provider_reference,
+      description: t.description,
+      token: t.token,
+      units: t.units,
+      pins: t.pins,
+      createdAt: t.created_at,
+    }));
 
   res.json({ success: true, history: txs });
 });
 
-// Admin Bill Payment Performance Stats
+// Admin Bill Payment Performance Stats (100% Turso)
 app.get("/api/admin/bills/stats", requireAdmin, async (req, res) => {
-  const db = readDB();
-  const allTxns = (db.transactions || []).filter(
-    (t: any) => t.type === "BILL_PAYMENT" || t.service === "BILL_PAYMENT" || t.description?.toLowerCase().includes("bill")
-  );
+  const rowsRes = await executeTurso(`SELECT * FROM transactions ORDER BY created_at DESC LIMIT 2000;`).catch(() => ({ rows: [] }));
+  const allTxns = ((rowsRes.rows || []) as any[]).filter((t: any) => {
+    const cat = String(t.service_category || "").toUpperCase();
+    const stype = String(t.service_type || "").toUpperCase();
+    const desc = String(t.description || "").toLowerCase();
+    return (
+      cat === "VTU" ||
+      cat === "BILLS" ||
+      stype.includes("BILL") ||
+      stype.includes("VTU") ||
+      stype.includes("DATA") ||
+      stype.includes("ELECTRICITY") ||
+      stype.includes("CABLE") ||
+      desc.includes("bill")
+    );
+  });
 
   const totalPayments = allTxns.length;
-  const totalVolume = allTxns.reduce((sum: number, t: any) => sum + (t.amount || 0), 0);
-  const successCount = allTxns.filter((t: any) => t.status === "SUCCESSFUL" || t.status === "SUCCESS" || t.status === "COMPLETED").length;
+  const totalVolume = allTxns.reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+  const successCount = allTxns.filter((t: any) => {
+    const s = String(t.status || "").toUpperCase();
+    return s === "SUCCESSFUL" || s === "SUCCESS" || s === "COMPLETED";
+  }).length;
   const successRate = totalPayments > 0 ? parseFloat(((successCount / totalPayments) * 100).toFixed(1)) : 100;
   const failureRate = totalPayments > 0 ? parseFloat((100 - successRate).toFixed(1)) : 0;
 
@@ -1343,9 +1334,10 @@ app.get("/api/admin/bills/stats", requireAdmin, async (req, res) => {
 
   allTxns.forEach((t: any) => {
     const amt = Number(t.amount) || 0;
-    const cat = t.category || t.service || "UNCATEGORIZED";
-    const prov = t.provider || t.providerName || "DEFAULT_PROVIDER";
-    const isSuccess = t.status === "SUCCESSFUL" || t.status === "SUCCESS" || t.status === "COMPLETED";
+    const cat = t.service_category || t.service_type || "UNCATEGORIZED";
+    const prov = t.provider || "DEFAULT_PROVIDER";
+    const s = String(t.status || "").toUpperCase();
+    const isSuccess = s === "SUCCESSFUL" || s === "SUCCESS" || s === "COMPLETED";
 
     revenueByCategory[cat] = (revenueByCategory[cat] || 0) + amt;
     revenueByProvider[prov] = (revenueByProvider[prov] || 0) + amt;
@@ -1356,7 +1348,7 @@ app.get("/api/admin/bills/stats", requireAdmin, async (req, res) => {
     providerStatsMap[prov].total += 1;
     if (isSuccess) providerStatsMap[prov].success += 1;
     else providerStatsMap[prov].failed += 1;
-    providerStatsMap[prov].totalTimeMs += Number(t.responseTime) || 1200;
+    providerStatsMap[prov].totalTimeMs += 1200;
   });
 
   const providerPerformance = Object.keys(providerStatsMap).map((prov) => {

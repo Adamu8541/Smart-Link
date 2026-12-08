@@ -1,17 +1,13 @@
 /**
  * SmartLink Unified Transactions & Wallet Synchronization Service
  *
- * Provides unified, authoritative retrieval and atomic recording of wallet transactions
- * across Turso libSQL/SQLite database, in-memory caches, and local db.json storage.
- * Guarantees that transactions are never lost or hidden on the customer dashboard.
+ * Strictly Turso-backed retrieval and authoritative balance synchronization
+ * across Turso SQL (`transactions`, `wallets`, `users`).
  */
 
 import { executeTurso } from "../turso/client";
-import { TransactionRepository, UserRepository, LedgerRepository, VirtualAccountRepository } from "../turso/repositories/index";
-import { walletsStore } from "../../src/services/walletsStore";
+import { TransactionRepository, UserRepository, WalletRepository } from "../turso/repositories/index";
 import * as usersStore from "../../src/services/usersStore";
-import { createNotification } from "../../src/services/notificationsStore";
-import { formatNaira } from "../../src/utils/formatUtils";
 
 export interface NormalizedTransaction {
   id: string;
@@ -54,20 +50,20 @@ export interface NormalizedTransaction {
 }
 
 /**
- * Normalizes any transaction record (from Turso SQL row, in-memory object, or webhook result)
+ * Normalizes any transaction record (from Turso SQL row or service object)
  * into a complete, standard object supporting both camelCase and snake_case properties.
  */
 export function normalizeTransactionRecord(raw: any): NormalizedTransaction {
   if (!raw) return raw;
 
-  const id = String(raw.id || raw.transaction_id || raw.transactionId || `tx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
+  const id = String(raw.id || raw.transaction_id || raw.transactionId || `tx_${Date.now()}`);
   const transactionId = String(raw.transaction_id || raw.transactionId || id);
   const reference = String(raw.reference || raw.idempotency_key || raw.idempotencyKey || id);
   const userId = String(raw.userId || raw.user_id || raw.uid || "");
   const userEmail = String(raw.userEmail || raw.email || raw.recipientDetails || raw.recipient_details || "");
   const serviceName = String(raw.serviceName || raw.service_name || raw.service || raw.description || "Transaction");
   const type = String(raw.type || raw.service_type || raw.serviceType || raw.service_category || "GENERAL");
-  const status = (String(raw.status || "SUCCESS").toUpperCase() as any);
+  const status = String(raw.status || "SUCCESS").toUpperCase() as any;
   const amount = typeof raw.amount === "number" ? raw.amount : parseFloat(String(raw.amount || 0)) || 0;
   const fee = typeof raw.fee === "number" ? raw.fee : parseFloat(String(raw.fee || 0)) || 0;
   const totalAmount = typeof raw.total_amount === "number" ? raw.total_amount : (typeof raw.totalAmount === "number" ? raw.totalAmount : amount + fee);
@@ -132,32 +128,30 @@ export interface TransactionFilterOptions {
 }
 
 /**
- * Retrieve unified transactions for a specific user across Turso SQL, memory cache, and db.json.
- * Guarantees zero-loss: combines all data sources, normalizes fields, and deduplicates.
+ * Retrieve unified transactions for a specific user strictly from Turso SQL `transactions`.
  */
 export async function getUnifiedUserTransactions(
-  db: any,
+  _db: any,
   userId: string,
   options?: TransactionFilterOptions
 ): Promise<NormalizedTransaction[]> {
   if (!userId) return [];
 
   const targetIds = new Set<string>();
-  targetIds.add(userId);
+  targetIds.add(String(userId).trim());
 
-  // Resolve user to also match alternative ID/UID/Email
   try {
-    const user = (await usersStore.getUserById(userId)) || (await usersStore.getUserByUid(userId));
+    const user =
+      (await usersStore.getUserByUid(userId)) ||
+      (await usersStore.getUserByEmail(userId));
     if (user) {
-      if (user.uid) targetIds.add(user.uid);
-      if (user.id) targetIds.add(user.id);
-      if (user.email) targetIds.add(user.email.toLowerCase());
+      if (user.uid) targetIds.add(String(user.uid));
+      if (user.id) targetIds.add(String(user.id));
     }
   } catch {}
 
   const txMap = new Map<string, NormalizedTransaction>();
 
-  // 1. Fetch from Turso SQL transactions table
   try {
     for (const uid of Array.from(targetIds)) {
       const sqlRows = await TransactionRepository.findByUserId(uid, 500, 0);
@@ -175,73 +169,55 @@ export async function getUnifiedUserTransactions(
     console.warn(`[UnifiedTransactions] Turso query note: ${err?.message}`);
   }
 
-  // 2. Fetch from in-memory / JSON db.transactions & db.wallet_transactions
-  const memList = (db?.transactions || []).concat(db?.wallet_transactions || []);
-  for (const item of memList) {
-    const itemUserId = String(item.userId || item.user_id || item.uid || "");
-    const itemEmail = String(item.userEmail || item.email || "").toLowerCase();
-
-    const matchesUser =
-      targetIds.has(itemUserId) ||
-      (itemEmail && targetIds.has(itemEmail));
-
-    if (matchesUser) {
-      const norm = normalizeTransactionRecord(item);
-      const key = norm.reference || norm.id || norm.transactionId;
-      if (key && !txMap.has(key)) {
-        txMap.set(key, norm);
-      }
-    }
-  }
-
-  // Convert map to array and sort descending by date
   let result = Array.from(txMap.values());
   result.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
 
-  // Apply filters
   if (options?.status && options.status !== "ALL") {
-    result = result.filter(t => t.status === options.status);
+    result = result.filter((t) => t.status === options.status);
   }
 
   if (options?.type && options.type !== "ALL") {
     const tReq = options.type.toUpperCase();
-    result = result.filter(t =>
-      t.type.toUpperCase() === tReq ||
-      t.service_type.toUpperCase() === tReq ||
-      t.serviceCategory.toUpperCase() === tReq ||
-      t.serviceName.toUpperCase().includes(tReq)
+    result = result.filter(
+      (t) =>
+        t.type.toUpperCase() === tReq ||
+        t.service_type.toUpperCase() === tReq ||
+        t.serviceCategory.toUpperCase() === tReq ||
+        t.serviceName.toUpperCase().includes(tReq)
     );
   }
 
   if (options?.serviceType && options.serviceType !== "ALL") {
     const stReq = options.serviceType.toUpperCase();
-    result = result.filter(t =>
-      t.type.toUpperCase() === stReq ||
-      t.service_type.toUpperCase() === stReq ||
-      t.serviceName.toUpperCase().includes(stReq) ||
-      t.description.toUpperCase().includes(stReq)
+    result = result.filter(
+      (t) =>
+        t.type.toUpperCase() === stReq ||
+        t.service_type.toUpperCase() === stReq ||
+        t.serviceName.toUpperCase().includes(stReq) ||
+        t.description.toUpperCase().includes(stReq)
     );
   }
 
   if (options?.searchQuery) {
     const q = options.searchQuery.toLowerCase();
-    result = result.filter(t =>
-      t.reference.toLowerCase().includes(q) ||
-      t.description.toLowerCase().includes(q) ||
-      t.serviceName.toLowerCase().includes(q) ||
-      (t.recipientDetails && t.recipientDetails.toLowerCase().includes(q)) ||
-      t.provider.toLowerCase().includes(q)
+    result = result.filter(
+      (t) =>
+        t.reference.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.serviceName.toLowerCase().includes(q) ||
+        (t.recipientDetails && t.recipientDetails.toLowerCase().includes(q)) ||
+        t.provider.toLowerCase().includes(q)
     );
   }
 
   if (options?.startDate) {
     const startMs = new Date(options.startDate).getTime();
-    result = result.filter(t => new Date(t.createdAt).getTime() >= startMs);
+    result = result.filter((t) => new Date(t.createdAt).getTime() >= startMs);
   }
 
   if (options?.endDate) {
     const endMs = new Date(options.endDate).getTime();
-    result = result.filter(t => new Date(t.createdAt).getTime() <= endMs);
+    result = result.filter((t) => new Date(t.createdAt).getTime() <= endMs);
   }
 
   if (options?.offset || options?.limit) {
@@ -250,93 +226,43 @@ export async function getUnifiedUserTransactions(
     result = result.slice(offset, offset + limit);
   }
 
-  // Sync back into memory db.transactions so downstream synchronous routines also find them
-  if (db && Array.isArray(db.transactions)) {
-    for (const tx of result) {
-      if (!db.transactions.some((t: any) => (t.reference && t.reference === tx.reference) || t.id === tx.id)) {
-        db.transactions.unshift(tx);
-      }
-    }
-  }
-
   return result;
 }
 
 /**
- * Ensures complete synchronization of user wallet balance across:
- * - Turso SQL users.wallet_balance
- * - Turso SQL wallets.balance
- * - walletsStore
- * - usersStore
- * - db.json users & wallets
+ * Ensures authoritative synchronization of user wallet balance strictly inside Turso SQL (`wallets` + `users`).
  */
-export async function syncAuthoritativeWalletBalance(db: any, userId: string): Promise<number> {
+export async function syncAuthoritativeWalletBalance(_db: any, userId: string): Promise<number> {
   if (!userId) return 0;
 
+  let canonicalUid = userId;
   let authoritativeBal: number | null = null;
 
-  // 1. Check Turso SQL wallets table (primary authoritative ledger)
   try {
-    const walRes = await executeTurso(`SELECT balance FROM wallets WHERE user_id = ? OR wallet_id = ? LIMIT 1;`, [userId, `wal_${userId}`]);
-    if (walRes.rows && walRes.rows.length > 0) {
-      const raw = (walRes.rows[0] as any).balance;
-      if (typeof raw === "number" && !isNaN(raw)) {
-        authoritativeBal = raw;
-      }
+    const tursoUser =
+      (await UserRepository.findByUid(userId)) ||
+      (await UserRepository.findByEmail(userId));
+    if (tursoUser?.uid) {
+      canonicalUid = tursoUser.uid;
+    }
+
+    const tursoWallet = await WalletRepository.findByUserId(canonicalUid);
+    if (tursoWallet && typeof tursoWallet.balance === "number" && !isNaN(tursoWallet.balance)) {
+      authoritativeBal = Number(tursoWallet.balance);
+    } else if (tursoUser && typeof tursoUser.wallet_balance === "number" && !isNaN(tursoUser.wallet_balance)) {
+      authoritativeBal = Number(tursoUser.wallet_balance);
     }
   } catch {}
-
-  // 2. Fallback to Turso SQL users table only if wallet row doesn't exist
-  if (authoritativeBal === null) {
-    try {
-      const userRes = await executeTurso(`SELECT wallet_balance FROM users WHERE uid = ? OR id = ? LIMIT 1;`, [userId, userId]);
-      if (userRes.rows && userRes.rows.length > 0) {
-        const raw = (userRes.rows[0] as any).wallet_balance;
-        if (typeof raw === "number" && !isNaN(raw)) {
-          authoritativeBal = raw;
-        }
-      }
-    } catch {}
-  }
-
-  // 3. Check memory & walletsStore
-  if (authoritativeBal === null) {
-    try {
-      const wRec = await walletsStore.getWalletByUserId(userId);
-      if (wRec && typeof wRec.balance === "number") {
-        authoritativeBal = wRec.balance;
-      }
-    } catch {}
-  }
-
-  if (authoritativeBal === null && db?.users) {
-    const u = db.users.find((x: any) => x.uid === userId || x.id === userId);
-    if (u && typeof u.walletBalance === "number") {
-      authoritativeBal = u.walletBalance;
-    }
-  }
 
   const finalBal = authoritativeBal !== null && !isNaN(authoritativeBal) ? Math.max(0, authoritativeBal) : 0;
 
-  // Synchronize everywhere
   try {
-    await UserRepository.updateBalance(userId, finalBal).catch(() => {});
-    await executeTurso(`UPDATE wallets SET balance = ?, updated_at = datetime('now') WHERE user_id = ?;`, [finalBal, userId]).catch(() => {});
-    await usersStore.updateUser(userId, { walletBalance: finalBal }).catch(() => {});
-    await walletsStore.updateWalletAtomic(userId, () => ({ balance: finalBal, currentBalance: finalBal })).catch(() => {});
+    await UserRepository.updateBalance(canonicalUid, finalBal).catch(() => {});
+    await executeTurso(
+      `UPDATE wallets SET balance = ?, updated_at = datetime('now') WHERE user_id = ?;`,
+      [finalBal, canonicalUid]
+    ).catch(() => {});
   } catch {}
-
-  if (db?.users) {
-    const u = db.users.find((x: any) => x.uid === userId || x.id === userId);
-    if (u) u.walletBalance = finalBal;
-  }
-  if (db?.wallets) {
-    const w = db.wallets.find((x: any) => x.userId === userId || x.walletId === `wal_${userId}`);
-    if (w) {
-      w.balance = finalBal;
-      w.currentBalance = finalBal;
-    }
-  }
 
   return finalBal;
 }

@@ -1,17 +1,19 @@
 /**
- * SmartLink Automated Payment Reconciliation & Recovery Worker
+ * SmartLink Automated Payment Reconciliation & Recovery Worker (100% Turso-Backed)
  *
  * Periodically and on-demand:
- * 1. Scans unmatched or pending payment notifications.
- * 2. Re-resolves users via normalized virtual accounts, customer references (SL-...), email, or phone.
- * 3. Verifies and credits deposits to customer wallets without manual intervention.
- * 4. Ensures bidirectional synchronization of virtual accounts between Turso and db.json.
- * 5. Notifies customers in real-time when a recovery credit is completed.
+ * 1. Scans Turso `unmatched_payments` & unresolved `reconciliations` rows.
+ * 2. Re-resolves users via Turso virtual accounts, customer references (SL-...), email, or phone.
+ * 3. Atomically verifies and credits deposits to customer wallets in Turso without manual intervention.
+ * 4. Notifies customers in real-time via Turso when a recovery credit completes.
  */
 
-import { readDB, writeDB } from "../db";
-import { executeTurso } from "../turso/client";
-import { VirtualAccountRepository, UserRepository, TransactionRepository } from "../turso/repositories/index";
+import {
+  VirtualAccountRepository,
+  UserRepository,
+  UnmatchedPaymentRepository,
+  ReconciliationRepository,
+} from "../turso/repositories/index";
 import { PaymentVerificationReconciliationEngine } from "../../src/services/paymentVerificationReconciliationEngine";
 import * as usersStore from "../../src/services/usersStore";
 import { createNotification } from "../../src/services/notificationsStore";
@@ -21,11 +23,23 @@ import { syncAuthoritativeWalletBalance } from "./unifiedTransactions";
 let isWorkerRunning = false;
 let workerInterval: NodeJS.Timeout | null = null;
 
+function parseRawPayload(raw: any): any {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
- * Reconciles any unmatched or pending payments for a specific user on-demand.
- * Called when a customer clicks "Refresh Balance", opens the dashboard, or visits the wallet.
+ * Reconciles any unmatched or pending payments for a specific user on-demand (100% Turso).
  */
-export async function reconcileUserPendingDeposits(db: any, userId: string): Promise<{
+export async function reconcileUserPendingDeposits(_db: any, userId: string): Promise<{
   reconciledCount: number;
   totalAmountReconciled: number;
   newBalance: number;
@@ -37,10 +51,13 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
 
   let targetPhone = "";
   let targetEmail = "";
-  let targetAccounts: string[] = [];
+  const targetAccounts: string[] = [];
 
   try {
-    const user = (await usersStore.getUserById(userId)) || (await usersStore.getUserByUid(userId));
+    const user =
+      (await UserRepository.findByUid(userId)) ||
+      (await usersStore.getUserById(userId)) ||
+      (await usersStore.getUserByUid(userId));
     if (user) {
       if (user.uid) targetIds.add(user.uid);
       if (user.id) targetIds.add(user.id);
@@ -48,13 +65,18 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
         targetEmail = user.email.toLowerCase().trim();
         targetIds.add(targetEmail);
       }
-      if (user.phoneNumber || user.phone) {
-        targetPhone = String(user.phoneNumber || user.phone).replace(/\D/g, "");
+      if ((user as any).phoneNumber || (user as any).phone || (user as any).phone_number) {
+        targetPhone = String((user as any).phoneNumber || (user as any).phone || (user as any).phone_number).replace(
+          /\D/g,
+          ""
+        );
+      }
+      if ((user as any).virtualAccountNumber) {
+        targetAccounts.push(String((user as any).virtualAccountNumber).trim());
       }
     }
   } catch {}
 
-  // Resolve user's virtual account numbers from Turso & memory
   try {
     const tursoVa = await VirtualAccountRepository.findByUserId(userId);
     if (tursoVa?.account_number) {
@@ -62,16 +84,6 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
     }
   } catch {}
 
-  if (Array.isArray(db.virtualAccounts)) {
-    for (const va of db.virtualAccounts) {
-      const vaUserId = String(va.userId || va.user_id || "");
-      if (targetIds.has(vaUserId) && va.accountNumber) {
-        targetAccounts.push(String(va.accountNumber).trim());
-      }
-    }
-  }
-
-  // Clean account list (raw and 10-digit padded)
   const cleanAccountSet = new Set<string>();
   for (const acc of targetAccounts) {
     const raw = acc.replace(/\D/g, "");
@@ -81,83 +93,117 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
     }
   }
 
-  if (!Array.isArray(db.unmatched_payments) || db.unmatched_payments.length === 0) {
-    const balance = await syncAuthoritativeWalletBalance(db, userId);
+  // Gather unresolved entries from Turso unmatched_payments & reconciliations
+  const [unmatchedRows, unresolvedRecRows] = await Promise.all([
+    UnmatchedPaymentRepository.listUnresolved(200).catch(() => []),
+    ReconciliationRepository.listUnresolved(200).catch(() => []),
+  ]);
+
+  const candidatesMap = new Map<string, any>();
+  for (const row of unmatchedRows as any[]) {
+    const key = row.payment_reference || row.provider_reference || row.id;
+    if (key) candidatesMap.set(key, { source: "unmatched", row });
+  }
+  for (const row of unresolvedRecRows as any[]) {
+    const key = row.payment_reference || row.provider_transaction_id || row.id;
+    if (key && !candidatesMap.has(key)) {
+      candidatesMap.set(key, { source: "reconciliation", row });
+    }
+  }
+
+  if (candidatesMap.size === 0) {
+    const balance = await syncAuthoritativeWalletBalance(null, userId);
     return { reconciledCount: 0, totalAmountReconciled: 0, newBalance: balance };
   }
 
   let reconciledCount = 0;
   let totalAmountReconciled = 0;
-  const remainingUnmatched: any[] = [];
 
-  for (const item of db.unmatched_payments) {
-    const itemAccRaw = String(item.accountNumber || "").replace(/\D/g, "");
+  for (const { row } of candidatesMap.values()) {
+    const rowUid = String(row.user_id || "");
+    if (rowUid === "UNAUTHENTICATED") continue;
+
+    const rawPayload = parseRawPayload(row.raw_payload);
+    const itemAccRaw = String(row.account_number || "").replace(/\D/g, "");
     const itemAccPadded = itemAccRaw.length === 9 ? `0${itemAccRaw}` : itemAccRaw;
 
-    const itemEmail = String(item.userEmail || item.rawPayload?.email || item.rawPayload?.customer?.email || "").toLowerCase().trim();
-    const itemPhone = String(item.rawPayload?.phone || item.rawPayload?.customer?.phone || "").replace(/\D/g, "");
-    const itemRef = String(item.paymentReference || item.providerTransactionId || "");
+    const itemEmail = String(
+      row.user_email || rawPayload?.email || rawPayload?.customer?.email || rawPayload?.data?.customer?.email || ""
+    )
+      .toLowerCase()
+      .trim();
+    const itemPhone = String(
+      rawPayload?.phone || rawPayload?.customer?.phone || rawPayload?.data?.customer?.phone || ""
+    ).replace(/\D/g, "");
+    const itemRef = String(row.payment_reference || row.provider_reference || row.provider_transaction_id || "").trim();
 
+    const isDirectUserMatch = rowUid && targetIds.has(rowUid);
     const isAccountMatch = itemAccRaw && (cleanAccountSet.has(itemAccRaw) || cleanAccountSet.has(itemAccPadded));
     const isEmailMatch = itemEmail && targetEmail && itemEmail === targetEmail;
-    const isPhoneMatch = itemPhone && targetPhone && (itemPhone === targetPhone || itemPhone.slice(-10) === targetPhone.slice(-10));
-    const isRefMatch = itemRef && itemRef.startsWith("SL-") && (itemRef.includes(userId) || Array.from(targetIds).some(id => itemRef.includes(id)));
+    const isPhoneMatch =
+      itemPhone && targetPhone && (itemPhone === targetPhone || itemPhone.slice(-10) === targetPhone.slice(-10));
+    const isRefMatch =
+      itemRef && itemRef.startsWith("SL-") && (itemRef.includes(userId) || Array.from(targetIds).some((id) => itemRef.includes(id)));
 
-    if (isAccountMatch || isEmailMatch || isPhoneMatch || isRefMatch) {
-      if (item.userId === "UNAUTHENTICATED") {
-        remainingUnmatched.push(item);
-        continue;
-      }
-      console.log(`[ReconciliationWorker] Auto-reconciling deposit for user ${userId}: Ref ${itemRef}, Amount: ₦${item.amount}`);
+    if (!(isDirectUserMatch || isAccountMatch || isEmailMatch || isPhoneMatch || isRefMatch)) {
+      continue;
+    }
 
-      const result = await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(db, {
-        payload: item.rawPayload || {
-          reference: itemRef,
-          amount: item.amount,
-          accountNumber: itemAccPadded || itemAccRaw,
-          event: "charge.success",
-          status: "SUCCESS",
-        },
-        providerOverride: "Aspfiy Payment Portal",
-        internalTrustedReconcile: true,
-      });
+    const result = await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(null, {
+      payload: rawPayload || {
+        reference: itemRef,
+        amount: Number(row.amount || 0),
+        accountNumber: itemAccPadded || itemAccRaw,
+        email: targetEmail || undefined,
+        event: "charge.success",
+        status: "SUCCESS",
+      },
+      expectedAccount: itemAccPadded || itemAccRaw || undefined,
+      providerOverride: row.provider || "Aspfiy Payment Portal",
+      internalTrustedReconcile: true,
+    });
 
-      if (result.success || result.isDuplicate) {
-        reconciledCount++;
-        totalAmountReconciled += Number(item.amount || 0);
+    if (result.success || result.isDuplicate) {
+      reconciledCount++;
+      totalAmountReconciled += Number(row.amount || 0);
 
-        // Mark reconciliation record as VERIFIED
-        if (Array.isArray(db.reconciliation_records)) {
-          const rec = db.reconciliation_records.find((r: any) => r.id === item.id || r.paymentReference === itemRef);
-          if (rec) {
-            rec.status = "VERIFIED";
-            rec.userId = userId;
-            rec.updatedAt = new Date().toISOString();
-          }
-        }
+      await UnmatchedPaymentRepository.markResolved(
+        row.id || itemRef,
+        "AUTO_RECOVERY_USER",
+        `Auto-reconciled deposit for user ${userId}`,
+        userId
+      ).catch(() => {});
 
-        // Notify user
+      await ReconciliationRepository.upsert({
+        id: row.id || `rec_${Date.now()}`,
+        reconciliation_id: row.reconciliation_id || row.id || `rec_${Date.now()}`,
+        payment_reference: itemRef || row.id,
+        provider_transaction_id: row.provider_transaction_id || row.provider_reference || itemRef,
+        provider: row.provider || "Aspfiy Payment Portal",
+        amount: Number(row.amount || 0),
+        account_number: itemAccPadded || itemAccRaw || undefined,
+        status: "VERIFIED",
+        user_id: userId,
+        wallet_id: `wal_${userId}`,
+      }).catch(() => {});
+
+      if (result.success) {
         try {
           await createNotification({
             userId,
+            userEmail: targetEmail || undefined,
             title: "Wallet Credited Successfully",
-            message: `Your bank deposit of ${formatNaira(item.amount, true)} has been verified and credited to your wallet balance.`,
+            message: `Your bank deposit of ${formatNaira(Number(row.amount || 0), true)} has been verified and credited to your wallet balance.`,
             type: "WALLET_FUNDING",
+            reference: itemRef,
             read: false,
           });
         } catch {}
-      } else {
-        remainingUnmatched.push(item);
       }
-    } else {
-      remainingUnmatched.push(item);
     }
   }
 
-  db.unmatched_payments = remainingUnmatched;
-  writeDB(db);
-
-  const newBalance = await syncAuthoritativeWalletBalance(db, userId);
+  const newBalance = await syncAuthoritativeWalletBalance(null, userId);
 
   return {
     reconciledCount,
@@ -167,167 +213,131 @@ export async function reconcileUserPendingDeposits(db: any, userId: string): Pro
 }
 
 /**
- * Background recovery job that runs periodically:
- * 1. Synchronizes virtual accounts between Turso and db.json.
- * 2. Scans all unmatched payments and attempts automated matching.
+ * Background recovery job (100% Turso-Only):
+ * Scans all unresolved records in Turso `unmatched_payments` & `reconciliations`
+ * and attempts automated user matching and wallet crediting.
  */
 export async function runBackgroundReconciliationCycle() {
   if (isWorkerRunning) return;
   isWorkerRunning = true;
 
   try {
-    const db = readDB();
+    const [unmatchedRows, unresolvedRecRows] = await Promise.all([
+      UnmatchedPaymentRepository.listUnresolved(200).catch(() => []),
+      ReconciliationRepository.listUnresolved(200).catch(() => []),
+    ]);
 
-    // 1. Bidirectional Virtual Accounts Sync
-    try {
-      const tursoAccounts = await VirtualAccountRepository.listAll().catch(() => []);
-      if (!Array.isArray(db.virtualAccounts)) db.virtualAccounts = [];
-
-      // A: Turso -> memory
-      for (const tAcc of tursoAccounts) {
-        const clean = String(tAcc.account_number || "").replace(/\D/g, "");
-        if (!clean) continue;
-
-        const exists = db.virtualAccounts.some(
-          (va: any) => String(va.accountNumber || va.account_number || "").replace(/\D/g, "") === clean
-        );
-
-        if (!exists) {
-          db.virtualAccounts.push({
-            id: tAcc.id,
-            userId: tAcc.user_id,
-            accountNumber: tAcc.account_number,
-            bankName: tAcc.bank_name,
-            bankCode: tAcc.bank_code,
-            accountName: tAcc.account_name,
-            provider: tAcc.provider || "prov_aspfiy",
-            providerName: "Aspfiy Payment Portal",
-            reference: tAcc.reference,
-            status: "ACTIVE",
-            createdAt: tAcc.created_at || new Date().toISOString(),
-          });
-        }
+    const itemsToCheck: any[] = [];
+    const seenKeys = new Set<string>();
+    for (const r of unmatchedRows as any[]) {
+      const k = r.payment_reference || r.provider_reference || r.id;
+      if (k && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        itemsToCheck.push(r);
       }
-
-      // B: memory -> Turso
-      for (const mAcc of db.virtualAccounts) {
-        const clean = String(mAcc.accountNumber || mAcc.account_number || "").replace(/\D/g, "");
-        const rawUserId = String(mAcc.userId || mAcc.user_id || "");
-
-        // Skip invalid object userIds (e.g. "[object Object]")
-        if (!clean || !rawUserId || rawUserId === "[object Object]" || rawUserId.startsWith("{")) continue;
-
-        const existsInTurso = tursoAccounts.some(
-          t => String(t.account_number || "").replace(/\D/g, "") === clean
-        );
-
-        if (!existsInTurso) {
-          try {
-            await VirtualAccountRepository.create({
-              id: mAcc.id || `va_aspfiy_${rawUserId}`,
-              user_id: rawUserId,
-              account_number: clean,
-              bank_name: mAcc.bankName || mAcc.bank_name || "PalmPay",
-              bank_code: mAcc.bankCode || mAcc.bank_code || "999991",
-              account_name: mAcc.accountName || mAcc.account_name || "Smart Link User",
-              provider: mAcc.provider || "prov_aspfiy",
-              reference: mAcc.reference || `SL-${rawUserId}`,
-              is_active: 1,
-            });
-          } catch {}
-        }
+    }
+    for (const r of unresolvedRecRows as any[]) {
+      const k = r.payment_reference || r.provider_transaction_id || r.id;
+      if (k && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        itemsToCheck.push(r);
       }
-    } catch (vaSyncErr: any) {
-      console.warn(`[ReconciliationWorker] Virtual accounts sync note: ${vaSyncErr?.message}`);
     }
 
-    // 2. Scan and Auto-Reconcile Unmatched Payments
-    if (Array.isArray(db.unmatched_payments) && db.unmatched_payments.length > 0) {
-      const remaining: any[] = [];
-      let resolvedCount = 0;
+    if (itemsToCheck.length === 0) return;
 
-      for (const item of db.unmatched_payments) {
-        if (item.userId === "UNAUTHENTICATED") {
-          remaining.push(item);
-          continue;
-        }
-        const rawAcc = String(item.accountNumber || "").replace(/\D/g, "");
-        const paddedAcc = rawAcc.length === 9 ? `0${rawAcc}` : rawAcc;
-        const ref = String(item.paymentReference || item.providerTransactionId || "");
+    let resolvedCount = 0;
 
-        let targetUser: any = null;
+    for (const item of itemsToCheck) {
+      if (item.user_id === "UNAUTHENTICATED") continue;
 
-        // Try lookup by account number in Turso
-        if (rawAcc && rawAcc !== "N/A" && rawAcc !== "9999999999") {
-          try {
-            const tursoVa = (await VirtualAccountRepository.findByAccountNumber(paddedAcc)) ||
-                            (await VirtualAccountRepository.findByAccountNumber(rawAcc));
-            if (tursoVa?.user_id) {
-              targetUser = await usersStore.getUserById(tursoVa.user_id);
-            }
-          } catch {}
-        }
+      const rawAcc = String(item.account_number || "").replace(/\D/g, "");
+      const paddedAcc = rawAcc.length === 9 ? `0${rawAcc}` : rawAcc;
+      const ref = String(item.payment_reference || item.provider_reference || item.provider_transaction_id || "").trim();
+      const rawPayload = parseRawPayload(item.raw_payload);
 
-        // Try lookup in db.virtualAccounts
-        if (!targetUser && rawAcc && rawAcc !== "N/A") {
-          const matchVa = db.virtualAccounts.find((va: any) => {
-            const vaAcc = String(va.accountNumber || va.account_number || "").replace(/\D/g, "");
-            return vaAcc && (vaAcc === rawAcc || vaAcc === paddedAcc);
-          });
-          if (matchVa && matchVa.userId && typeof matchVa.userId === "string" && !matchVa.userId.startsWith("{")) {
-            targetUser = await usersStore.getUserById(matchVa.userId);
+      let targetUser: any = null;
+
+      if (rawAcc && rawAcc !== "N/A" && rawAcc !== "9999999999") {
+        try {
+          const tursoVa =
+            (await VirtualAccountRepository.findByAccountNumber(paddedAcc)) ||
+            (await VirtualAccountRepository.findByAccountNumber(rawAcc));
+          if (tursoVa?.user_id) {
+            targetUser =
+              (await UserRepository.findByUid(tursoVa.user_id)) ||
+              (await usersStore.getUserById(tursoVa.user_id));
           }
-        }
-
-        // Try lookup by reference (e.g. SL-${userId}-...)
-        if (!targetUser && ref && ref.startsWith("SL-")) {
-          const parts = ref.split("-");
-          if (parts.length >= 2) {
-            const potentialUid = parts[1];
-            if (potentialUid && potentialUid !== "objectObject") {
-              targetUser = await usersStore.getUserById(potentialUid);
-            }
-          }
-        }
-
-        // If target user resolved, credit the payment!
-        if (targetUser) {
-          console.log(`[ReconciliationWorker] Auto-recovering unmatched payment ${item.id} for user ${targetUser.uid || targetUser.id}`);
-          const res = await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(db, {
-            payload: item.rawPayload || {
-              reference: ref,
-              amount: item.amount,
-              accountNumber: paddedAcc || rawAcc,
-              event: "charge.success",
-              status: "SUCCESS",
-            },
-            providerOverride: "Aspfiy Payment Portal",
-            internalTrustedReconcile: true,
-          });
-
-          if (res.success || res.isDuplicate) {
-            resolvedCount++;
-            try {
-              await createNotification({
-                userId: targetUser.uid || targetUser.id,
-                title: "Deposit Auto-Reconciled",
-                message: `Your deposit of ${formatNaira(item.amount, true)} via Aspfiy has been verified and credited to your wallet.`,
-                type: "WALLET_FUNDING",
-                read: false,
-              });
-            } catch {}
-            continue;
-          }
-        }
-
-        remaining.push(item);
+        } catch {}
       }
 
-      if (resolvedCount > 0) {
-        db.unmatched_payments = remaining;
-        writeDB(db);
-        console.log(`[ReconciliationWorker] Auto-recovered ${resolvedCount} pending unmatched payments.`);
+      if (!targetUser && ref && ref.startsWith("SL-")) {
+        const parts = ref.split("-");
+        if (parts.length >= 2) {
+          const potentialUid = parts[1];
+          if (potentialUid && potentialUid !== "objectObject") {
+            targetUser =
+              (await UserRepository.findByUid(potentialUid)) ||
+              (await usersStore.getUserById(potentialUid));
+          }
+        }
       }
+
+      if (!targetUser && item.user_id && item.user_id !== "UNMATCHED") {
+        targetUser =
+          (await UserRepository.findByUid(item.user_id)) ||
+          (await usersStore.getUserById(item.user_id));
+      }
+
+      if (!targetUser && item.user_email && String(item.user_email).includes("@")) {
+        targetUser =
+          (await UserRepository.findByEmail(item.user_email)) ||
+          (await usersStore.getUserByEmail(item.user_email));
+      }
+
+      if (!targetUser) continue;
+
+      const uid = targetUser.uid || targetUser.id;
+      const res = await PaymentVerificationReconciliationEngine.verifyAndReconcilePayment(null, {
+        payload: rawPayload || {
+          reference: ref,
+          amount: Number(item.amount || 0),
+          accountNumber: paddedAcc || rawAcc,
+          email: targetUser.email || undefined,
+          event: "charge.success",
+          status: "SUCCESS",
+        },
+        expectedAccount: paddedAcc || rawAcc || undefined,
+        providerOverride: item.provider || "Aspfiy Payment Portal",
+        internalTrustedReconcile: true,
+      });
+
+      if (res.success || res.isDuplicate) {
+        resolvedCount++;
+        await UnmatchedPaymentRepository.markResolved(
+          item.id || ref,
+          "AUTO_RECOVERY_CYCLE",
+          `Background reconciliation credited user ${uid}`,
+          uid
+        ).catch(() => {});
+
+        await ReconciliationRepository.upsert({
+          id: item.id || `rec_${Date.now()}`,
+          reconciliation_id: item.reconciliation_id || item.id || `rec_${Date.now()}`,
+          payment_reference: ref || item.id,
+          provider_transaction_id: item.provider_transaction_id || item.provider_reference || ref,
+          provider: item.provider || "Aspfiy Payment Portal",
+          amount: Number(item.amount || 0),
+          account_number: paddedAcc || rawAcc || undefined,
+          status: "VERIFIED",
+          user_id: uid,
+          wallet_id: `wal_${uid}`,
+        }).catch(() => {});
+      }
+    }
+
+    if (resolvedCount > 0) {
+      console.log(`[ReconciliationWorker] Auto-recovered ${resolvedCount} Turso unmatched/pending payments.`);
     }
   } catch (err: any) {
     console.warn(`[ReconciliationWorker] Cycle exception note: ${err?.message}`);
@@ -341,9 +351,10 @@ export async function runBackgroundReconciliationCycle() {
  */
 export function startReconciliationWorker(intervalMs = 30000) {
   if (workerInterval) return;
-  console.log(`[ReconciliationWorker] Background reconciliation engine started (polling every ${intervalMs / 1000}s).`);
+  console.log(
+    `[ReconciliationWorker] Turso background reconciliation engine started (polling every ${intervalMs / 1000}s).`
+  );
 
-  // Initial run after a short warm-up delay
   setTimeout(() => {
     runBackgroundReconciliationCycle().catch(() => {});
   }, 3000);

@@ -1,4 +1,4 @@
-import { readDB, writeDB } from "../../server/db";
+import { NotificationRepository, SettingsRepository } from "../../server/turso/repositories/index";
 
 export interface NotificationDoc {
   id: string;
@@ -58,6 +58,43 @@ export interface NotificationHistoryDoc {
   [key: string]: any;
 }
 
+function mapTursoRowToNotificationDoc(row: any): NotificationDoc {
+  let meta: Record<string, any> = {};
+  if (row.metadata) {
+    try {
+      meta = typeof row.metadata === "string" ? JSON.parse(row.metadata) : row.metadata;
+    } catch {
+      meta = {};
+    }
+  }
+  const isRead = Boolean(row.is_read) || row.status === "READ";
+  const docId = String(row.id || row.notification_id);
+  const rawStatus = meta?.originalStatus || (row.status === "UNREAD" || row.status === "READ" ? "Sent" : row.status) || "Sent";
+  return {
+    ...meta,
+    id: docId,
+    notificationId: String(row.notification_id || docId),
+    userId: row.user_id || meta?.userId || undefined,
+    userEmail: row.user_email || meta?.userEmail || undefined,
+    targetEmail: row.target_email ?? meta?.targetEmail ?? null,
+    title: String(row.title || "Notification"),
+    message: String(row.message || row.body || ""),
+    body: String(row.body || row.message || ""),
+    category: row.category || meta?.category || "SYSTEM",
+    type: row.type || meta?.type || "INFO",
+    channel: row.channel || meta?.channel || "IN_APP",
+    priority: row.priority || meta?.priority || "NORMAL",
+    status: rawStatus,
+    read: isRead,
+    isRead,
+    readAt: row.read_at || undefined,
+    reference: row.reference || meta?.reference || undefined,
+    metadata: meta,
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || row.created_at || new Date().toISOString()),
+  };
+}
+
 export async function getNotifications(filters?: {
   userId?: string;
   userEmail?: string;
@@ -72,24 +109,13 @@ export async function getNotifications(filters?: {
   pageSize?: number;
 }): Promise<{ notifications: NotificationDoc[]; total: number; unreadCount: number }> {
   try {
-    const localDb = readDB();
-    let rawList: any[] = Array.isArray(localDb?.notifications) ? localDb.notifications : [];
-    
-    let list: NotificationDoc[] = rawList.map((item: any) => ({
-      ...item,
-      id: item.id || item.notificationId,
-      notificationId: item.notificationId || item.id,
-      message: item.message || item.body || "",
-      body: item.body || item.message || "",
-      read: item.read !== undefined ? item.read : (item.isRead !== undefined ? item.isRead : false),
-      isRead: item.isRead !== undefined ? item.isRead : (item.read !== undefined ? item.read : false),
-    }));
+    const rawRows = filters?.userId
+      ? await NotificationRepository.listForUser(filters.userId, { limit: 500 })
+      : filters?.userEmail
+        ? await NotificationRepository.listForUser(filters.userEmail, { limit: 500 })
+        : await NotificationRepository.listAll(500);
 
-    if (filters?.userId) {
-      list = list.filter((n) => n.userId === filters.userId);
-    } else if (filters?.userEmail) {
-      list = list.filter((n) => n.userEmail === filters.userEmail || n.targetEmail === filters.userEmail);
-    }
+    let list: NotificationDoc[] = (rawRows || []).map(mapTursoRowToNotificationDoc);
 
     if (filters?.category) {
       list = list.filter((n) => n.category === filters.category);
@@ -101,7 +127,7 @@ export async function getNotifications(filters?: {
       list = list.filter((n) => n.status === filters.status);
     }
     if (filters?.read !== undefined) {
-      list = list.filter((n) => n.read === filters.read);
+      list = list.filter((n) => Boolean(n.read) === filters.read);
     }
     if (filters?.priority) {
       list = list.filter((n) => n.priority === filters.priority);
@@ -161,20 +187,8 @@ export async function getAllNotifications(filters?: {
 export async function getNotificationById(id: string): Promise<NotificationDoc | null> {
   if (!id) return null;
   try {
-    const localDb = readDB();
-    const list = Array.isArray(localDb?.notifications) ? localDb.notifications : [];
-    const found = list.find((n: any) => n.id === id || n.notificationId === id);
-    if (found) {
-      return {
-        ...found,
-        id: found.id || found.notificationId,
-        notificationId: found.notificationId || found.id,
-        message: found.message || found.body || "",
-        body: found.body || found.message || "",
-        read: found.read !== undefined ? found.read : (found.isRead !== undefined ? found.isRead : false),
-        isRead: found.isRead !== undefined ? found.isRead : (found.read !== undefined ? found.read : false),
-      };
-    }
+    const row = await NotificationRepository.findById(id);
+    if (row) return mapTursoRowToNotificationDoc(row);
   } catch (err) {
     console.error("[notificationsStore] getNotificationById error:", err);
   }
@@ -184,49 +198,74 @@ export async function getNotificationById(id: string): Promise<NotificationDoc |
 export async function createNotification(notif: Partial<NotificationDoc>): Promise<NotificationDoc> {
   const docId = notif.id || notif.notificationId || `NTF_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
   const now = new Date().toISOString();
-  const clean: NotificationDoc = {
+  const isRead = notif.read !== undefined ? Boolean(notif.read) : Boolean(notif.isRead);
+  const metadataPayload = {
+    ...(notif.metadata || {}),
+    targetAudience: notif.targetAudience,
+    channels: notif.channels,
+    scheduledFor: notif.scheduledFor,
+    sentAt: notif.sentAt,
+    createdBy: notif.createdBy,
+    amount: notif.amount,
+    service: notif.service,
+    originalStatus: notif.status || "Sent",
+  };
+
+  try {
+    const row = await NotificationRepository.create({
+      id: docId,
+      user_id: notif.userId || null,
+      user_email: notif.userEmail || null,
+      target_email: notif.targetEmail || null,
+      title: notif.title || "Notification",
+      message: notif.message || notif.body || "",
+      body: notif.body || notif.message || "",
+      category: notif.category || "SYSTEM",
+      type: notif.type || "INFO",
+      channel: notif.channel || "IN_APP",
+      priority: notif.priority || "NORMAL",
+      status: isRead ? "READ" : "UNREAD",
+      is_read: isRead ? 1 : 0,
+      read_at: notif.readAt || null,
+      reference: notif.reference || null,
+      metadata: metadataPayload,
+    });
+    if (row) return mapTursoRowToNotificationDoc(row);
+  } catch (err) {
+    console.error("[notificationsStore] createNotification Turso error:", err);
+  }
+
+  return {
     ...notif,
     id: docId,
     notificationId: notif.notificationId || docId,
     title: notif.title || "Notification",
     message: notif.message || notif.body || "",
     body: notif.body || notif.message || "",
-    read: notif.read !== undefined ? notif.read : (notif.isRead !== undefined ? notif.isRead : false),
-    isRead: notif.isRead !== undefined ? notif.isRead : (notif.read !== undefined ? notif.read : false),
+    read: isRead,
+    isRead,
     status: notif.status || "Sent",
     createdAt: notif.createdAt || now,
     updatedAt: now,
   };
-  try {
-    const localDb = readDB();
-    if (!Array.isArray(localDb.notifications)) {
-      localDb.notifications = [];
-    }
-    const idx = localDb.notifications.findIndex((n: any) => n.id === docId || n.notificationId === docId);
-    if (idx >= 0) {
-      localDb.notifications[idx] = clean;
-    } else {
-      localDb.notifications.unshift(clean);
-    }
-    writeDB(localDb);
-  } catch (err) {
-    console.error("[notificationsStore] createNotification error:", err);
-  }
-  return clean;
 }
 
 export async function updateNotification(id: string, updates: Partial<NotificationDoc>): Promise<NotificationDoc | null> {
   try {
-    const localDb = readDB();
-    if (!Array.isArray(localDb.notifications)) return null;
-
-    const idx = localDb.notifications.findIndex((n: any) => n.id === id || n.notificationId === id);
-    if (idx < 0) return null;
-
-    const merged = { ...localDb.notifications[idx], ...updates, updatedAt: new Date().toISOString() };
-    localDb.notifications[idx] = merged;
-    writeDB(localDb);
-    return merged;
+    const sqlUpdates: Record<string, any> = {};
+    if (updates.title !== undefined) sqlUpdates.title = updates.title;
+    if (updates.message !== undefined) sqlUpdates.message = updates.message;
+    if (updates.body !== undefined) sqlUpdates.body = updates.body;
+    if (updates.category !== undefined) sqlUpdates.category = updates.category;
+    if (updates.type !== undefined) sqlUpdates.type = updates.type;
+    if (updates.read !== undefined || updates.isRead !== undefined) {
+      const nextRead = updates.isRead !== undefined ? Boolean(updates.isRead) : Boolean(updates.read);
+      sqlUpdates.is_read = nextRead ? 1 : 0;
+      sqlUpdates.status = nextRead ? "READ" : "UNREAD";
+    }
+    if (updates.readAt !== undefined) sqlUpdates.read_at = updates.readAt;
+    const row = await NotificationRepository.update(id, sqlUpdates);
+    return row ? mapTursoRowToNotificationDoc(row) : null;
   } catch (err) {
     console.error("[notificationsStore] updateNotification error:", err);
     return null;
@@ -235,19 +274,14 @@ export async function updateNotification(id: string, updates: Partial<Notificati
 
 export async function deleteNotification(id: string): Promise<boolean> {
   try {
-    const localDb = readDB();
-    if (!Array.isArray(localDb.notifications)) return false;
-
-    localDb.notifications = localDb.notifications.filter((n: any) => n.id !== id && n.notificationId !== id);
-    writeDB(localDb);
-    return true;
+    return await NotificationRepository.deleteById(id);
   } catch (err) {
     console.error("[notificationsStore] deleteNotification error:", err);
     return false;
   }
 }
 
-export async function markNotificationAsRead(id: string, userId?: string): Promise<boolean> {
+export async function markNotificationAsRead(id: string, _userId?: string): Promise<boolean> {
   const existing = await getNotificationById(id);
   if (!existing) return false;
   return (await updateNotification(existing.id, { read: true, isRead: true, readAt: new Date().toISOString() })) !== null;
@@ -255,12 +289,7 @@ export async function markNotificationAsRead(id: string, userId?: string): Promi
 
 export async function markAllNotificationsAsRead(userId: string): Promise<boolean> {
   try {
-    const result = await getNotifications({ userId });
-    for (const n of result.notifications) {
-      if (!n.read) {
-        await updateNotification(n.id, { read: true, isRead: true, readAt: new Date().toISOString() });
-      }
-    }
+    await NotificationRepository.markAllRead(userId);
     return true;
   } catch (err) {
     console.error("[notificationsStore] markAllNotificationsAsRead error:", err);
@@ -270,8 +299,12 @@ export async function markAllNotificationsAsRead(userId: string): Promise<boolea
 
 export async function getNotificationHistory(limit: number = 50): Promise<NotificationHistoryDoc[]> {
   try {
-    const localDb = readDB();
-    let list: NotificationHistoryDoc[] = Array.isArray(localDb?.notificationHistory) ? localDb.notificationHistory : [];
+    const row = await SettingsRepository.get("notification_history");
+    let list: NotificationHistoryDoc[] = [];
+    if (row?.value) {
+      list = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+    }
+    if (!Array.isArray(list)) list = [];
     list.sort((a, b) => ((b.sentDate || b.sentAt || "") > (a.sentDate || a.sentAt || "") ? 1 : -1));
     return list.slice(0, limit);
   } catch (err) {
@@ -288,12 +321,16 @@ export async function addNotificationHistory(record: NotificationHistoryDoc): Pr
     sentAt: record.sentAt || record.sentDate || new Date().toISOString(),
   };
   try {
-    const localDb = readDB();
-    if (!Array.isArray(localDb.notificationHistory)) {
-      localDb.notificationHistory = [];
-    }
-    localDb.notificationHistory.unshift(clean);
-    writeDB(localDb);
+    const existing = await getNotificationHistory(500);
+    existing.unshift(clean);
+    await SettingsRepository.set(
+      "set_notification_history",
+      "notification_history",
+      "SYSTEM",
+      existing.slice(0, 500),
+      false,
+      "Notification broadcast history"
+    );
   } catch (err) {
     console.error("[notificationsStore] addNotificationHistory error:", err);
   }
@@ -305,8 +342,8 @@ export async function seedNotificationsIfEmpty(
   initialHistory?: NotificationHistoryDoc[]
 ): Promise<void> {
   try {
-    const localDb = readDB();
-    if (!localDb.notifications || localDb.notifications.length === 0) {
+    const existing = await NotificationRepository.listAll(1);
+    if (existing.length === 0) {
       if (initialNotifs && initialNotifs.length > 0) {
         for (const n of initialNotifs) await createNotification(n);
       }
@@ -341,18 +378,8 @@ export async function markAllAsRead(userEmail: string): Promise<boolean> {
   return markAllNotificationsAsRead(userEmail);
 }
 
-export async function sendAppNotification(db: any, notif: Partial<NotificationDoc>): Promise<NotificationDoc> {
-  const created = await createNotification(notif);
-  if (db) {
-    if (!db.notifications) db.notifications = [];
-    const idx = db.notifications.findIndex((n: any) => (n.id && n.id === created.id) || (n.notificationId && n.notificationId === created.id));
-    if (idx >= 0) {
-      db.notifications[idx] = created;
-    } else {
-      db.notifications.unshift(created);
-    }
-  }
-  return created;
+export async function sendAppNotification(_db: any, notif: Partial<NotificationDoc>): Promise<NotificationDoc> {
+  return await createNotification(notif);
 }
 
 export const notificationsStore = {

@@ -1,5 +1,4 @@
 import express from "express";
-import { readDB } from "../db";
 import { verifyUserOrAdminSession } from "../middleware/auth";
 import { getOrCreateUserVirtualAccount } from "../services/sharedHelpers";
 
@@ -54,10 +53,7 @@ app.post("/api/virtual-account/create", async (req, res) => {
     return res.status(400).json({ error: "Missing required parameter: userId" });
   }
 
-  const db = readDB();
-
-  // Verify authentication and reject forged userId
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden: Forged userId or access denied." });
   }
@@ -105,10 +101,7 @@ app.get("/api/virtual-account/:userId", async (req, res) => {
     return res.status(429).json({ error: "Rate limit exceeded. Please try again shortly." });
   }
 
-  const db = readDB();
-
-  // Verify authentication & reject forged userId
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden: Forged userId or access denied." });
   }
@@ -149,10 +142,7 @@ app.get("/api/wallet/virtual-account/:userId", async (req, res) => {
     return res.status(400).json({ error: "Missing required userId parameter." });
   }
 
-  const db = readDB();
-
-  // Verify authentication & reject forged userId
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden: Forged userId or access denied." });
   }
@@ -193,10 +183,7 @@ app.post("/api/wallet/virtual-account/generate", async (req, res) => {
     return res.status(400).json({ error: "Missing required parameter: userId" });
   }
 
-  const db = readDB();
-
-  // Verify authentication & reject forged userId
-  const authCheck = await verifyUserOrAdminSession(req, userId, db);
+  const authCheck = await verifyUserOrAdminSession(req, userId);
   if (!authCheck.authorized) {
     return res.status(403).json({ error: authCheck.reason || "Forbidden: Forged userId or access denied." });
   }

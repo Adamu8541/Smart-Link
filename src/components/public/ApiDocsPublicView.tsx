@@ -837,7 +837,7 @@ export const ApiDocsPublicView: React.FC<ApiDocsPublicViewProps> = ({
 
   const codeSnippet = useMemo(() => {
     const fullUrl = `${PRODUCTION_BASE_URL}${resolvedRelativeUrl}`;
-    const maskedKey = apiKeyInput.trim() ? apiKeyInput.trim() : "sk_live_YOUR_API_KEY";
+    const maskedKey = apiKeyInput.trim() ? apiKeyInput.trim() : "YOUR_API_KEY_HERE";
     const idemHeader = selectedEndpoint.supportsIdempotency
       ? idempotencyKey.trim() || "req_unique_001"
       : "";

@@ -31,6 +31,12 @@ export const TURSO_TABLES = {
   USER_PASSKEYS: "user_passkeys",
   PROVIDER_ROUTING_RULES: "provider_routing_rules",
   SERVICE_PRICES: "service_prices",
+  NOTIFICATIONS: "notifications",
+  WALLET_ADMIN_ACTIONS: "wallet_admin_actions",
+  WEBHOOK_CONFIGS: "webhook_configs",
+  WEBHOOK_DELIVERY_LOGS: "webhook_delivery_logs",
+  TRANSACTION_NOTES: "transaction_notes",
+  RECONCILIATION_REPORTS: "reconciliation_reports",
   MIGRATIONS: "_migrations",
 } as const;
 

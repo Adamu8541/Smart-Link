@@ -11,7 +11,6 @@
 
 import crypto from "crypto";
 import { executeTurso, withTursoTransaction } from "../client";
-import { readDB, writeDB } from "../../db";
 import { 
   TursoUser, 
   TursoAdminUser, 
@@ -339,7 +338,12 @@ export class TransactionRepository {
       tx.total_amount || (tx.amount + (tx.fee || 0.0)),
       tx.wallet_balance_before || 0.0,
       tx.wallet_balance_after || 0.0,
-      tx.status || "PENDING",
+      (() => {
+        const s = String(tx.status || "PENDING").toUpperCase();
+        if (s === "SUCCESSFUL" || s === "COMPLETED" || s === "CREDITED" || s === "VERIFIED") return "SUCCESS";
+        if (s === "REFUNDED") return "REVERSED";
+        return ["PENDING", "SUCCESS", "FAILED", "REVERSED", "PROCESSING"].includes(s) ? s : "PENDING";
+      })(),
       tx.provider || "System",
       tx.provider_reference || null,
       tx.recipient_details || null,
@@ -358,30 +362,36 @@ export class TransactionRepository {
       return result.rows[0] as unknown as TursoTransaction;
     } catch (err: any) {
       if (String(err?.message || "").includes("UNIQUE constraint failed")) {
-        // When duplicate references are allowed, insert with unique reference suffix while keeping original in provider_reference
-        const fallbackRef = `${tx.reference}_DUP_${Date.now()}`;
-        const fallbackIdem = tx.idempotency_key ? `${tx.idempotency_key}_DUP_${Date.now()}` : fallbackRef;
-        const fallbackTxId = `tx_${Math.random().toString(36).substring(2, 9)}_${Date.now()}`;
-        const fallbackArgs = [...args];
-        fallbackArgs[0] = fallbackTxId;
-        fallbackArgs[1] = fallbackTxId;
-        fallbackArgs[2] = fallbackRef;
-        fallbackArgs[3] = fallbackIdem;
-        fallbackArgs[16] = tx.provider_reference || tx.reference;
-        const retryRes = await executeTurso(sql, fallbackArgs);
-        return retryRes.rows[0] as unknown as TursoTransaction;
+        const dupErr: any = new Error(`Duplicate transaction detected: reference '${tx.reference}' already processed.`);
+        dupErr.code = "DUPLICATE_TRANSACTION";
+        throw dupErr;
       }
       throw err;
     }
   }
 
   static async findByReference(reference: string): Promise<TursoTransaction | null> {
-    const sql = `SELECT * FROM transactions WHERE reference = ? LIMIT 1;`;
-    const result = await executeTurso(sql, [reference]);
+    if (!reference) return null;
+    const cleanRef = String(reference).trim();
+    const sql = `SELECT * FROM transactions WHERE reference = ? OR provider_reference = ? OR idempotency_key = ? LIMIT 1;`;
+    const result = await executeTurso(sql, [cleanRef, cleanRef, cleanRef]);
+    return (result.rows[0] as unknown as TursoTransaction) || null;
+  }
+
+  static async findByAnyIdentifier(identifier: string): Promise<TursoTransaction | null> {
+    if (!identifier) return null;
+    const clean = String(identifier).trim();
+    const sql = `
+      SELECT * FROM transactions
+      WHERE id = ? OR transaction_id = ? OR reference = ? OR provider_reference = ? OR idempotency_key = ?
+      LIMIT 1;
+    `;
+    const result = await executeTurso(sql, [clean, clean, clean, clean, clean]);
     return (result.rows[0] as unknown as TursoTransaction) || null;
   }
 
   static async findByIdempotencyKey(key: string): Promise<TursoTransaction | null> {
+    if (!key) return null;
     const sql = `SELECT * FROM transactions WHERE idempotency_key = ? LIMIT 1;`;
     const result = await executeTurso(sql, [key]);
     return (result.rows[0] as unknown as TursoTransaction) || null;
@@ -394,23 +404,150 @@ export class TransactionRepository {
   }
 
   static async updateStatus(
-    reference: string, 
-    status: TursoTransaction["status"], 
+    reference: string,
+    status: TursoTransaction["status"],
     balanceAfter?: number,
     rawResponse?: string
   ): Promise<TursoTransaction | null> {
     const now = new Date().toISOString();
     const sql = `
-      UPDATE transactions 
-      SET status = ?, 
+      UPDATE transactions
+      SET status = ?,
           wallet_balance_after = COALESCE(?, wallet_balance_after),
           raw_response = COALESCE(?, raw_response),
           updated_at = ?
-      WHERE reference = ?
+      WHERE reference = ? OR id = ? OR transaction_id = ?
       RETURNING *;
     `;
-    const result = await executeTurso(sql, [status, balanceAfter ?? null, rawResponse ?? null, now, reference]);
+    const result = await executeTurso(sql, [status, balanceAfter ?? null, rawResponse ?? null, now, reference, reference, reference]);
     return (result.rows[0] as unknown as TursoTransaction) || null;
+  }
+
+  static async updateFields(
+    identifier: string,
+    fields: Partial<{
+      status: string;
+      provider: string;
+      provider_reference: string | null;
+      wallet_balance_before: number;
+      wallet_balance_after: number;
+      description: string | null;
+      token: string | null;
+      units: string | null;
+      pins: string | null;
+      raw_payload: string | null;
+      raw_response: string | null;
+    }>
+  ): Promise<TursoTransaction | null> {
+    const allowed = [
+      "status",
+      "provider",
+      "provider_reference",
+      "wallet_balance_before",
+      "wallet_balance_after",
+      "description",
+      "token",
+      "units",
+      "pins",
+      "raw_payload",
+      "raw_response",
+    ] as const;
+    const keys = allowed.filter((k) => (fields as any)[k] !== undefined);
+    if (keys.length === 0) return this.findByAnyIdentifier(identifier);
+
+    const now = new Date().toISOString();
+    const normalizedFields: Record<string, any> = { ...fields };
+    if (normalizedFields.status !== undefined) {
+      const s = String(normalizedFields.status || "").toUpperCase();
+      if (s === "SUCCESSFUL" || s === "COMPLETED" || s === "CREDITED" || s === "VERIFIED") {
+        normalizedFields.status = "SUCCESS";
+      } else if (s === "REFUNDED") {
+        normalizedFields.status = "REVERSED";
+      } else if (!["PENDING", "SUCCESS", "FAILED", "REVERSED", "PROCESSING"].includes(s)) {
+        normalizedFields.status = "PENDING";
+      } else {
+        normalizedFields.status = s;
+      }
+    }
+    const setSql = keys.map((k) => `${k} = ?`).join(", ");
+    const args = keys.map((k) => normalizedFields[k]);
+    args.push(now, identifier, identifier, identifier);
+
+    const sql = `
+      UPDATE transactions
+      SET ${setSql}, updated_at = ?
+      WHERE id = ? OR transaction_id = ? OR reference = ?
+      RETURNING *;
+    `;
+    const result = await executeTurso(sql, args);
+    return (result.rows[0] as unknown as TursoTransaction) || null;
+  }
+
+  static async listFiltered(options?: {
+    userId?: string;
+    status?: string;
+    category?: string;
+    type?: string;
+    provider?: string;
+    search?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ transactions: TursoTransaction[]; total: number }> {
+    const limit = Math.min(Math.max(Number(options?.limit || 100), 1), 1000);
+    const offset = Math.max(Number(options?.offset || 0), 0);
+    const whereClauses: string[] = [];
+    const args: any[] = [];
+
+    if (options?.userId && options.userId.trim()) {
+      whereClauses.push("user_id = ?");
+      args.push(options.userId.trim());
+    }
+    if (options?.status && options.status.toUpperCase() !== "ALL") {
+      whereClauses.push("upper(status) = upper(?)");
+      args.push(options.status.trim());
+    }
+    if (options?.category && options.category.toUpperCase() !== "ALL") {
+      whereClauses.push("upper(service_category) = upper(?)");
+      args.push(options.category.trim());
+    }
+    if (options?.type && options.type.toUpperCase() !== "ALL") {
+      whereClauses.push("(upper(service_type) = upper(?) OR upper(service_name) LIKE ?)");
+      args.push(options.type.trim(), `%${options.type.trim().toUpperCase()}%`);
+    }
+    if (options?.provider && options.provider.toUpperCase() !== "ALL") {
+      whereClauses.push("lower(provider) LIKE ?");
+      args.push(`%${options.provider.trim().toLowerCase()}%`);
+    }
+    if (options?.from) {
+      whereClauses.push("created_at >= ?");
+      args.push(options.from);
+    }
+    if (options?.to) {
+      whereClauses.push("created_at <= ?");
+      args.push(options.to);
+    }
+    if (options?.search && options.search.trim()) {
+      const q = `%${options.search.trim()}%`;
+      whereClauses.push(
+        "(reference LIKE ? OR transaction_id LIKE ? OR id LIKE ? OR user_id LIKE ? OR service_name LIKE ? OR description LIKE ? OR recipient_details LIKE ? OR provider_reference LIKE ?)"
+      );
+      args.push(q, q, q, q, q, q, q, q);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+    const countRes = await executeTurso(`SELECT COUNT(*) as total FROM transactions ${whereSql};`, args);
+    const total = Number(countRes.rows[0]?.total || 0);
+
+    const listRes = await executeTurso(
+      `SELECT * FROM transactions ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?;`,
+      [...args, limit, offset]
+    );
+    return {
+      transactions: (listRes.rows || []) as unknown as TursoTransaction[],
+      total,
+    };
   }
 
   static async listAll(limit = 100, offset = 0): Promise<TursoTransaction[]> {
@@ -432,6 +569,16 @@ export class PaymentRepository {
         wallet_id, amount, fee, currency, account_number, bank_name,
         channel, status, raw_webhook_payload, verified_at, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(payment_reference) DO UPDATE SET
+        provider_reference = COALESCE(excluded.provider_reference, payments.provider_reference),
+        provider = excluded.provider,
+        user_id = excluded.user_id,
+        wallet_id = COALESCE(excluded.wallet_id, payments.wallet_id),
+        amount = excluded.amount,
+        status = excluded.status,
+        raw_webhook_payload = COALESCE(excluded.raw_webhook_payload, payments.raw_webhook_payload),
+        verified_at = COALESCE(excluded.verified_at, payments.verified_at),
+        updated_at = excluded.updated_at
       RETURNING *;
     `;
     const args = [
@@ -447,7 +594,11 @@ export class PaymentRepository {
       payment.account_number || null,
       payment.bank_name || null,
       payment.channel || "VIRTUAL_ACCOUNT",
-      payment.status || "PENDING",
+      (() => {
+        const s = String(payment.status || "PENDING").toUpperCase();
+        if (s === "SUCCESS" || s === "SUCCESSFUL" || s === "COMPLETED" || s === "CREDITED" || s === "VERIFIED") return "VERIFIED";
+        return ["PENDING", "VERIFIED", "FAILED", "UNMATCHED", "REVERSED"].includes(s) ? s : "PENDING";
+      })(),
       payment.raw_webhook_payload || null,
       payment.verified_at || null,
       now,
@@ -459,28 +610,43 @@ export class PaymentRepository {
   }
 
   static async findByReference(reference: string): Promise<TursoPayment | null> {
-    const sql = `SELECT * FROM payments WHERE payment_reference = ? LIMIT 1;`;
-    const result = await executeTurso(sql, [reference]);
+    if (!reference) return null;
+    const cleanRef = String(reference).trim();
+    const sql = `SELECT * FROM payments WHERE payment_reference = ? OR provider_reference = ? LIMIT 1;`;
+    const result = await executeTurso(sql, [cleanRef, cleanRef]);
     return (result.rows[0] as unknown as TursoPayment) || null;
   }
 
+  static async listByUser(userId: string, limit = 100): Promise<TursoPayment[]> {
+    const sql = `SELECT * FROM payments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?;`;
+    const result = await executeTurso(sql, [userId, limit]);
+    return (result.rows || []) as unknown as TursoPayment[];
+  }
+
   static async updateStatus(
-    reference: string, 
-    status: TursoPayment["status"], 
+    reference: string,
+    status: TursoPayment["status"],
     verifiedAt?: string,
     rawPayload?: string
   ): Promise<TursoPayment | null> {
     const now = new Date().toISOString();
+    const rawS = String(status || "PENDING").toUpperCase();
+    const normStatus =
+      rawS === "SUCCESS" || rawS === "SUCCESSFUL" || rawS === "COMPLETED" || rawS === "CREDITED" || rawS === "VERIFIED"
+        ? "VERIFIED"
+        : ["PENDING", "VERIFIED", "FAILED", "UNMATCHED", "REVERSED"].includes(rawS)
+          ? rawS
+          : "PENDING";
     const sql = `
-      UPDATE payments 
-      SET status = ?, 
+      UPDATE payments
+      SET status = ?,
           verified_at = COALESCE(?, verified_at),
           raw_webhook_payload = COALESCE(?, raw_webhook_payload),
           updated_at = ?
-      WHERE payment_reference = ?
+      WHERE payment_reference = ? OR provider_reference = ?
       RETURNING *;
     `;
-    const result = await executeTurso(sql, [status, verifiedAt ?? null, rawPayload ?? null, now, reference]);
+    const result = await executeTurso(sql, [normStatus, verifiedAt ?? null, rawPayload ?? null, now, reference, reference]);
     return (result.rows[0] as unknown as TursoPayment) || null;
   }
 }
@@ -506,15 +672,16 @@ export class VirtualAccountRepository {
         updated_at = excluded.updated_at
       RETURNING *;
     `;
+    const vaId = acc.id || `va_${crypto.randomBytes(6).toString("hex")}`;
     const args = [
-      acc.id,
+      vaId,
       acc.user_id,
       acc.account_number,
-      acc.bank_name,
+      acc.bank_name || "Wema Bank",
       acc.bank_code || "",
-      acc.account_name,
-      acc.provider,
-      acc.reference,
+      acc.account_name || "SmartLink User",
+      acc.provider || "Aspfiy Payment Portal",
+      acc.reference || null,
       acc.is_active !== undefined ? (acc.is_active ? 1 : 0) : 1,
       now,
       now,
@@ -621,6 +788,56 @@ export class VerificationRepository {
 // 9. AUDIT LOG REPOSITORY
 // -----------------------------------------------------------------------------
 export class AuditLogRepository {
+  private static async getRetentionSettings(): Promise<{
+    deletedIds: string[];
+    purgeAllCutoff: string | null;
+    dailyCutoff: string | null;
+    weeklyCutoff: string | null;
+    monthlyCutoff: string | null;
+    failedCutoff: string | null;
+  }> {
+    try {
+      const row = await SettingsRepository.get("audit_log_retention");
+      if (row?.value) {
+        const parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+        return {
+          deletedIds: Array.isArray(parsed.deletedIds) ? parsed.deletedIds : [],
+          purgeAllCutoff: parsed.purgeAllCutoff || null,
+          dailyCutoff: parsed.dailyCutoff || null,
+          weeklyCutoff: parsed.weeklyCutoff || null,
+          monthlyCutoff: parsed.monthlyCutoff || null,
+          failedCutoff: parsed.failedCutoff || null,
+        };
+      }
+    } catch {}
+    return {
+      deletedIds: [],
+      purgeAllCutoff: null,
+      dailyCutoff: null,
+      weeklyCutoff: null,
+      monthlyCutoff: null,
+      failedCutoff: null,
+    };
+  }
+
+  private static async saveRetentionSettings(settings: {
+    deletedIds: string[];
+    purgeAllCutoff: string | null;
+    dailyCutoff: string | null;
+    weeklyCutoff: string | null;
+    monthlyCutoff: string | null;
+    failedCutoff: string | null;
+  }): Promise<void> {
+    await SettingsRepository.set(
+      "set_audit_log_retention",
+      "audit_log_retention",
+      "SYSTEM",
+      settings,
+      false,
+      "Turso audit and activity log retention cutoffs"
+    ).catch(() => {});
+  }
+
   static async recordLog(log: {
     id?: string;
     log_id?: string;
@@ -637,7 +854,7 @@ export class AuditLogRepository {
     details: string;
   }): Promise<TursoAuditLog> {
     const now = new Date().toISOString();
-    const id = log.id || `aud_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const id = log.id || `aud_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
     const logId = log.log_id || id;
     const normStatus = (log.status === "FAILED" || log.status === "FAILURE") ? "FAILURE" : (log.status === "WARNING" ? "WARNING" : "SUCCESS");
 
@@ -648,6 +865,7 @@ export class AuditLogRepository {
         status, details, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
     `;
+    const detailsStr = typeof log.details === "string" ? log.details : JSON.stringify(log.details || {});
     const args = [
       id,
       logId,
@@ -661,16 +879,15 @@ export class AuditLogRepository {
       log.ip_address || "127.0.0.1",
       log.user_agent || "System/Server",
       normStatus,
-      typeof log.details === "string" ? log.details : JSON.stringify(log.details || {}),
+      detailsStr,
       now,
     ];
 
-    // 1. Persist to Turso SQL table
     await executeTurso(sql, args).catch((err) => {
       console.warn(`[AuditLogRepository] Failed to record log to Turso: ${err.message}`);
     });
 
-    const record: TursoAuditLog = {
+    return {
       id,
       log_id: logId,
       user_id: log.user_id || null,
@@ -683,25 +900,9 @@ export class AuditLogRepository {
       ip_address: log.ip_address || null,
       user_agent: log.user_agent || null,
       status: normStatus as "SUCCESS" | "FAILURE" | "WARNING",
-      details: typeof log.details === "string" ? log.details : JSON.stringify(log.details || {}),
+      details: detailsStr,
       created_at: now,
     };
-
-    // 2. Persist to db.json simultaneously (auditLogs and activityLogs arrays)
-    try {
-      const db = readDB();
-      if (!Array.isArray(db.auditLogs)) db.auditLogs = [];
-      if (!Array.isArray(db.activityLogs)) db.activityLogs = [];
-      db.auditLogs.unshift(record);
-      db.activityLogs.unshift(record);
-      if (db.auditLogs.length > 5000) db.auditLogs = db.auditLogs.slice(0, 5000);
-      if (db.activityLogs.length > 5000) db.activityLogs = db.activityLogs.slice(0, 5000);
-      writeDB(db);
-    } catch (dbErr) {
-      console.warn(`[AuditLogRepository] Failed to write log to db.json:`, dbErr);
-    }
-
-    return record;
   }
 
   static async log(log: Omit<TursoAuditLog, "created_at">): Promise<TursoAuditLog> {
@@ -724,16 +925,14 @@ export class AuditLogRepository {
       const allSynthesized: TursoAuditLog[] = [];
       const seenIds = new Set<string>();
 
-      // Load purge cutoffs & tombstone deleted IDs
-      const db = readDB();
-      const deletedIds = new Set<string>(Array.isArray(db.deleted_activity_ids) ? db.deleted_activity_ids : []);
-      const purgeAllCutoffMs = db.activities_purge_all_cutoff ? new Date(db.activities_purge_all_cutoff).getTime() : 0;
-      const dailyCutoffMs = db.activities_daily_cutoff ? new Date(db.activities_daily_cutoff).getTime() : 0;
-      const weeklyCutoffMs = db.activities_weekly_cutoff ? new Date(db.activities_weekly_cutoff).getTime() : 0;
-      const monthlyCutoffMs = db.activities_monthly_cutoff ? new Date(db.activities_monthly_cutoff).getTime() : 0;
-      const failedCutoffMs = db.activities_failed_purged_cutoff ? new Date(db.activities_failed_purged_cutoff).getTime() : 0;
+      const retention = await this.getRetentionSettings();
+      const deletedIds = new Set<string>(retention.deletedIds);
+      const purgeAllCutoffMs = retention.purgeAllCutoff ? new Date(retention.purgeAllCutoff).getTime() : 0;
+      const dailyCutoffMs = retention.dailyCutoff ? new Date(retention.dailyCutoff).getTime() : 0;
+      const weeklyCutoffMs = retention.weeklyCutoff ? new Date(retention.weeklyCutoff).getTime() : 0;
+      const monthlyCutoffMs = retention.monthlyCutoff ? new Date(retention.monthlyCutoff).getTime() : 0;
+      const failedCutoffMs = retention.failedCutoff ? new Date(retention.failedCutoff).getTime() : 0;
 
-      // Helper function to check if any activity item is purged or deleted
       const isItemPurged = (recordDate: string | number, status: string, id: string, rawId?: string, ref?: string) => {
         if (deletedIds.has(id)) return true;
         if (rawId && deletedIds.has(rawId)) return true;
@@ -744,69 +943,34 @@ export class AuditLogRepository {
 
         const time = new Date(recordDate || 0).getTime();
         if (isNaN(time) || time <= 0) return false;
-
-        // If purged for all time, anything created before/at the purge cutoff is gone
         if (purgeAllCutoffMs > 0 && time <= purgeAllCutoffMs) return true;
-
-        // Retention cutoffs
         if (dailyCutoffMs > 0 && time < dailyCutoffMs) return true;
         if (weeklyCutoffMs > 0 && time < weeklyCutoffMs) return true;
         if (monthlyCutoffMs > 0 && time < monthlyCutoffMs) return true;
-
-        // Failed logs cutoff
         const isFailed = status === "FAILURE" || status === "FAILED";
         if (isFailed && failedCutoffMs > 0 && time <= failedCutoffMs) return true;
-
         return false;
       };
 
-      // Build user metadata map (id -> { email, name })
       const userMap = new Map<string, { email: string; name: string }>();
-      for (const u of (db.users || [])) {
-        const uId = String(u.id || u.uid || "");
-        const email = String(u.email || "");
-        const name = String(u.fullName || u.name || u.displayName || email.split("@")[0]);
-        if (uId) userMap.set(uId, { email, name });
-        if (u.uid) userMap.set(String(u.uid), { email, name });
-        if (email) userMap.set(email.toLowerCase(), { email, name });
-      }
-
       try {
         const tUsersRes = await executeTurso("SELECT id, uid, email, full_name FROM users;");
         for (const row of tUsersRes.rows || []) {
           const rId = String(row.id || row.uid || "");
           const rEmail = String(row.email || "");
           const rName = String(row.full_name || rEmail.split("@")[0]);
-          if (rId && !userMap.has(rId)) userMap.set(rId, { email: rEmail, name: rName });
-          if (row.uid && !userMap.has(String(row.uid))) userMap.set(String(row.uid), { email: rEmail, name: rName });
-          if (rEmail && !userMap.has(rEmail.toLowerCase())) userMap.set(rEmail.toLowerCase(), { email: rEmail, name: rName });
+          if (rId) userMap.set(rId, { email: rEmail, name: rName });
+          if (row.uid) userMap.set(String(row.uid), { email: rEmail, name: rName });
+          if (rEmail) userMap.set(rEmail.toLowerCase(), { email: rEmail, name: rName });
         }
       } catch {}
 
-      // 1. Resolve user identifiers if userId specified
       const userIds = new Set<string>();
       let primaryEmail = "";
       if (options?.userId && options.userId.trim()) {
         const uStr = options.userId.trim();
         userIds.add(uStr);
         if (uStr.includes("@")) primaryEmail = uStr;
-
-        for (const u of (db.users || [])) {
-          if (
-            u.id === uStr ||
-            u.uid === uStr ||
-            (u.email && u.email.toLowerCase() === uStr.toLowerCase()) ||
-            (primaryEmail && u.email && u.email.toLowerCase() === primaryEmail.toLowerCase())
-          ) {
-            if (u.id) userIds.add(String(u.id));
-            if (u.uid) userIds.add(String(u.uid));
-            if (u.email) {
-              userIds.add(String(u.email));
-              if (!primaryEmail) primaryEmail = String(u.email);
-            }
-          }
-        }
-
         try {
           const uParts = uStr.includes("@") ? uStr.split("@")[0] : uStr;
           const uRes = await executeTurso(
@@ -825,8 +989,6 @@ export class AuditLogRepository {
       }
 
       const idList = Array.from(userIds);
-
-      // Helper to enrich user info
       const enrichUser = (record: TursoAuditLog) => {
         if (record.user_id) {
           const uInfo = userMap.get(String(record.user_id)) || (record.user_id.includes("@") ? userMap.get(record.user_id.toLowerCase()) : undefined);
@@ -840,7 +1002,7 @@ export class AuditLogRepository {
         }
       };
 
-      // 2. Query audit_logs table from Turso
+      // 1. audit_logs
       let auditSql = "SELECT * FROM audit_logs";
       const auditArgs: any[] = [];
       if (idList.length > 0) {
@@ -879,7 +1041,7 @@ export class AuditLogRepository {
         }
       }
 
-      // 3. Query transactions table from Turso
+      // 2. transactions
       let txSql = "SELECT * FROM transactions";
       const txArgs: any[] = [];
       if (idList.length > 0) {
@@ -895,7 +1057,7 @@ export class AuditLogRepository {
         const rawId = String(tx.id || tx.transaction_id || tx.reference || "");
         if (!seenIds.has(id) && !seenIds.has(rawId) && !isItemPurged(tx.created_at, tx.status, id, rawId, tx.reference)) {
           seenIds.add(id);
-          const isCredit = tx.service_type === "CREDIT" || tx.type === "WALLET_FUNDING" || (tx.amount && tx.amount > 0 && String(tx.description || "").toLowerCase().includes("credited"));
+          const isCredit = tx.service_type === "CREDIT" || tx.service_type === "WALLET_FUNDING" || (tx.amount && tx.amount > 0 && String(tx.description || "").toLowerCase().includes("credited"));
           const item: TursoAuditLog = {
             id,
             log_id: id,
@@ -917,7 +1079,7 @@ export class AuditLogRepository {
         }
       }
 
-      // 4. Query verification_records table from Turso
+      // 3. verification_records
       let vSql = "SELECT * FROM verification_records";
       const vArgs: any[] = [];
       if (idList.length > 0) {
@@ -954,7 +1116,7 @@ export class AuditLogRepository {
         }
       }
 
-      // 5. Query cac_applications table from Turso
+      // 4. cac_applications
       let cSql = "SELECT * FROM cac_applications";
       const cArgs: any[] = [];
       if (idList.length > 0) {
@@ -983,7 +1145,7 @@ export class AuditLogRepository {
             ip_address: "127.0.0.1",
             user_agent: "System",
             status: "SUCCESS",
-            details: `CAC ${c.type || "Business"} Application filed. Status: ${c.status || "PENDING"}`,
+            details: `CAC ${c.application_type || "Business"} Application filed. Status: ${c.status || "PENDING"}`,
             created_at: c.created_at || new Date().toISOString(),
           };
           enrichUser(item);
@@ -991,58 +1153,17 @@ export class AuditLogRepository {
         }
       }
 
-      // 6. Merge fallback db.json records
-      const dbLogs = [
-        ...(db.auditLogs || []),
-        ...(db.activityLogs || []),
-        ...(db.admin_activity_logs || []),
-        ...(db.adminLogs || []),
-        ...(db.admin_user_actions || []),
-      ];
-      for (const l of dbLogs) {
-        const id = l.id || l.log_id || l.activityId;
-        if (id && !seenIds.has(id) && !isItemPurged(l.created_at || l.timestamp || l.createdAt, l.status, id, l.log_id)) {
-          const matchesUser = !idList.length || idList.includes(l.userId) || idList.includes(l.user_id) || (primaryEmail && String(l.details || "").toLowerCase().includes(primaryEmail.toLowerCase()));
-          if (matchesUser) {
-            seenIds.add(id);
-            const item: TursoAuditLog = {
-              id,
-              log_id: l.log_id || id,
-              user_id: l.user_id || l.userId || null,
-              admin_uid: l.admin_uid || null,
-              admin_email: l.admin_email || null,
-              admin_role: l.admin_role || null,
-              action: l.action || l.activityType || "ACTIVITY",
-              resource_type: l.resource_type || l.activityType || "SYSTEM",
-              resource_id: l.resource_id || null,
-              ip_address: l.ip_address || l.ipAddress || "127.0.0.1",
-              user_agent: l.user_agent || "System",
-              status: l.status || "SUCCESS",
-              details: l.details || l.description || "",
-              created_at: l.created_at || l.timestamp || l.createdAt || new Date().toISOString(),
-            };
-            enrichUser(item);
-            allSynthesized.push(item);
-          }
-        }
-      }
-
-      // Filter by status if requested
       let filtered = allSynthesized;
       if (options?.status && options.status !== "ALL") {
         const targetStatus = (options.status === "FAILED" || options.status === "FAILURE") ? "FAILURE" : options.status;
         filtered = filtered.filter((l) => l.status === targetStatus);
       }
-
-      // Filter by resourceType if requested
       if (options?.resourceType && options.resourceType !== "ALL") {
         filtered = filtered.filter((l) =>
           l.resource_type?.toLowerCase().includes(options.resourceType!.toLowerCase()) ||
           l.action?.toLowerCase().includes(options.resourceType!.toLowerCase())
         );
       }
-
-      // Filter by search query if requested
       if (options?.search && options.search.trim()) {
         const sq = options.search.toLowerCase().trim();
         filtered = filtered.filter((l) =>
@@ -1056,16 +1177,11 @@ export class AuditLogRepository {
         );
       }
 
-      // Sort by created_at DESC
       filtered.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
       const total = filtered.length;
       const paginatedLogs = filtered.slice(offset, offset + limit);
-
-      return {
-        logs: paginatedLogs,
-        total,
-      };
+      return { logs: paginatedLogs, total };
     } catch (err: any) {
       console.warn(`[AuditLogRepository] listLogs error: ${err?.message}`);
       return { logs: [], total: 0 };
@@ -1078,54 +1194,43 @@ export class AuditLogRepository {
   }
 
   static async purgeLogs(period: "1_DAY" | "7_DAYS" | "30_DAYS" | "ALL_FAILED" | "ALL"): Promise<{ purgedCount: number; message: string }> {
-    const db = readDB();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const oneDayMs = 24 * 60 * 60 * 1000;
-
-    // Get all currently visible logs before purge to report accurate count
     const beforeRes = await this.listLogs({ limit: 100000 });
     const currentLogs = beforeRes.logs;
+    const retention = await this.getRetentionSettings();
 
     let purgedCount = 0;
     let sql = "";
 
     if (period === "ALL") {
       sql = "DELETE FROM audit_logs;";
-      db.activities_purge_all_cutoff = nowIso;
-      db.activities_daily_cutoff = null;
-      db.activities_weekly_cutoff = null;
-      db.activities_monthly_cutoff = null;
-      db.activities_failed_purged_cutoff = null;
-      db.auditLogs = [];
-      db.activityLogs = [];
-      db.admin_activity_logs = [];
-      db.adminLogs = [];
-      db.admin_user_actions = [];
-      db.loginHistory = [];
-      db.deleted_activity_ids = [];
+      retention.purgeAllCutoff = nowIso;
+      retention.dailyCutoff = null;
+      retention.weeklyCutoff = null;
+      retention.monthlyCutoff = null;
+      retention.failedCutoff = null;
+      retention.deletedIds = [];
       purgedCount = currentLogs.length;
     } else if (period === "1_DAY") {
       const cutoffMs = nowMs - oneDayMs;
-      const cutoffIso = new Date(cutoffMs).toISOString();
       sql = "DELETE FROM audit_logs WHERE created_at < datetime('now', '-1 day');";
-      db.activities_daily_cutoff = cutoffIso;
+      retention.dailyCutoff = new Date(cutoffMs).toISOString();
       purgedCount = currentLogs.filter((l) => new Date(l.created_at || 0).getTime() < cutoffMs).length;
     } else if (period === "7_DAYS") {
       const cutoffMs = nowMs - 7 * oneDayMs;
-      const cutoffIso = new Date(cutoffMs).toISOString();
       sql = "DELETE FROM audit_logs WHERE created_at < datetime('now', '-7 days');";
-      db.activities_weekly_cutoff = cutoffIso;
+      retention.weeklyCutoff = new Date(cutoffMs).toISOString();
       purgedCount = currentLogs.filter((l) => new Date(l.created_at || 0).getTime() < cutoffMs).length;
     } else if (period === "30_DAYS") {
       const cutoffMs = nowMs - 30 * oneDayMs;
-      const cutoffIso = new Date(cutoffMs).toISOString();
       sql = "DELETE FROM audit_logs WHERE created_at < datetime('now', '-30 days');";
-      db.activities_monthly_cutoff = cutoffIso;
+      retention.monthlyCutoff = new Date(cutoffMs).toISOString();
       purgedCount = currentLogs.filter((l) => new Date(l.created_at || 0).getTime() < cutoffMs).length;
     } else if (period === "ALL_FAILED") {
       sql = "DELETE FROM audit_logs WHERE status = 'FAILURE' OR status = 'FAILED';";
-      db.activities_failed_purged_cutoff = nowIso;
+      retention.failedCutoff = nowIso;
       purgedCount = currentLogs.filter((l) => l.status === "FAILURE").length;
     }
 
@@ -1134,15 +1239,13 @@ export class AuditLogRepository {
         console.warn("[AuditLogRepository] Purge Turso SQL note:", err?.message);
       });
     }
-
-    // Persist to db.json
-    writeDB(db);
+    await this.saveRetentionSettings(retention);
 
     return {
-      purgedCount: Math.max(purgedCount, 1),
+      purgedCount: Math.max(purgedCount, 0),
       message: period === "ALL"
-        ? `Successfully purged all activity and event records for all time from Turso & db.json.`
-        : `Successfully purged ${purgedCount} activity records for period '${period}' from Turso & db.json.`,
+        ? `Successfully purged all activity and event records from Turso database.`
+        : `Successfully purged ${purgedCount} activity records for period '${period}' from Turso database.`,
     };
   }
 
@@ -1154,7 +1257,6 @@ export class AuditLogRepository {
     const rawVerId = cleanId.replace(/^ver_/, "");
     const rawCacId = cleanId.replace(/^cac_/, "");
 
-    // 1. Delete from Turso audit_logs table
     await executeTurso(
       `DELETE FROM audit_logs WHERE id = ? OR log_id = ? OR resource_id = ? OR id = ? OR log_id = ?;`,
       [cleanId, cleanId, cleanId, rawTxId, rawVerId]
@@ -1162,28 +1264,12 @@ export class AuditLogRepository {
       console.warn(`[AuditLogRepository] Failed to delete from audit_logs: ${err.message}`);
     });
 
-    // 2. Add to deleted tombstone list in db.json
-    const db = readDB();
-    if (!Array.isArray(db.deleted_activity_ids)) db.deleted_activity_ids = [];
-    if (!db.deleted_activity_ids.includes(cleanId)) db.deleted_activity_ids.push(cleanId);
-    if (rawTxId && !db.deleted_activity_ids.includes(rawTxId)) db.deleted_activity_ids.push(rawTxId);
-    if (rawVerId && !db.deleted_activity_ids.includes(rawVerId)) db.deleted_activity_ids.push(rawVerId);
-    if (rawCacId && !db.deleted_activity_ids.includes(rawCacId)) db.deleted_activity_ids.push(rawCacId);
-
-    // 3. Filter from db.json arrays
-    const filterItem = (l: any) => {
-      const lid = String(l.id || l.log_id || l.logId || l.activityId || l.reference || "");
-      return lid !== cleanId && lid !== rawTxId && lid !== rawVerId && lid !== rawCacId;
-    };
-
-    if (Array.isArray(db.auditLogs)) db.auditLogs = db.auditLogs.filter(filterItem);
-    if (Array.isArray(db.activityLogs)) db.activityLogs = db.activityLogs.filter(filterItem);
-    if (Array.isArray(db.adminLogs)) db.adminLogs = db.adminLogs.filter(filterItem);
-    if (Array.isArray(db.admin_activity_logs)) db.admin_activity_logs = db.admin_activity_logs.filter(filterItem);
-    if (Array.isArray(db.admin_user_actions)) db.admin_user_actions = db.admin_user_actions.filter(filterItem);
-
-    writeDB(db);
-
+    const retention = await this.getRetentionSettings();
+    const toAdd = [cleanId, rawTxId, rawVerId, rawCacId].filter(Boolean);
+    for (const item of toAdd) {
+      if (!retention.deletedIds.includes(item)) retention.deletedIds.push(item);
+    }
+    await this.saveRetentionSettings(retention);
     return true;
   }
 }
@@ -1250,7 +1336,82 @@ export class SettingsRepository {
 // -----------------------------------------------------------------------------
 export class AtomicWalletOperations {
   /**
-   * Executes atomic wallet credit with double-entry ledger logging.
+   * Resolves canonical user row (`uid`) and active Turso `wallets` row inside an ACID transaction.
+   * Seeds missing wallet rows from `users.wallet_balance` so no balance is ever orphaned.
+   */
+  private static async resolveUserAndWalletInTx(
+    tx: any,
+    userIdOrEmail: string,
+    autoCreateWallet: boolean
+  ): Promise<{ canonicalUid: string; userRow: any; wallet: TursoWallet }> {
+    const cleanTarget = String(userIdOrEmail || "").trim();
+    if (!cleanTarget) {
+      throw new Error("User ID is required for wallet operation.");
+    }
+
+    const userRes = await tx.execute({
+      sql: `SELECT * FROM users WHERE uid = ? OR id = ? OR lower(email) = lower(?) LIMIT 1;`,
+      args: [cleanTarget, cleanTarget, cleanTarget],
+    });
+
+    if (!userRes.rows || userRes.rows.length === 0) {
+      throw new Error(`User not found for wallet operation: '${cleanTarget}'`);
+    }
+
+    const userRow = userRes.rows[0] as any;
+    const canonicalUid = String(userRow.uid || userRow.id || cleanTarget);
+    const initialUserBalance = Math.max(0, Number(userRow.wallet_balance || 0));
+
+    const walletRes = await tx.execute({
+      sql: `SELECT * FROM wallets WHERE user_id = ? LIMIT 1;`,
+      args: [canonicalUid],
+    });
+
+    if (walletRes.rows && walletRes.rows.length > 0) {
+      return {
+        canonicalUid,
+        userRow,
+        wallet: walletRes.rows[0] as unknown as TursoWallet,
+      };
+    }
+
+    if (!autoCreateWallet) {
+      throw new Error(`Wallet not found for user '${canonicalUid}'`);
+    }
+
+    const newWalletId = `wal_${canonicalUid}`;
+    const now = new Date().toISOString();
+    const createRes = await tx.execute({
+      sql: `
+        INSERT INTO wallets (
+          id, wallet_id, user_id, currency, balance, held_balance,
+          total_credits, total_debits, status, created_at, updated_at
+        ) VALUES (?, ?, ?, 'NGN', ?, 0.0, ?, 0.0, 'ACTIVE', ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET updated_at = excluded.updated_at
+        RETURNING *;
+      `,
+      args: [newWalletId, newWalletId, canonicalUid, initialUserBalance, initialUserBalance, now, now],
+    });
+
+    const createdWallet = (createRes.rows[0] as unknown as TursoWallet) || {
+      id: newWalletId,
+      wallet_id: newWalletId,
+      user_id: canonicalUid,
+      currency: "NGN",
+      balance: initialUserBalance,
+      held_balance: 0,
+      total_credits: initialUserBalance,
+      total_debits: 0,
+      status: "ACTIVE",
+      created_at: now,
+      updated_at: now,
+    };
+
+    return { canonicalUid, userRow, wallet: createdWallet };
+  }
+
+  /**
+   * Executes atomic wallet credit with double-entry ledger logging and strict idempotency.
    */
   static async creditWalletAtomic(params: {
     userId: string;
@@ -1258,103 +1419,116 @@ export class AtomicWalletOperations {
     reference: string;
     idempotencyKey?: string;
     serviceName: string;
+    serviceCategory?: string;
+    serviceType?: string;
     provider?: string;
+    providerReference?: string;
     description: string;
     fee?: number;
+    recipientDetails?: string;
+    rawPayload?: string;
+    rawResponse?: string;
     metadata?: any;
-  }): Promise<{ success: boolean; newBalance: number; ledgerId: string; txId: string }> {
-    const { userId, amount, reference, idempotencyKey, serviceName, provider, description, fee = 0, metadata } = params;
+  }): Promise<{
+    success: boolean;
+    newBalance: number;
+    previousBalance: number;
+    ledgerId: string;
+    txId: string;
+    walletId: string;
+    userId: string;
+    transaction: TursoTransaction;
+  }> {
+    const {
+      userId,
+      amount,
+      reference,
+      idempotencyKey,
+      serviceName,
+      serviceCategory = "WALLET",
+      serviceType = "WALLET_FUNDING",
+      provider = "System",
+      providerReference,
+      description,
+      fee = 0,
+      recipientDetails,
+      rawPayload,
+      rawResponse,
+      metadata,
+    } = params;
 
-    if (amount <= 0) {
+    if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Credit amount must be greater than zero");
     }
 
+    const effectiveReference = String(reference || "").trim();
+    if (!effectiveReference) {
+      throw new Error("Credit reference is required");
+    }
+    const effectiveIdempotencyKey = String(idempotencyKey || effectiveReference).trim();
+
     return await withTursoTransaction(async (tx) => {
-      // 1. Strict idempotency / duplicate check (never allow duplicate credits)
+      // 1. Strict idempotency / duplicate check across reference, idempotency_key, and provider_reference
       const checkRef = await tx.execute({
-        sql: `SELECT id FROM transactions WHERE reference = ? OR (idempotency_key IS NOT NULL AND idempotency_key = ?) LIMIT 1;`,
-        args: [reference, idempotencyKey || ""],
+        sql: `
+          SELECT id, transaction_id, reference FROM transactions
+          WHERE reference = ?
+             OR (idempotency_key IS NOT NULL AND idempotency_key = ?)
+             OR (provider_reference IS NOT NULL AND provider_reference != '' AND provider_reference = ?)
+          LIMIT 1;
+        `,
+        args: [effectiveReference, effectiveIdempotencyKey, providerReference || effectiveReference],
       });
 
       if (checkRef.rows.length > 0) {
-        throw new Error(`Duplicate transaction detected: reference '${reference}' already processed.`);
+        const dupErr: any = new Error(`Duplicate transaction detected: reference '${effectiveReference}' already processed.`);
+        dupErr.code = "DUPLICATE_TRANSACTION";
+        throw dupErr;
       }
-      const effectiveReference = reference;
-      const effectiveIdempotencyKey = idempotencyKey || reference;
 
-
-      // 2. Lock & Retrieve Wallet (Auto-create in Turso if not yet initialized)
-      const walletRes = await tx.execute({
-        sql: `SELECT * FROM wallets WHERE user_id = ? LIMIT 1;`,
-        args: [userId],
-      });
-
-      let wallet: TursoWallet;
-      if (walletRes.rows.length === 0) {
-        const newWalletId = `wal_${userId}`;
-        const createSql = `
-          INSERT INTO wallets (id, wallet_id, user_id, currency, balance, held_balance, total_credits, total_debits, status, created_at, updated_at)
-          VALUES (?, ?, ?, 'NGN', 0.0, 0.0, 0.0, 0.0, 'ACTIVE', datetime('now'), datetime('now'))
-          RETURNING *;
-        `;
-        const createRes = await tx.execute({
-          sql: createSql,
-          args: [newWalletId, newWalletId, userId],
-        });
-        wallet = (createRes.rows[0] as unknown as TursoWallet) || {
-          id: newWalletId,
-          wallet_id: newWalletId,
-          user_id: userId,
-          currency: "NGN",
-          balance: 0.0,
-          held_balance: 0.0,
-          total_credits: 0.0,
-          total_debits: 0.0,
-          status: "ACTIVE",
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        };
-      } else {
-        wallet = walletRes.rows[0] as unknown as TursoWallet;
-      }
+      // 2. Resolve canonical user & wallet
+      const { canonicalUid, wallet } = await this.resolveUserAndWalletInTx(tx, userId, true);
 
       if (wallet.status === "SUSPENDED" || wallet.status === "FROZEN") {
         throw new Error(`Wallet is ${wallet.status}. Credit operation denied.`);
       }
 
-      const rawWalBal = Number(wallet.balance || 0);
-      const balanceBefore = rawWalBal;
-      const balanceAfter = balanceBefore + amount;
-      const totalCredits = Number(wallet.total_credits || 0) + amount;
+      const balanceBefore = Number(wallet.balance || 0);
+      const balanceAfter = Math.round((balanceBefore + amount) * 100) / 100;
+      const totalCredits = Math.round((Number(wallet.total_credits || 0) + amount) * 100) / 100;
       const now = new Date().toISOString();
 
-      // 3. Update Wallet Balance
+      // 3. Atomically Update Wallet Balance
       await tx.execute({
-        sql: `UPDATE wallets 
-              SET balance = ?, total_credits = ?, updated_at = ? 
-              WHERE id = ?;`,
+        sql: `
+          UPDATE wallets
+          SET balance = ?, total_credits = ?, updated_at = ?
+          WHERE id = ?;
+        `,
         args: [balanceAfter, totalCredits, now, wallet.id],
       });
 
-      // 4. Update User Sync Balance
+      // 4. Synchronize users.wallet_balance
       await tx.execute({
         sql: `UPDATE users SET wallet_balance = ?, updated_at = ? WHERE uid = ?;`,
-        args: [balanceAfter, now, userId],
+        args: [balanceAfter, now, canonicalUid],
       });
 
       // 5. Record Ledger Entry
       const ledgerId = `led_${crypto.randomBytes(8).toString("hex")}`;
       await tx.execute({
-        sql: `INSERT INTO wallet_ledger (
-          id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
-          balance_before, balance_after, reference, idempotency_key,
-          service_name, provider, description, metadata, created_at
-        ) VALUES (?, ?, ?, ?, 'CREDIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        sql: `
+          INSERT INTO wallet_ledger (
+            id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
+            balance_before, balance_after, reference, idempotency_key,
+            service_name, provider, description, metadata, created_at
+          ) VALUES (?, ?, ?, ?, 'CREDIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        `,
         args: [
           ledgerId,
           ledgerId,
           wallet.id,
-          userId,
+          canonicalUid,
           amount,
           fee,
           balanceBefore,
@@ -1362,7 +1536,7 @@ export class AtomicWalletOperations {
           effectiveReference,
           effectiveIdempotencyKey,
           serviceName,
-          provider || "System",
+          provider,
           description,
           metadata ? JSON.stringify(metadata) : null,
           now,
@@ -1371,28 +1545,38 @@ export class AtomicWalletOperations {
 
       // 6. Record Transaction
       const txId = `tx_${crypto.randomBytes(8).toString("hex")}`;
-      await tx.execute({
-        sql: `INSERT INTO transactions (
-          id, transaction_id, reference, idempotency_key, user_id, wallet_id,
-          service_name, service_category, service_type, amount, fee, total_amount,
-          wallet_balance_before, wallet_balance_after, status, provider,
-          description, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'WALLET', 'WALLET_FUNDING', ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?);`,
+      const txInsert = await tx.execute({
+        sql: `
+          INSERT INTO transactions (
+            id, transaction_id, reference, idempotency_key, user_id, wallet_id,
+            service_name, service_category, service_type, amount, fee, total_amount,
+            wallet_balance_before, wallet_balance_after, status, provider,
+            provider_reference, recipient_details, description, raw_payload, raw_response,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?, ?)
+          RETURNING *;
+        `,
         args: [
           txId,
           txId,
           effectiveReference,
           effectiveIdempotencyKey,
-          userId,
+          canonicalUid,
           wallet.id,
           serviceName,
+          serviceCategory,
+          serviceType,
           amount,
           fee,
           amount,
           balanceBefore,
           balanceAfter,
-          provider || "System",
+          provider,
+          providerReference || effectiveReference,
+          recipientDetails || null,
           description,
+          rawPayload || (metadata ? JSON.stringify(metadata) : null),
+          rawResponse || null,
           now,
           now,
         ],
@@ -1401,14 +1585,18 @@ export class AtomicWalletOperations {
       return {
         success: true,
         newBalance: balanceAfter,
+        previousBalance: balanceBefore,
         ledgerId,
         txId,
+        walletId: wallet.id,
+        userId: canonicalUid,
+        transaction: txInsert.rows[0] as unknown as TursoTransaction,
       };
     });
   }
 
   /**
-   * Executes atomic wallet debit with double-entry ledger logging.
+   * Executes atomic wallet debit enforcing available balance (balance - held_balance >= totalDebit).
    */
   static async debitWalletAtomic(params: {
     userId: string;
@@ -1419,101 +1607,128 @@ export class AtomicWalletOperations {
     serviceCategory?: string;
     serviceType?: string;
     provider?: string;
+    providerReference?: string;
     description: string;
     fee?: number;
     recipientDetails?: string;
+    rawPayload?: string;
+    rawResponse?: string;
     metadata?: any;
-  }): Promise<{ success: boolean; newBalance: number; ledgerId: string; txId: string }> {
-    const { 
-      userId, 
-      amount, 
-      reference, 
-      idempotencyKey, 
-      serviceName, 
-      serviceCategory = "SERVICE", 
-      serviceType = "SERVICE_PURCHASE", 
-      provider, 
-      description, 
-      fee = 0, 
-      recipientDetails, 
-      metadata 
+  }): Promise<{
+    success: boolean;
+    newBalance: number;
+    previousBalance: number;
+    ledgerId: string;
+    txId: string;
+    walletId: string;
+    userId: string;
+    transaction: TursoTransaction;
+  }> {
+    const {
+      userId,
+      amount,
+      reference,
+      idempotencyKey,
+      serviceName,
+      serviceCategory = "SERVICE",
+      serviceType = "SERVICE_PURCHASE",
+      provider = "System",
+      providerReference,
+      description,
+      fee = 0,
+      recipientDetails,
+      rawPayload,
+      rawResponse,
+      metadata,
     } = params;
 
-    const totalDebit = amount + fee;
-    if (totalDebit <= 0) {
+    const totalDebit = Math.round((Number(amount || 0) + Number(fee || 0)) * 100) / 100;
+    if (!Number.isFinite(totalDebit) || totalDebit <= 0) {
       throw new Error("Debit amount must be greater than zero");
     }
+
+    const effectiveReference = String(reference || "").trim();
+    if (!effectiveReference) {
+      throw new Error("Debit reference is required");
+    }
+    const effectiveIdempotencyKey = idempotencyKey ? String(idempotencyKey).trim() : null;
 
     return await withTursoTransaction(async (tx) => {
       // 1. Check duplicate reference / idempotency key
       const checkRef = await tx.execute({
         sql: `SELECT id FROM transactions WHERE reference = ? OR (idempotency_key IS NOT NULL AND idempotency_key = ?) LIMIT 1;`,
-        args: [reference, idempotencyKey || ""],
+        args: [effectiveReference, effectiveIdempotencyKey || ""],
       });
 
       if (checkRef.rows.length > 0) {
-        throw new Error(`Duplicate transaction detected: reference '${reference}' already processed.`);
+        const dupErr: any = new Error(`Duplicate transaction detected: reference '${effectiveReference}' already processed.`);
+        dupErr.code = "DUPLICATE_TRANSACTION";
+        throw dupErr;
       }
 
-      // 2. Lock & Retrieve Wallet
-      const walletRes = await tx.execute({
-        sql: `SELECT * FROM wallets WHERE user_id = ? LIMIT 1;`,
-        args: [userId],
-      });
+      // 2. Resolve canonical user & wallet (auto-create seeded from users.wallet_balance if needed)
+      const { canonicalUid, wallet } = await this.resolveUserAndWalletInTx(tx, userId, true);
 
-      if (walletRes.rows.length === 0) {
-        throw new Error(`Wallet not found for user '${userId}'`);
-      }
-
-      const wallet = walletRes.rows[0] as unknown as TursoWallet;
       if (wallet.status === "SUSPENDED" || wallet.status === "FROZEN") {
         throw new Error(`Wallet is ${wallet.status}. Debit operation denied.`);
       }
 
-      const balanceBefore = Number(wallet.balance);
-      if (balanceBefore < totalDebit) {
-        throw new Error(`Insufficient funds: required ₦${totalDebit.toFixed(2)}, available ₦${balanceBefore.toFixed(2)}`);
+      const balanceBefore = Number(wallet.balance || 0);
+      const heldBalance = Number(wallet.held_balance || 0);
+      const availableBalance = Math.max(0, balanceBefore - heldBalance);
+      if (availableBalance < totalDebit) {
+        throw new Error(`Insufficient funds: required ₦${totalDebit.toFixed(2)}, available ₦${availableBalance.toFixed(2)}`);
       }
 
-      const balanceAfter = balanceBefore - totalDebit;
-      const totalDebits = Number(wallet.total_debits) + totalDebit;
+      const balanceAfter = Math.round((balanceBefore - totalDebit) * 100) / 100;
+      const totalDebits = Math.round((Number(wallet.total_debits || 0) + totalDebit) * 100) / 100;
       const now = new Date().toISOString();
 
-      // 3. Update Wallet Balance
-      await tx.execute({
-        sql: `UPDATE wallets 
-              SET balance = ?, total_debits = ?, updated_at = ? 
-              WHERE id = ? AND balance >= ?;`,
-        args: [balanceAfter, totalDebits, now, wallet.id, totalDebit],
+      // 3. Atomic SQL debit guard ensuring (balance - COALESCE(held_balance, 0)) >= totalDebit
+      const updateRes = await tx.execute({
+        sql: `
+          UPDATE wallets
+          SET balance = balance - ?, total_debits = ?, updated_at = ?
+          WHERE id = ? AND (balance - COALESCE(held_balance, 0)) >= ?
+          RETURNING balance;
+        `,
+        args: [totalDebit, totalDebits, now, wallet.id, totalDebit],
       });
+
+      if (!updateRes.rows || updateRes.rows.length === 0) {
+        throw new Error(`Insufficient funds or concurrent wallet modification while debiting ₦${totalDebit.toFixed(2)}`);
+      }
+      const confirmedBalanceAfter = Number(updateRes.rows[0].balance ?? balanceAfter);
 
       // 4. Update User Sync Balance
       await tx.execute({
         sql: `UPDATE users SET wallet_balance = ?, updated_at = ? WHERE uid = ?;`,
-        args: [balanceAfter, now, userId],
+        args: [confirmedBalanceAfter, now, canonicalUid],
       });
 
       // 5. Record Ledger Entry
-      const ledgerId = `led_${Math.random().toString(36).substring(2, 11)}`;
+      const ledgerId = `led_${crypto.randomBytes(8).toString("hex")}`;
       await tx.execute({
-        sql: `INSERT INTO wallet_ledger (
-          id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
-          balance_before, balance_after, reference, idempotency_key,
-          service_name, provider, description, metadata, created_at
-        ) VALUES (?, ?, ?, ?, 'DEBIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        sql: `
+          INSERT INTO wallet_ledger (
+            id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
+            balance_before, balance_after, reference, idempotency_key,
+            service_name, provider, description, metadata, created_at
+          ) VALUES (?, ?, ?, ?, 'DEBIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        `,
         args: [
           ledgerId,
           ledgerId,
           wallet.id,
-          userId,
+          canonicalUid,
           amount,
           fee,
           balanceBefore,
-          balanceAfter,
-          reference,
-          idempotencyKey || null,
+          confirmedBalanceAfter,
+          effectiveReference,
+          effectiveIdempotencyKey,
           serviceName,
-          provider || "System",
+          provider,
           description,
           metadata ? JSON.stringify(metadata) : null,
           now,
@@ -1521,20 +1736,24 @@ export class AtomicWalletOperations {
       });
 
       // 6. Record Transaction
-      const txId = `tx_${Math.random().toString(36).substring(2, 11)}`;
-      await tx.execute({
-        sql: `INSERT INTO transactions (
-          id, transaction_id, reference, idempotency_key, user_id, wallet_id,
-          service_name, service_category, service_type, amount, fee, total_amount,
-          wallet_balance_before, wallet_balance_after, status, provider,
-          recipient_details, description, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?);`,
+      const txId = `tx_${crypto.randomBytes(8).toString("hex")}`;
+      const txInsert = await tx.execute({
+        sql: `
+          INSERT INTO transactions (
+            id, transaction_id, reference, idempotency_key, user_id, wallet_id,
+            service_name, service_category, service_type, amount, fee, total_amount,
+            wallet_balance_before, wallet_balance_after, status, provider,
+            provider_reference, recipient_details, description, raw_payload, raw_response,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?, ?)
+          RETURNING *;
+        `,
         args: [
           txId,
           txId,
-          reference,
-          idempotencyKey || null,
-          userId,
+          effectiveReference,
+          effectiveIdempotencyKey,
+          canonicalUid,
           wallet.id,
           serviceName,
           serviceCategory,
@@ -1543,10 +1762,13 @@ export class AtomicWalletOperations {
           fee,
           totalDebit,
           balanceBefore,
-          balanceAfter,
-          provider || "System",
+          confirmedBalanceAfter,
+          provider,
+          providerReference || null,
           recipientDetails || null,
           description,
+          rawPayload || (metadata ? JSON.stringify(metadata) : null),
+          rawResponse || null,
           now,
           now,
         ],
@@ -1554,9 +1776,420 @@ export class AtomicWalletOperations {
 
       return {
         success: true,
-        newBalance: balanceAfter,
+        newBalance: confirmedBalanceAfter,
+        previousBalance: balanceBefore,
         ledgerId,
         txId,
+        walletId: wallet.id,
+        userId: canonicalUid,
+        transaction: txInsert.rows[0] as unknown as TursoTransaction,
+      };
+    });
+  }
+
+  /**
+   * Atomically places a balance hold for an in-flight/pending transaction.
+   */
+  static async holdBalanceAtomic(params: {
+    userId: string;
+    amount: number;
+    reference: string;
+    serviceName: string;
+    provider?: string;
+    description?: string;
+  }): Promise<{
+    success: boolean;
+    balance: number;
+    heldBalance: number;
+    availableBalance: number;
+    ledgerId: string;
+    txId: string;
+    transaction: TursoTransaction;
+  }> {
+    const { userId, amount, reference, serviceName, provider = "System", description } = params;
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Hold amount must be greater than zero");
+    }
+
+    return await withTursoTransaction(async (tx) => {
+      const checkRef = await tx.execute({
+        sql: `SELECT id FROM transactions WHERE reference = ? LIMIT 1;`,
+        args: [reference],
+      });
+      if (checkRef.rows.length > 0) {
+        throw new Error(`Duplicate hold reference: '${reference}' already exists.`);
+      }
+
+      const { canonicalUid, wallet } = await this.resolveUserAndWalletInTx(tx, userId, true);
+      if (wallet.status === "SUSPENDED" || wallet.status === "FROZEN") {
+        throw new Error(`Wallet is ${wallet.status}. Hold operation denied.`);
+      }
+
+      const now = new Date().toISOString();
+      const balBefore = Number(wallet.balance || 0);
+      const upd = await tx.execute({
+        sql: `
+          UPDATE wallets
+          SET held_balance = COALESCE(held_balance, 0) + ?, updated_at = ?
+          WHERE id = ? AND (balance - COALESCE(held_balance, 0)) >= ?
+          RETURNING balance, held_balance;
+        `,
+        args: [amount, now, wallet.id, amount],
+      });
+
+      if (!upd.rows || upd.rows.length === 0) {
+        const avail = Math.max(0, balBefore - Number(wallet.held_balance || 0));
+        throw new Error(`Insufficient available funds for hold: required ₦${amount.toFixed(2)}, available ₦${avail.toFixed(2)}`);
+      }
+
+      const balance = Number(upd.rows[0].balance || 0);
+      const heldBalance = Number(upd.rows[0].held_balance || 0);
+      const availableBalance = Math.max(0, balance - heldBalance);
+
+      const ledgerId = `led_${crypto.randomBytes(8).toString("hex")}`;
+      await tx.execute({
+        sql: `
+          INSERT INTO wallet_ledger (
+            id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
+            balance_before, balance_after, reference, service_name, provider,
+            description, created_at
+          ) VALUES (?, ?, ?, ?, 'HOLD', ?, 0, ?, ?, ?, ?, ?, ?, ?);
+        `,
+        args: [
+          ledgerId,
+          ledgerId,
+          wallet.id,
+          canonicalUid,
+          amount,
+          balBefore,
+          balBefore,
+          reference,
+          serviceName,
+          provider,
+          description || `Held ₦${amount.toLocaleString()} pending ${serviceName}`,
+          now,
+        ],
+      });
+
+      const txId = `tx_${crypto.randomBytes(8).toString("hex")}`;
+      const txInsert = await tx.execute({
+        sql: `
+          INSERT INTO transactions (
+            id, transaction_id, reference, user_id, wallet_id,
+            service_name, service_category, service_type, amount, fee, total_amount,
+            wallet_balance_before, wallet_balance_after, status, provider,
+            description, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'HOLD', 'BALANCE_HOLD', ?, 0, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
+          RETURNING *;
+        `,
+        args: [
+          txId,
+          txId,
+          reference,
+          canonicalUid,
+          wallet.id,
+          serviceName,
+          amount,
+          amount,
+          balBefore,
+          balBefore,
+          provider,
+          description || `Held ₦${amount.toLocaleString()} pending ${serviceName}`,
+          now,
+          now,
+        ],
+      });
+
+      return {
+        success: true,
+        balance,
+        heldBalance,
+        availableBalance,
+        ledgerId,
+        txId,
+        transaction: txInsert.rows[0] as unknown as TursoTransaction,
+      };
+    });
+  }
+
+  /**
+   * Releases a pending balance hold, either committing the debit or releasing back to available.
+   */
+  static async releaseHoldAtomic(params: {
+    userId: string;
+    reference?: string;
+    transactionId?: string;
+    commitDebit: boolean;
+  }): Promise<{
+    success: boolean;
+    committed: boolean;
+    balance: number;
+    heldBalance: number;
+    availableBalance: number;
+    transaction: TursoTransaction;
+  }> {
+    const { userId, reference, transactionId, commitDebit } = params;
+    const lookupKey = String(transactionId || reference || "").trim();
+    if (!lookupKey) {
+      throw new Error("Transaction ID or reference is required to release held balance.");
+    }
+
+    return await withTursoTransaction(async (tx) => {
+      const { canonicalUid, wallet } = await this.resolveUserAndWalletInTx(tx, userId, true);
+
+      const pendingRes = await tx.execute({
+        sql: `
+          SELECT * FROM transactions
+          WHERE user_id = ? AND status = 'PENDING' AND (id = ? OR transaction_id = ? OR reference = ?)
+          LIMIT 1;
+        `,
+        args: [canonicalUid, lookupKey, lookupKey, lookupKey],
+      });
+
+      if (!pendingRes.rows || pendingRes.rows.length === 0) {
+        throw new Error(`No matching PENDING hold transaction found for '${lookupKey}'.`);
+      }
+
+      const pendingTx = pendingRes.rows[0] as unknown as TursoTransaction;
+      const holdAmount = Number(pendingTx.total_amount || pendingTx.amount || 0);
+      const balBefore = Number(wallet.balance || 0);
+      const now = new Date().toISOString();
+
+      let updWalletRes: any;
+      if (commitDebit) {
+        updWalletRes = await tx.execute({
+          sql: `
+            UPDATE wallets
+            SET balance = balance - ?,
+                held_balance = CASE WHEN COALESCE(held_balance, 0) >= ? THEN held_balance - ? ELSE 0 END,
+                total_debits = COALESCE(total_debits, 0) + ?,
+                updated_at = ?
+            WHERE id = ? AND balance >= ?
+            RETURNING balance, held_balance;
+          `,
+          args: [holdAmount, holdAmount, holdAmount, holdAmount, now, wallet.id, holdAmount],
+        });
+        if (!updWalletRes.rows || updWalletRes.rows.length === 0) {
+          throw new Error("Insufficient balance to commit held debit.");
+        }
+      } else {
+        updWalletRes = await tx.execute({
+          sql: `
+            UPDATE wallets
+            SET held_balance = CASE WHEN COALESCE(held_balance, 0) >= ? THEN held_balance - ? ELSE 0 END,
+                updated_at = ?
+            WHERE id = ?
+            RETURNING balance, held_balance;
+          `,
+          args: [holdAmount, holdAmount, now, wallet.id],
+        });
+      }
+
+      const newBalance = Number(updWalletRes.rows[0]?.balance ?? balBefore);
+      const newHeld = Number(updWalletRes.rows[0]?.held_balance ?? 0);
+
+      if (commitDebit) {
+        await tx.execute({
+          sql: `UPDATE users SET wallet_balance = ?, updated_at = ? WHERE uid = ?;`,
+          args: [newBalance, now, canonicalUid],
+        });
+      }
+
+      const nextStatus = commitDebit ? "SUCCESS" : "FAILED";
+      const txUpdRes = await tx.execute({
+        sql: `
+          UPDATE transactions
+          SET status = ?,
+              wallet_balance_after = ?,
+              description = ?,
+              updated_at = ?
+          WHERE id = ?
+          RETURNING *;
+        `,
+        args: [
+          nextStatus,
+          newBalance,
+          commitDebit ? `Committed hold for ${pendingTx.service_name}` : `Released hold for ${pendingTx.service_name}`,
+          now,
+          pendingTx.id,
+        ],
+      });
+
+      const ledgerId = `led_${crypto.randomBytes(8).toString("hex")}`;
+      await tx.execute({
+        sql: `
+          INSERT INTO wallet_ledger (
+            id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
+            balance_before, balance_after, reference, service_name, provider,
+            description, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?);
+        `,
+        args: [
+          ledgerId,
+          ledgerId,
+          wallet.id,
+          canonicalUid,
+          commitDebit ? "DEBIT" : "RELEASE",
+          holdAmount,
+          balBefore,
+          newBalance,
+          `${pendingTx.reference}_${commitDebit ? "COMMIT" : "RELEASE"}`,
+          pendingTx.service_name,
+          pendingTx.provider || "System",
+          commitDebit ? `Hold committed for ${pendingTx.service_name}` : `Hold released for ${pendingTx.service_name}`,
+          now,
+        ],
+      });
+
+      return {
+        success: true,
+        committed: commitDebit,
+        balance: newBalance,
+        heldBalance: newHeld,
+        availableBalance: Math.max(0, newBalance - newHeld),
+        transaction: txUpdRes.rows[0] as unknown as TursoTransaction,
+      };
+    });
+  }
+
+  /**
+   * Atomically reverses a debit/purchase transaction and refunds the user wallet.
+   */
+  static async reverseTransactionAtomic(params: {
+    userId: string;
+    transactionId: string;
+    reason?: string;
+  }): Promise<{
+    success: boolean;
+    newBalance: number;
+    originalTransaction: TursoTransaction;
+    reversalTransaction: TursoTransaction;
+  }> {
+    const { userId, transactionId, reason } = params;
+    const cleanTxKey = String(transactionId || "").trim();
+    if (!cleanTxKey) {
+      throw new Error("Transaction ID or reference is required for reversal.");
+    }
+
+    return await withTursoTransaction(async (tx) => {
+      const { canonicalUid, wallet } = await this.resolveUserAndWalletInTx(tx, userId, true);
+
+      const origRes = await tx.execute({
+        sql: `
+          SELECT * FROM transactions
+          WHERE user_id = ? AND (id = ? OR transaction_id = ? OR reference = ?)
+          LIMIT 1;
+        `,
+        args: [canonicalUid, cleanTxKey, cleanTxKey, cleanTxKey],
+      });
+
+      if (!origRes.rows || origRes.rows.length === 0) {
+        throw new Error(`Transaction '${cleanTxKey}' not found for user '${canonicalUid}'.`);
+      }
+
+      const origTx = origRes.rows[0] as unknown as TursoTransaction;
+      if (origTx.status === "REVERSED") {
+        throw new Error(`Transaction '${cleanTxKey}' is already reversed.`);
+      }
+
+      const refundAmount = Number(origTx.total_amount || origTx.amount || 0);
+      if (refundAmount <= 0) {
+        throw new Error("Original transaction amount is invalid for reversal.");
+      }
+
+      const now = new Date().toISOString();
+      const origUpd = await tx.execute({
+        sql: `
+          UPDATE transactions
+          SET status = 'REVERSED', updated_at = ?
+          WHERE id = ? AND status != 'REVERSED'
+          RETURNING *;
+        `,
+        args: [now, origTx.id],
+      });
+      if (!origUpd.rows || origUpd.rows.length === 0) {
+        throw new Error(`Transaction '${cleanTxKey}' has already been reversed.`);
+      }
+
+      const balBefore = Number(wallet.balance || 0);
+      const balAfter = Math.round((balBefore + refundAmount) * 100) / 100;
+      const totalCredits = Math.round((Number(wallet.total_credits || 0) + refundAmount) * 100) / 100;
+
+      await tx.execute({
+        sql: `
+          UPDATE wallets
+          SET balance = ?, total_credits = ?, updated_at = ?
+          WHERE id = ?;
+        `,
+        args: [balAfter, totalCredits, now, wallet.id],
+      });
+
+      await tx.execute({
+        sql: `UPDATE users SET wallet_balance = ?, updated_at = ? WHERE uid = ?;`,
+        args: [balAfter, now, canonicalUid],
+      });
+
+      const reversalRef = `REV_${origTx.reference || origTx.id}`;
+      const ledgerId = `led_${crypto.randomBytes(8).toString("hex")}`;
+      await tx.execute({
+        sql: `
+          INSERT INTO wallet_ledger (
+            id, ledger_id, wallet_id, user_id, entry_type, amount, fee,
+            balance_before, balance_after, reference, service_name, provider,
+            description, created_at
+          ) VALUES (?, ?, ?, ?, 'REVERSAL', ?, 0, ?, ?, ?, ?, ?, ?, ?);
+        `,
+        args: [
+          ledgerId,
+          ledgerId,
+          wallet.id,
+          canonicalUid,
+          refundAmount,
+          balBefore,
+          balAfter,
+          reversalRef,
+          `Reversal: ${origTx.service_name}`,
+          "System",
+          reason || `Reversal for failed transaction ${origTx.reference || origTx.id}`,
+          now,
+        ],
+      });
+
+      const revTxId = `tx_${crypto.randomBytes(8).toString("hex")}`;
+      const revInsert = await tx.execute({
+        sql: `
+          INSERT INTO transactions (
+            id, transaction_id, reference, idempotency_key, user_id, wallet_id,
+            service_name, service_category, service_type, amount, fee, total_amount,
+            wallet_balance_before, wallet_balance_after, status, provider,
+            provider_reference, description, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'REFUND', 'REFUND', ?, 0, ?, ?, ?, 'SUCCESS', 'System', ?, ?, ?, ?)
+          RETURNING *;
+        `,
+        args: [
+          revTxId,
+          revTxId,
+          reversalRef,
+          reversalRef,
+          canonicalUid,
+          wallet.id,
+          `Refund: ${origTx.service_name}`,
+          refundAmount,
+          refundAmount,
+          balBefore,
+          balAfter,
+          origTx.reference || origTx.id,
+          reason || `Automatic reversal for transaction ${origTx.reference || origTx.id}`,
+          now,
+          now,
+        ],
+      });
+
+      return {
+        success: true,
+        newBalance: balAfter,
+        originalTransaction: origUpd.rows[0] as unknown as TursoTransaction,
+        reversalTransaction: revInsert.rows[0] as unknown as TursoTransaction,
       };
     });
   }
@@ -1574,6 +2207,11 @@ export class WebhookRepository {
         signature_valid, status, payload, processing_error, ip_address,
         processed_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(event_id) DO UPDATE SET
+        signature_valid = excluded.signature_valid,
+        status = excluded.status,
+        processing_error = excluded.processing_error,
+        processed_at = COALESCE(excluded.processed_at, webhook_events.processed_at)
       RETURNING *;
     `;
     const args = [
@@ -1602,6 +2240,17 @@ export class WebhookRepository {
     return (result.rows[0] as unknown as TursoWebhookEvent) || null;
   }
 
+  static async findProcessedByReference(reference: string): Promise<TursoWebhookEvent | null> {
+    if (!reference) return null;
+    const sql = `
+      SELECT * FROM webhook_events
+      WHERE reference = ? AND status = 'PROCESSED' AND signature_valid = 1
+      ORDER BY created_at DESC LIMIT 1;
+    `;
+    const result = await executeTurso(sql, [reference.trim()]);
+    return (result.rows[0] as unknown as TursoWebhookEvent) || null;
+  }
+
   static async updateStatus(
     eventId: string,
     status: TursoWebhookEvent["status"],
@@ -1611,15 +2260,21 @@ export class WebhookRepository {
     const sql = `
       UPDATE webhook_events
       SET status = ?, processing_error = ?, processed_at = ?
-      WHERE event_id = ?;
+      WHERE event_id = ? OR id = ?;
     `;
-    const result = await executeTurso(sql, [status, processingError || null, now, eventId]);
+    const result = await executeTurso(sql, [status, processingError || null, now, eventId, eventId]);
     return (result.rowsAffected || 0) > 0;
+  }
+
+  static async listRecent(limit = 100): Promise<TursoWebhookEvent[]> {
+    const sql = `SELECT * FROM webhook_events ORDER BY created_at DESC LIMIT ?;`;
+    const result = await executeTurso(sql, [limit]);
+    return (result.rows || []) as unknown as TursoWebhookEvent[];
   }
 }
 
 // -----------------------------------------------------------------------------
-// 13. REFUND & RECONCILIATION REPOSITORIES
+// 13. REFUND & RECONCILIATION & UNMATCHED PAYMENT REPOSITORIES
 // -----------------------------------------------------------------------------
 export class RefundRepository {
   static async create(refund: {
@@ -1638,8 +2293,8 @@ export class RefundRepository {
     const sql = `
       INSERT INTO refunds (
         id, refund_id, original_transaction_id, original_reference, user_id,
-        wallet_id, amount, reason, status, processed_by_admin_uid, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        wallet_id, amount, reason, status, processed_by_admin_uid, processed_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       RETURNING *;
     `;
     const args = [
@@ -1653,6 +2308,7 @@ export class RefundRepository {
       refund.reason,
       refund.status || "PENDING",
       refund.processed_by_admin_uid || null,
+      refund.status === "COMPLETED" ? now : null,
       now,
       now,
     ];
@@ -1660,15 +2316,50 @@ export class RefundRepository {
     return result.rows[0];
   }
 
+  static async findById(idOrRefundId: string) {
+    const sql = `SELECT * FROM refunds WHERE id = ? OR refund_id = ? LIMIT 1;`;
+    const result = await executeTurso(sql, [idOrRefundId, idOrRefundId]);
+    return result.rows[0] || null;
+  }
+
   static async listByUser(userId: string) {
     const sql = `SELECT * FROM refunds WHERE user_id = ? ORDER BY created_at DESC;`;
     const result = await executeTurso(sql, [userId]);
     return result.rows;
   }
+
+  static async listAll(options?: { userId?: string; status?: string; limit?: number; offset?: number }) {
+    const where: string[] = [];
+    const args: any[] = [];
+    if (options?.userId) {
+      where.push("user_id = ?");
+      args.push(options.userId);
+    }
+    if (options?.status && options.status !== "ALL") {
+      where.push("upper(status) = upper(?)");
+      args.push(options.status);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const sql = `SELECT * FROM refunds ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?;`;
+    const result = await executeTurso(sql, [...args, options?.limit || 100, options?.offset || 0]);
+    return result.rows || [];
+  }
+
+  static async updateStatus(id: string, status: "PENDING" | "COMPLETED" | "REJECTED", adminUid?: string) {
+    const now = new Date().toISOString();
+    const sql = `
+      UPDATE refunds
+      SET status = ?, processed_by_admin_uid = COALESCE(?, processed_by_admin_uid), processed_at = ?, updated_at = ?
+      WHERE id = ? OR refund_id = ?
+      RETURNING *;
+    `;
+    const result = await executeTurso(sql, [status, adminUid || null, now, now, id, id]);
+    return result.rows[0] || null;
+  }
 }
 
 export class ReconciliationRepository {
-  static async create(rec: {
+  static async upsert(rec: {
     id: string;
     reconciliation_id: string;
     payment_reference: string;
@@ -1683,12 +2374,29 @@ export class ReconciliationRepository {
     raw_payload?: string;
   }) {
     const now = new Date().toISOString();
+    // Normalize status to SQL CHECK constraint ('PENDING', 'VERIFIED', 'FAILED', 'UNMATCHED', 'REVERSED')
+    const rawStatus = String(rec.status || "PENDING").toUpperCase();
+    const normStatus =
+      rawStatus === "CREDITED" || rawStatus === "SUCCESS" || rawStatus === "RESOLVED" || rawStatus === "VERIFIED"
+        ? "VERIFIED"
+        : ["PENDING", "FAILED", "UNMATCHED", "REVERSED"].includes(rawStatus)
+          ? rawStatus
+          : "PENDING";
+
     const sql = `
       INSERT INTO reconciliations (
         id, reconciliation_id, payment_reference, provider_transaction_id,
         provider, amount, account_number, status, user_id, wallet_id,
         verification_result, raw_payload, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(payment_reference) DO UPDATE SET
+        provider_transaction_id = COALESCE(excluded.provider_transaction_id, reconciliations.provider_transaction_id),
+        status = excluded.status,
+        user_id = COALESCE(excluded.user_id, reconciliations.user_id),
+        wallet_id = COALESCE(excluded.wallet_id, reconciliations.wallet_id),
+        verification_result = COALESCE(excluded.verification_result, reconciliations.verification_result),
+        raw_payload = COALESCE(excluded.raw_payload, reconciliations.raw_payload),
+        updated_at = excluded.updated_at
       RETURNING *;
     `;
     const args = [
@@ -1699,7 +2407,7 @@ export class ReconciliationRepository {
       rec.provider,
       rec.amount,
       rec.account_number || null,
-      rec.status || "PENDING",
+      normStatus,
       rec.user_id || null,
       rec.wallet_id || null,
       rec.verification_result || null,
@@ -1711,10 +2419,691 @@ export class ReconciliationRepository {
     return result.rows[0];
   }
 
+  static async create(rec: Parameters<typeof ReconciliationRepository.upsert>[0]) {
+    return this.upsert(rec);
+  }
+
   static async findByReference(paymentReference: string) {
-    const sql = `SELECT * FROM reconciliations WHERE payment_reference = ? LIMIT 1;`;
-    const result = await executeTurso(sql, [paymentReference]);
+    if (!paymentReference) return null;
+    const clean = String(paymentReference).trim();
+    const sql = `
+      SELECT * FROM reconciliations
+      WHERE payment_reference = ? OR provider_transaction_id = ? OR reconciliation_id = ? OR id = ?
+      LIMIT 1;
+    `;
+    const result = await executeTurso(sql, [clean, clean, clean, clean]);
     return result.rows[0] || null;
+  }
+
+  static async listFiltered(options?: { status?: string; provider?: string; limit?: number; offset?: number }) {
+    const where: string[] = [];
+    const args: any[] = [];
+    if (options?.status && options.status.toUpperCase() !== "ALL") {
+      where.push("upper(status) = upper(?)");
+      args.push(options.status.trim());
+    }
+    if (options?.provider && options.provider.toUpperCase() !== "ALL") {
+      where.push("lower(provider) LIKE ?");
+      args.push(`%${options.provider.trim().toLowerCase()}%`);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(Number(options?.limit || 100), 1), 1000);
+    const offset = Math.max(Number(options?.offset || 0), 0);
+    const result = await executeTurso(
+      `SELECT * FROM reconciliations ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?;`,
+      [...args, limit, offset]
+    );
+    return result.rows || [];
+  }
+
+  static async listUnresolved(limit = 200) {
+    const sql = `SELECT * FROM reconciliations WHERE status IN ('PENDING', 'UNMATCHED') ORDER BY created_at DESC LIMIT ?;`;
+    const result = await executeTurso(sql, [limit]);
+    return result.rows || [];
+  }
+}
+
+export class UnmatchedPaymentRepository {
+  private static columnsEnsured = false;
+
+  static async ensureColumns() {
+    if (this.columnsEnsured) return;
+    this.columnsEnsured = true;
+    const alters = [
+      "ALTER TABLE unmatched_payments ADD COLUMN payment_reference TEXT;",
+      "ALTER TABLE unmatched_payments ADD COLUMN status TEXT DEFAULT 'UNMATCHED';",
+      "ALTER TABLE unmatched_payments ADD COLUMN user_id TEXT;",
+      "ALTER TABLE unmatched_payments ADD COLUMN user_email TEXT;",
+      "ALTER TABLE unmatched_payments ADD COLUMN wallet_id TEXT;",
+      "ALTER TABLE unmatched_payments ADD COLUMN failure_reason TEXT;",
+      "ALTER TABLE unmatched_payments ADD COLUMN updated_at TEXT;",
+    ];
+    for (const q of alters) {
+      await executeTurso(q).catch(() => {});
+    }
+  }
+
+  static async upsert(item: {
+    id: string;
+    provider_reference: string;
+    payment_reference?: string;
+    provider: string;
+    amount: number;
+    account_number?: string;
+    session_id?: string;
+    user_id?: string;
+    user_email?: string;
+    wallet_id?: string;
+    status?: string;
+    failure_reason?: string;
+    raw_payload?: string;
+    resolved?: number | boolean;
+  }) {
+    await this.ensureColumns();
+    const now = new Date().toISOString();
+    const ref = item.provider_reference || item.payment_reference || item.id;
+    const existing = await this.findByIdOrReference(ref);
+    if (existing) {
+      const updSql = `
+        UPDATE unmatched_payments
+        SET amount = COALESCE(?, amount),
+            account_number = COALESCE(?, account_number),
+            payment_reference = COALESCE(?, payment_reference),
+            user_id = COALESCE(?, user_id),
+            user_email = COALESCE(?, user_email),
+            failure_reason = COALESCE(?, failure_reason),
+            raw_payload = COALESCE(?, raw_payload),
+            status = COALESCE(?, status),
+            updated_at = ?
+        WHERE id = ?
+        RETURNING *;
+      `;
+      const res = await executeTurso(updSql, [
+        item.amount ?? null,
+        item.account_number ?? null,
+        item.payment_reference || ref,
+        item.user_id ?? null,
+        item.user_email ?? null,
+        item.failure_reason ?? null,
+        item.raw_payload ?? null,
+        item.status ?? null,
+        now,
+        existing.id,
+      ]);
+      return res.rows[0] || existing;
+    }
+
+    const sql = `
+      INSERT INTO unmatched_payments (
+        id, provider_reference, payment_reference, provider, amount, account_number,
+        session_id, user_id, user_email, wallet_id, status, failure_reason,
+        raw_payload, resolved, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *;
+    `;
+    const args = [
+      item.id,
+      ref,
+      item.payment_reference || ref,
+      item.provider || "Aspfiy Payment Portal",
+      Number(item.amount || 0),
+      item.account_number || null,
+      item.session_id || null,
+      item.user_id || null,
+      item.user_email || null,
+      item.wallet_id || null,
+      item.status || "UNMATCHED",
+      item.failure_reason || null,
+      item.raw_payload || null,
+      item.resolved ? 1 : 0,
+      now,
+      now,
+    ];
+    const result = await executeTurso(sql, args);
+    return result.rows[0];
+  }
+
+  static async findByIdOrReference(idOrRef: string) {
+    await this.ensureColumns();
+    if (!idOrRef) return null;
+    const clean = String(idOrRef).trim();
+    const sql = `
+      SELECT * FROM unmatched_payments
+      WHERE id = ? OR provider_reference = ? OR payment_reference = ?
+      LIMIT 1;
+    `;
+    const result = await executeTurso(sql, [clean, clean, clean]);
+    return result.rows[0] || null;
+  }
+
+  static async listUnresolved(limit = 200) {
+    await this.ensureColumns();
+    const sql = `SELECT * FROM unmatched_payments WHERE COALESCE(resolved, 0) = 0 ORDER BY created_at DESC LIMIT ?;`;
+    const result = await executeTurso(sql, [limit]);
+    return result.rows || [];
+  }
+
+  static async listAll(options?: { resolved?: boolean; status?: string; limit?: number; offset?: number }) {
+    await this.ensureColumns();
+    const where: string[] = [];
+    const args: any[] = [];
+    if (options?.resolved !== undefined) {
+      where.push("COALESCE(resolved, 0) = ?");
+      args.push(options.resolved ? 1 : 0);
+    }
+    if (options?.status && options.status !== "ALL") {
+      where.push("upper(COALESCE(status, 'UNMATCHED')) = upper(?)");
+      args.push(options.status);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const sql = `SELECT * FROM unmatched_payments ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?;`;
+    const result = await executeTurso(sql, [...args, options?.limit || 200, options?.offset || 0]);
+    return result.rows || [];
+  }
+
+  static async markResolved(idOrRef: string, resolvedByUid: string, notes: string, userId?: string) {
+    await this.ensureColumns();
+    const now = new Date().toISOString();
+    const sql = `
+      UPDATE unmatched_payments
+      SET resolved = 1,
+          status = 'RESOLVED',
+          resolved_by_admin_uid = ?,
+          resolved_at = ?,
+          resolution_notes = ?,
+          user_id = COALESCE(?, user_id),
+          updated_at = ?
+      WHERE id = ? OR provider_reference = ? OR payment_reference = ?
+      RETURNING *;
+    `;
+    const result = await executeTurso(sql, [
+      resolvedByUid,
+      now,
+      notes,
+      userId || null,
+      now,
+      idOrRef,
+      idOrRef,
+      idOrRef,
+    ]);
+    return result.rows[0] || null;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 13B. NOTIFICATIONS, WALLET ADMIN ACTIONS, WEBHOOK CONFIGS, NOTES & REPORTS
+// -----------------------------------------------------------------------------
+export class NotificationRepository {
+  static async ensureTable() {
+    await executeTurso(`
+      CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        notification_id TEXT NOT NULL UNIQUE,
+        user_id TEXT,
+        user_email TEXT,
+        target_email TEXT,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        body TEXT,
+        category TEXT NOT NULL DEFAULT 'SYSTEM',
+        type TEXT NOT NULL DEFAULT 'INFO',
+        channel TEXT NOT NULL DEFAULT 'IN_APP',
+        priority TEXT NOT NULL DEFAULT 'NORMAL',
+        status TEXT NOT NULL DEFAULT 'UNREAD',
+        is_read INTEGER NOT NULL DEFAULT 0,
+        read_at TEXT,
+        reference TEXT,
+        metadata TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `).catch(() => {});
+  }
+
+  static async create(n: {
+    id: string;
+    user_id?: string | null;
+    user_email?: string | null;
+    target_email?: string | null;
+    title: string;
+    message: string;
+    body?: string | null;
+    category?: string;
+    type?: string;
+    channel?: string;
+    priority?: string;
+    status?: string;
+    is_read?: boolean | number;
+    read_at?: string | null;
+    reference?: string | null;
+    metadata?: any;
+  }) {
+    await this.ensureTable();
+    const now = new Date().toISOString();
+    const isRead = n.is_read ? 1 : 0;
+    const sql = `
+      INSERT INTO notifications (
+        id, notification_id, user_id, user_email, target_email, title, message, body,
+        category, type, channel, priority, status, is_read, read_at, reference, metadata,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *;
+    `;
+    const args = [
+      n.id,
+      n.id,
+      n.user_id || null,
+      n.user_email || null,
+      n.target_email || null,
+      n.title,
+      n.message,
+      n.body || n.message,
+      n.category || "SYSTEM",
+      n.type || "INFO",
+      n.channel || "IN_APP",
+      n.priority || "NORMAL",
+      n.status || (isRead ? "READ" : "UNREAD"),
+      isRead,
+      n.read_at || null,
+      n.reference || null,
+      n.metadata ? (typeof n.metadata === "string" ? n.metadata : JSON.stringify(n.metadata)) : null,
+      now,
+      now,
+    ];
+    const res = await executeTurso(sql, args);
+    return res.rows[0];
+  }
+
+  static async listForUser(userIdOrEmail: string, options?: { unreadOnly?: boolean; limit?: number }) {
+    await this.ensureTable();
+    const clean = String(userIdOrEmail || "").trim();
+    const limit = Math.min(Math.max(Number(options?.limit || 100), 1), 500);
+    const where: string[] = [];
+    const args: any[] = [];
+    if (clean) {
+      where.push("(user_id = ? OR lower(user_email) = lower(?) OR lower(target_email) = lower(?))");
+      args.push(clean, clean, clean);
+    }
+    if (options?.unreadOnly) {
+      where.push("is_read = 0");
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const res = await executeTurso(
+      `SELECT * FROM notifications ${whereSql} ORDER BY created_at DESC LIMIT ?;`,
+      [...args, limit]
+    );
+    return res.rows || [];
+  }
+
+  static async listAll(limit = 200) {
+    await this.ensureTable();
+    const res = await executeTurso(`SELECT * FROM notifications ORDER BY created_at DESC LIMIT ?;`, [limit]);
+    return res.rows || [];
+  }
+
+  static async findById(id: string) {
+    await this.ensureTable();
+    const res = await executeTurso(`SELECT * FROM notifications WHERE id = ? OR notification_id = ? LIMIT 1;`, [id, id]);
+    return res.rows[0] || null;
+  }
+
+  static async update(id: string, updates: Record<string, any>) {
+    await this.ensureTable();
+    const now = new Date().toISOString();
+    const allowed = ["title", "message", "body", "category", "type", "status", "is_read", "read_at"];
+    const keys = allowed.filter((k) => updates[k] !== undefined);
+    if (keys.length === 0) return this.findById(id);
+    const setSql = keys.map((k) => `${k} = ?`).join(", ");
+    const args = keys.map((k) => (k === "is_read" ? (updates[k] ? 1 : 0) : updates[k]));
+    args.push(now, id, id);
+    const res = await executeTurso(
+      `UPDATE notifications SET ${setSql}, updated_at = ? WHERE id = ? OR notification_id = ? RETURNING *;`,
+      args
+    );
+    return res.rows[0] || null;
+  }
+
+  static async markAllRead(userIdOrEmail?: string) {
+    await this.ensureTable();
+    const now = new Date().toISOString();
+    if (userIdOrEmail && userIdOrEmail.trim()) {
+      const clean = userIdOrEmail.trim();
+      const res = await executeTurso(
+        `UPDATE notifications SET is_read = 1, status = 'READ', read_at = ?, updated_at = ? WHERE is_read = 0 AND (user_id = ? OR lower(user_email) = lower(?) OR lower(target_email) = lower(?));`,
+        [now, now, clean, clean, clean]
+      );
+      return Number(res.rowsAffected || 0);
+    }
+    const res = await executeTurso(
+      `UPDATE notifications SET is_read = 1, status = 'READ', read_at = ?, updated_at = ? WHERE is_read = 0;`,
+      [now, now]
+    );
+    return Number(res.rowsAffected || 0);
+  }
+
+  static async deleteById(id: string) {
+    await this.ensureTable();
+    const res = await executeTurso(`DELETE FROM notifications WHERE id = ? OR notification_id = ?;`, [id, id]);
+    return (res.rowsAffected || 0) > 0;
+  }
+}
+
+export class WalletAdminActionRepository {
+  static async ensureTable() {
+    await executeTurso(`
+      CREATE TABLE IF NOT EXISTS wallet_admin_actions (
+        id TEXT PRIMARY KEY,
+        action_type TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        admin_uid TEXT,
+        admin_email TEXT,
+        amount REAL NOT NULL DEFAULT 0.0,
+        previous_balance REAL NOT NULL DEFAULT 0.0,
+        new_balance REAL NOT NULL DEFAULT 0.0,
+        previous_status TEXT,
+        new_status TEXT,
+        reason TEXT,
+        reference TEXT,
+        metadata TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `).catch(() => {});
+  }
+
+  static async record(action: {
+    id?: string;
+    action_type: string;
+    user_id: string;
+    admin_uid?: string;
+    admin_email?: string;
+    amount?: number;
+    previous_balance?: number;
+    new_balance?: number;
+    previous_status?: string;
+    new_status?: string;
+    reason?: string;
+    reference?: string;
+    metadata?: any;
+  }) {
+    await this.ensureTable();
+    const now = new Date().toISOString();
+    const id = action.id || `wact_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await executeTurso(
+      `
+        INSERT INTO wallet_admin_actions (
+          id, action_type, user_id, admin_uid, admin_email, amount,
+          previous_balance, new_balance, previous_status, new_status,
+          reason, reference, metadata, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING *;
+      `,
+      [
+        id,
+        action.action_type,
+        action.user_id,
+        action.admin_uid || null,
+        action.admin_email || null,
+        Number(action.amount || 0),
+        Number(action.previous_balance || 0),
+        Number(action.new_balance || 0),
+        action.previous_status || null,
+        action.new_status || null,
+        action.reason || null,
+        action.reference || null,
+        action.metadata ? (typeof action.metadata === "string" ? action.metadata : JSON.stringify(action.metadata)) : null,
+        now,
+      ]
+    );
+    return res.rows[0];
+  }
+
+  static async listByUser(userId: string, limit = 100) {
+    await this.ensureTable();
+    const res = await executeTurso(
+      `SELECT * FROM wallet_admin_actions WHERE user_id = ? ORDER BY created_at DESC LIMIT ?;`,
+      [userId, limit]
+    );
+    return res.rows || [];
+  }
+
+  static async countAll() {
+    await this.ensureTable();
+    const res = await executeTurso(`SELECT COUNT(*) as total FROM wallet_admin_actions;`);
+    return Number(res.rows[0]?.total || 0);
+  }
+}
+
+export class WebhookConfigRepository {
+  static async ensureTables() {
+    await executeTurso(`
+      CREATE TABLE IF NOT EXISTS webhook_configs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT '*',
+        url TEXT NOT NULL,
+        secret_token TEXT NOT NULL DEFAULT '',
+        signature_header TEXT NOT NULL DEFAULT 'X-Signature',
+        http_method TEXT NOT NULL DEFAULT 'POST',
+        retry_count INTEGER NOT NULL DEFAULT 3,
+        retry_interval INTEGER NOT NULL DEFAULT 60,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        notes TEXT,
+        last_tested_at TEXT,
+        last_result TEXT,
+        last_status_code INTEGER,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `).catch(() => {});
+    await executeTurso(`
+      CREATE TABLE IF NOT EXISTS webhook_delivery_logs (
+        id TEXT PRIMARY KEY,
+        webhook_id TEXT,
+        webhook_name TEXT,
+        provider TEXT,
+        event_type TEXT,
+        url TEXT,
+        result_status TEXT NOT NULL,
+        status_code INTEGER,
+        response_time_ms INTEGER,
+        response_body TEXT,
+        tested_by TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `).catch(() => {});
+  }
+
+  static async listAll() {
+    await this.ensureTables();
+    const res = await executeTurso(`SELECT * FROM webhook_configs ORDER BY created_at DESC;`);
+    return res.rows || [];
+  }
+
+  static async findById(id: string) {
+    await this.ensureTables();
+    const res = await executeTurso(`SELECT * FROM webhook_configs WHERE id = ? LIMIT 1;`, [id]);
+    return res.rows[0] || null;
+  }
+
+  static async upsert(cfg: any) {
+    await this.ensureTables();
+    const now = new Date().toISOString();
+    const id = cfg.id || `whk_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await executeTurso(
+      `
+        INSERT INTO webhook_configs (
+          id, name, provider, event_type, url, secret_token, signature_header,
+          http_method, retry_count, retry_interval, status, notes,
+          last_tested_at, last_result, last_status_code, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          provider = excluded.provider,
+          event_type = excluded.event_type,
+          url = excluded.url,
+          secret_token = excluded.secret_token,
+          signature_header = excluded.signature_header,
+          http_method = excluded.http_method,
+          retry_count = excluded.retry_count,
+          retry_interval = excluded.retry_interval,
+          status = excluded.status,
+          notes = excluded.notes,
+          last_tested_at = COALESCE(excluded.last_tested_at, webhook_configs.last_tested_at),
+          last_result = COALESCE(excluded.last_result, webhook_configs.last_result),
+          last_status_code = COALESCE(excluded.last_status_code, webhook_configs.last_status_code),
+          updated_at = excluded.updated_at
+        RETURNING *;
+      `,
+      [
+        id,
+        cfg.name,
+        cfg.provider,
+        cfg.eventType || cfg.event_type || "*",
+        cfg.url,
+        cfg.secretToken || cfg.secret_token || "",
+        cfg.signatureHeader || cfg.signature_header || "X-Signature",
+        cfg.httpMethod || cfg.http_method || "POST",
+        Number(cfg.retryCount ?? cfg.retry_count ?? 3),
+        Number(cfg.retryInterval ?? cfg.retry_interval ?? 60),
+        cfg.status || "ACTIVE",
+        cfg.notes || null,
+        cfg.lastTestedAt || cfg.last_tested_at || null,
+        cfg.lastResult || cfg.last_result || null,
+        cfg.lastStatusCode ?? cfg.last_status_code ?? null,
+        cfg.createdAt || cfg.created_at || now,
+        now,
+      ]
+    );
+    return res.rows[0];
+  }
+
+  static async deleteById(id: string) {
+    await this.ensureTables();
+    const res = await executeTurso(`DELETE FROM webhook_configs WHERE id = ?;`, [id]);
+    return (res.rowsAffected || 0) > 0;
+  }
+
+  static async recordDeliveryLog(log: any) {
+    await this.ensureTables();
+    const now = new Date().toISOString();
+    const id = log.id || `whlog_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await executeTurso(
+      `
+        INSERT INTO webhook_delivery_logs (
+          id, webhook_id, webhook_name, provider, event_type, url,
+          result_status, status_code, response_time_ms, response_body, tested_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING *;
+      `,
+      [
+        id,
+        log.webhookId || log.webhook_id || null,
+        log.webhookName || log.webhook_name || null,
+        log.provider || null,
+        log.eventType || log.event_type || null,
+        log.url || null,
+        log.status || log.result_status || "SUCCESS",
+        log.statusCode ?? log.status_code ?? null,
+        log.responseTimeMs ?? log.response_time_ms ?? null,
+        log.responseBody || log.response_body || null,
+        log.testedBy || log.tested_by || null,
+        now,
+      ]
+    );
+    return res.rows[0];
+  }
+
+  static async listDeliveryLogs(webhookId?: string, limit = 100) {
+    await this.ensureTables();
+    if (webhookId) {
+      const res = await executeTurso(
+        `SELECT * FROM webhook_delivery_logs WHERE webhook_id = ? ORDER BY created_at DESC LIMIT ?;`,
+        [webhookId, limit]
+      );
+      return res.rows || [];
+    }
+    const res = await executeTurso(`SELECT * FROM webhook_delivery_logs ORDER BY created_at DESC LIMIT ?;`, [limit]);
+    return res.rows || [];
+  }
+}
+
+export class TransactionNoteRepository {
+  static async ensureTable() {
+    await executeTurso(`
+      CREATE TABLE IF NOT EXISTS transaction_notes (
+        id TEXT PRIMARY KEY,
+        transaction_id TEXT NOT NULL,
+        admin_uid TEXT,
+        admin_email TEXT,
+        admin_name TEXT,
+        note TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `).catch(() => {});
+  }
+
+  static async create(entry: { transaction_id: string; admin_uid?: string; admin_email?: string; admin_name?: string; note: string }) {
+    await this.ensureTable();
+    const now = new Date().toISOString();
+    const id = `note_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await executeTurso(
+      `INSERT INTO transaction_notes (id, transaction_id, admin_uid, admin_email, admin_name, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *;`,
+      [id, entry.transaction_id, entry.admin_uid || null, entry.admin_email || null, entry.admin_name || null, entry.note, now]
+    );
+    return res.rows[0];
+  }
+
+  static async listByTransaction(txId: string) {
+    await this.ensureTable();
+    const res = await executeTurso(
+      `SELECT * FROM transaction_notes WHERE transaction_id = ? ORDER BY created_at DESC;`,
+      [txId]
+    );
+    return res.rows || [];
+  }
+}
+
+export class ReconciliationReportRepository {
+  static async ensureTable() {
+    await executeTurso(`
+      CREATE TABLE IF NOT EXISTS reconciliation_reports (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'COMPLETED',
+        matched_count INTEGER NOT NULL DEFAULT 0,
+        discrepancy_count INTEGER NOT NULL DEFAULT 0,
+        total_processed INTEGER NOT NULL DEFAULT 0,
+        details TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `).catch(() => {});
+  }
+
+  static async create(report: { id: string; status: string; matched_count: number; discrepancy_count: number; total_processed: number; details?: any }) {
+    await this.ensureTable();
+    const now = new Date().toISOString();
+    const res = await executeTurso(
+      `
+        INSERT INTO reconciliation_reports (id, status, matched_count, discrepancy_count, total_processed, details, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *;
+      `,
+      [
+        report.id,
+        report.status,
+        report.matched_count,
+        report.discrepancy_count,
+        report.total_processed,
+        report.details ? JSON.stringify(report.details) : null,
+        now,
+      ]
+    );
+    return res.rows[0];
+  }
+
+  static async list(limit = 50) {
+    await this.ensureTable();
+    const res = await executeTurso(`SELECT * FROM reconciliation_reports ORDER BY created_at DESC LIMIT ?;`, [limit]);
+    return res.rows || [];
   }
 }
 

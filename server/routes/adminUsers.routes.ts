@@ -32,6 +32,7 @@ import * as securityStore from "../../src/services/securityStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
 import { EmailOtpService } from "../services/emailOtp.service";
 import { deleteSupabaseUser } from "../services/supabaseAdmin";
+import { TransactionRepository, AuditLogRepository, WalletAdminActionRepository } from "../turso/repositories";
 
 
 const router = express.Router();
@@ -164,19 +165,14 @@ app.post("/api/admin/users/update", requireAdmin, async (req, res) => {
     }
     updates.walletBalance = newBal;
 
-    // Sync walletsStore and db.wallets so ServerWalletEngine validation matches
+    // Sync walletsStore (Turso) so ServerWalletEngine balance matches
     try {
-      const wallet = await ServerWalletEngine.getOrCreateWallet(db, targetUid);
+      const wallet = await ServerWalletEngine.getOrCreateWallet(null, targetUid);
       if (wallet) {
         wallet.balance = newBal;
         wallet.currentBalance = newBal;
         wallet.updatedAt = new Date().toISOString();
         await walletsStore.updateWallet(wallet);
-        if (db.wallets) {
-          const idx = db.wallets.findIndex((w: any) => w.userId === targetUid || w.userId === targetUser.uid || w.userId === targetUser.id);
-          if (idx !== -1) db.wallets[idx] = { ...db.wallets[idx], balance: newBal, currentBalance: newBal };
-          else db.wallets.push(wallet);
-        }
       }
     } catch (wErr) {
       console.warn(`[adminUsers] Failed to sync walletStore: ${wErr}`);
@@ -513,11 +509,11 @@ app.get("/api/admin/users/:userId", requireAdmin, async (req, res) => {
     return res.status(404).json({ success: false, message: `User record with ID ${userId} not found.` });
   }
 
-  const db = readDB();
-  // Filter user's transactions
-  const userTransactions = (db.transactions || []).filter((t: any) => t.userId === userId || t.userEmail === user.email);
-  // Audit logs for user
-  const auditLogs = (db.admin_user_actions || []).filter((a: any) => a.targetUserId === userId);
+  const [userTransactions, auditRes] = await Promise.all([
+    TransactionRepository.findByUserId(userId, 100, 0).catch(() => []),
+    AuditLogRepository.listLogs({ userId, limit: 50 }).catch(() => ({ logs: [] })),
+  ]);
+  const auditLogs = (auditRes as any).logs || [];
 
   res.json({
     success: true,
@@ -719,32 +715,33 @@ app.post("/api/admin/users/:userId/wallet", requireAdmin, async (req, res) => {
   const previousBalance = user.walletBalance || 0;
   let newBalance = previousBalance;
 
+  let actionRef = "";
   try {
     const targetUserId = user.uid || user.id || userId;
     const descriptionText = req.body.description || reason || `Manual adjustment by Admin (${admin.fullName || admin.email})`;
     if (action === "CREDIT") {
-      const ref = "ADM-CR-" + Math.floor(100000 + Math.random() * 900000);
-      const creditRes = await ServerWalletEngine.creditWallet(db, {
+      actionRef = "ADM-CR-" + Math.floor(100000 + Math.random() * 900000);
+      const creditRes = await ServerWalletEngine.creditWallet(null, {
         userId: targetUserId,
         amount: numAmount,
         serviceName: "Admin Manual Wallet Adjustment",
         provider: "System Admin",
         description: descriptionText,
-        reference: ref,
+        reference: actionRef,
         recipientDetails: user.email,
         type: "WALLET_FUNDING",
-        idempotencyKey: ref,
+        idempotencyKey: actionRef,
       });
       newBalance = creditRes.wallet.currentBalance;
     } else if (action === "DEBIT") {
-      const ref = "ADM-DR-" + Math.floor(100000 + Math.random() * 900000);
-      const debitRes = await ServerWalletEngine.debitWallet(db, {
+      actionRef = "ADM-DR-" + Math.floor(100000 + Math.random() * 900000);
+      const debitRes = await ServerWalletEngine.debitWallet(null, {
         userId: targetUserId,
         amount: numAmount,
         serviceName: "Admin Manual Wallet Adjustment",
         provider: "System Admin",
         description: descriptionText,
-        reference: ref,
+        reference: actionRef,
         recipientDetails: user.email,
         type: "SERVICE_PURCHASE",
       });
@@ -758,25 +755,19 @@ app.post("/api/admin/users/:userId/wallet", requireAdmin, async (req, res) => {
 
   const updatedUser = { ...user, walletBalance: newBalance };
 
-  // Record Transaction Entry
-  const txnId = `TXN_ADMIN_${Date.now()}`;
-  if (!db.transactions) db.transactions = [];
-  db.transactions.unshift({
-    id: txnId,
-    transactionId: txnId,
-    userId: user.uid,
-    userEmail: user.email,
-    userName: user.fullName,
-    type: action === "CREDIT" ? "ADMIN_CREDIT" : "ADMIN_DEBIT",
+  await WalletAdminActionRepository.record({
+    action_type: `WALLET_${action}`,
+    user_id: user.uid,
+    admin_uid: admin.uid,
+    admin_email: admin.email,
     amount: numAmount,
-    previousBalance,
-    newBalance,
-    status: "SUCCESSFUL",
-    description: `Admin Wallet ${action}: ${reason}`,
-    timestamp: new Date().toISOString(),
-  });
+    previous_balance: previousBalance,
+    new_balance: newBalance,
+    reason,
+    reference: actionRef,
+  }).catch(() => {});
 
-  const record = recordAdminUserAction(db, {
+  const record = await recordAdminUserAction(null, {
     adminUid: admin.uid,
     adminEmail: admin.email,
     targetUserId: userId,
@@ -786,20 +777,14 @@ app.post("/api/admin/users/:userId/wallet", requireAdmin, async (req, res) => {
     newValues: { walletBalance: newBalance },
   });
 
-  // Push user notification
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF_${Date.now()}`,
+  await notificationsStore.createNotification({
     userId: user.uid,
     userEmail: user.email,
     title: `Wallet ${action === "CREDIT" ? "Credit" : "Debit"} Notification`,
-    body: `Your wallet float was adjusted by ₦${numAmount.toLocaleString()} (${action}). New Balance: ₦${newBalance.toLocaleString()}. Note: ${reason}`,
+    message: `Your wallet float was adjusted by ₦${numAmount.toLocaleString()} (${action}). New Balance: ₦${newBalance.toLocaleString()}. Note: ${reason}`,
     type: "FINANCIAL",
-    read: false,
-    timestamp: new Date().toISOString(),
-  });
-
-  writeDB(db);
+    reference: actionRef,
+  }).catch(() => {});
 
   res.json({
     success: true,

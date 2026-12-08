@@ -1,30 +1,29 @@
 /**
- * SmartLink Payment Verification & Reconciliation Engine
+ * SmartLink Payment Verification & Reconciliation Engine (100% Turso-Backed)
  *
- * Provider-independent payment verification and reconciliation system.
- * Ensures every incoming payment is verified against the active provider's
- * dynamic configuration, prevents duplicate processing, compares payment parameters
- * (Amount, Reference, Account Number, Provider TxID, Status), and enforces state transitions:
- * - PENDING
- * - VERIFIED
- * - FAILED
- * - UNMATCHED
- * - REVERSED
- *
- * Enhanced with resilient multi-tier account matching, zero-loss idempotency,
- * direct server-to-server fallback verification, and bidirectional Turso/db.json sync.
+ * All verification, idempotency, user matching, wallet crediting, payment logging,
+ * reconciliation records, unmatched payment queuing, and notifications execute
+ * strictly against Turso libSQL so zero deposits are ever lost across restarts.
  */
 
+import crypto from "crypto";
 import { ServerWalletEngine } from "./serverWalletEngine";
-import { APIProviderManager } from "./apiProviderManager";
-import { ProviderExecutor, verifyWebhookSignature } from "./providerExecutor";
-import { getActiveProviderAndAdapter, getAdapterById } from "./providerConnector";
+import { verifyWebhookSignature } from "./providerExecutor";
+import { getActiveProviderAndAdapter } from "./providerConnector";
 import * as usersStore from "./usersStore";
 import { formatNaira } from "../utils/formatUtils";
-import { VirtualAccountRepository, UserRepository, TransactionRepository } from "../../server/turso/repositories/index";
+import {
+  VirtualAccountRepository,
+  UserRepository,
+  TransactionRepository,
+  PaymentRepository,
+  ReconciliationRepository,
+  UnmatchedPaymentRepository,
+  ProviderRepository,
+  SettingsRepository,
+  AuditLogRepository,
+} from "../../server/turso/repositories/index";
 import { createNotification } from "./notificationsStore";
-
-const saveDocToStorage = async (...args: any[]) => {};
 
 export type PaymentState = "PENDING" | "VERIFIED" | "FAILED" | "UNMATCHED" | "REVERSED";
 
@@ -80,12 +79,93 @@ export interface IncomingPaymentParams {
   internalTrustedReconcile?: boolean;
 }
 
+async function resolveProviderConfigFromTurso(preferred?: string, payload?: any, fallbackDb?: any): Promise<any> {
+  const hint = String(preferred || "").toLowerCase();
+  const payloadStr = payload ? JSON.stringify(payload).toLowerCase() : "";
+  const isAspfiy = hint.includes("aspfiy") || payloadStr.includes("aspfiy") || !hint;
+
+  // 1. Check Turso providers table
+  try {
+    const provRows = await ProviderRepository.listAll();
+    const row = (provRows || []).find((p: any) => {
+      const name = String(p.name || "").toLowerCase();
+      const pid = String(p.provider_id || p.id || "").toLowerCase();
+      return isAspfiy ? (name.includes("aspfiy") || pid.includes("aspfiy")) : (name.includes(hint) || pid.includes(hint));
+    });
+    if (row) {
+      let cfg: any = {};
+      try {
+        cfg = typeof row.config === "string" ? JSON.parse(row.config) : (row.config || {});
+      } catch {}
+      return {
+        ...cfg,
+        id: row.provider_id || row.id,
+        name: row.name || "Aspfiy Payment Portal",
+        baseUrl: row.base_url || cfg.baseUrl || process.env.ASPFIY_BASE_URL || "https://api-v1.aspfiy.com",
+        secretKey: process.env.ASPFIY_SECRET_KEY || cfg.secretKey || cfg.apiKey || "",
+        apiKey: process.env.ASPFIY_SECRET_KEY || cfg.apiKey || cfg.secretKey || "",
+        webhookSigningSecret:
+          process.env.ASPFIY_SECRET_KEY || cfg.webhookSigningSecret || cfg.webhookSecret || cfg.secretKey || "",
+        webhookSignatureMethod: cfg.webhookSignatureMethod || "MD5_OF_SECRET",
+        supportsTxVerification: true,
+        status: "Active",
+        isActive: true,
+      };
+    }
+  } catch {}
+
+  // 2. Check Turso application_settings
+  try {
+    for (const key of ["api_providers", "apiProviders"]) {
+      const settingRow = await SettingsRepository.get(key);
+      if (settingRow?.value) {
+        const list = typeof settingRow.value === "string" ? JSON.parse(settingRow.value) : settingRow.value;
+        if (Array.isArray(list)) {
+          const matched = list.find((p: any) => {
+            const name = String(p?.name || "").toLowerCase();
+            const id = String(p?.id || "").toLowerCase();
+            return isAspfiy ? (name.includes("aspfiy") || id.includes("aspfiy")) : (name.includes(hint) || id.includes(hint));
+          });
+          if (matched) {
+            return {
+              ...matched,
+              secretKey: process.env.ASPFIY_SECRET_KEY || matched.secretKey || matched.apiKey || "",
+              apiKey: process.env.ASPFIY_SECRET_KEY || matched.apiKey || matched.secretKey || "",
+              webhookSigningSecret:
+                process.env.ASPFIY_SECRET_KEY || matched.webhookSigningSecret || matched.webhookSecret || matched.secretKey || "",
+            };
+          }
+        }
+      }
+    }
+  } catch {}
+
+  // 3. Optional fallback from caller context if present
+  const dbList = fallbackDb?.api_providers || fallbackDb?.apiProviders || [];
+  if (Array.isArray(dbList) && dbList.length > 0) {
+    const found = dbList.find((p: any) =>
+      String(p?.name || p?.id || "").toLowerCase().includes(isAspfiy ? "aspfiy" : hint)
+    );
+    if (found) return found;
+  }
+
+  return {
+    id: "prov_aspfiy",
+    name: "Aspfiy Payment Portal",
+    baseUrl: process.env.ASPFIY_BASE_URL || "https://api-v1.aspfiy.com",
+    secretKey: process.env.ASPFIY_SECRET_KEY || "",
+    apiKey: process.env.ASPFIY_SECRET_KEY || "",
+    webhookSigningSecret: process.env.ASPFIY_SECRET_KEY || "",
+    webhookSignatureMethod: "MD5_OF_SECRET",
+    supportsTxVerification: true,
+    status: "Active",
+    isActive: true,
+  };
+}
+
 export class PaymentVerificationReconciliationEngine {
   /**
-   * Primary Entry Point: Verify & Reconcile Payment
-   * Resolves active provider dynamically, enforces idempotency, validates parameters,
-   * compares payload vs expected data, determines state, credits wallet if VERIFIED,
-   * or stores in unmatched payments for automatic background recovery if UNMATCHED/FAILED.
+   * Primary Entry Point: Verify & Reconcile Payment (100% Turso-Only)
    */
   static async verifyAndReconcilePayment(
     db: any,
@@ -101,56 +181,8 @@ export class PaymentVerificationReconciliationEngine {
     transaction?: any;
     isDuplicate?: boolean;
   }> {
-    if (!db) {
-      return {
-        success: false,
-        code: "DATABASE_UNAVAILABLE",
-        message: "Database context unavailable.",
-      };
-    }
-
-    // 1. Resolve Active Payment Provider dynamically
-    let activeProvider: any = null;
-    const providersList = db.api_providers || db.apiProviders || [];
-    const isAspfiyRequested =
-      params.providerOverride?.toLowerCase().includes("aspfiy") ||
-      (params.payload && JSON.stringify(params.payload).toLowerCase().includes("aspfiy"));
-
-    if (Array.isArray(providersList)) {
-      if (isAspfiyRequested) {
-        activeProvider = providersList.find(
-          (p: any) =>
-            (p.name || "").toLowerCase().includes("aspfiy") ||
-            (p.id || "").toLowerCase().includes("aspfiy")
-        );
-      }
-      if (!activeProvider) {
-        activeProvider = providersList.find(
-          (p: any) =>
-            p.category === "PAYMENT_PROVIDER" ||
-            p.category === "PORTAL" ||
-            p.type === "payment" ||
-            (p.name || "").toLowerCase().includes("aspfiy")
-        );
-      }
-      if (!activeProvider) {
-        activeProvider = providersList.find(
-          (p: any) => p.status === "Active" || p.status === "ENABLED" || p.enabled === true || p.isActive === true
-        );
-      }
-    }
-
-    if (!activeProvider) {
-      activeProvider = {
-        id: "prov_aspfiy",
-        name: "Aspfiy Payment Portal",
-        webhookSignatureMethod: "MD5_OF_SECRET",
-        supportsTxVerification: true,
-        status: "Active",
-        isActive: true,
-      };
-    }
-
+    // 1. Resolve Active Payment Provider dynamically from Turso & env
+    const activeProvider = await resolveProviderConfigFromTurso(params.providerOverride, params.payload, db);
     const providerName =
       params.providerOverride ||
       activeProvider?.name ||
@@ -159,8 +191,7 @@ export class PaymentVerificationReconciliationEngine {
 
     const isAspfiy =
       providerName.toLowerCase().includes("aspfiy") ||
-      activeProvider?.id === "prov_aspfiy" ||
-      activeProvider?.id?.includes("aspfiy");
+      String(activeProvider?.id || "").toLowerCase().includes("aspfiy");
 
     // 2. Extract & Normalize Payment Information across all known provider variations
     const payload = params.payload || {};
@@ -216,7 +247,6 @@ export class PaymentVerificationReconciliationEngine {
     ).trim();
 
     const cleanAccDigits = rawAccountExtracted.replace(/\D/g, "");
-    // Normalize to both raw digits and 10-digit zero-padded string (e.g. 9 digits -> 0XXXXXXXXX)
     const cleanAccPadded = cleanAccDigits.length === 9 ? `0${cleanAccDigits}` : cleanAccDigits;
     const accountNumber = cleanAccPadded || rawAccountExtracted;
 
@@ -253,7 +283,6 @@ export class PaymentVerificationReconciliationEngine {
         ""
     ).trim();
 
-    // Specific unique provider transaction ID distinct from the permanent virtual account reference
     const providerTransactionId = String(
       payload.processorReference ||
         payload.processor_reference ||
@@ -281,7 +310,6 @@ export class PaymentVerificationReconciliationEngine {
         ""
     ).trim();
 
-    // Virtual account reservation reference (e.g. SL-${userId}-...)
     const virtualAccountReservationRef = String(
       eventData.account?.reference ||
         eventData.reservation_reference ||
@@ -291,40 +319,33 @@ export class PaymentVerificationReconciliationEngine {
         ""
     ).trim();
 
-    const rawAmt =
-      payload.amount ||
-      payload.amountPaid ||
-      payload.settledAmount ||
-      payload.orderAmount ||
-      payload.total_amount ||
-      eventData.amountPaid ||
-      eventData.settledAmount ||
-      eventData.total_amount ||
-      eventData.amount ||
-      params.expectedAmount ||
-      0;
-
-    const amount = parseFloat(String(rawAmt));
-
-    const userReference = String(
-      payload.userId ||
-        payload.customerRef ||
-        payload.accountReference ||
-        payload.merchant_reference ||
-        payload.merchantReference ||
-        payload.customerEmail ||
-        payload.email ||
-        (payload.customer && (payload.customer.email || payload.customer.customerEmail || payload.customer.userId || payload.customer.id)) ||
-        eventData.userId ||
-        eventData.customerRef ||
-        eventData.merchant_reference ||
-        eventData.merchantReference ||
-        eventData.customerEmail ||
-        eventData.email ||
-        (eventData.customer && (eventData.customer.email || eventData.customer.customerEmail || eventData.customer.userId || eventData.customer.id)) ||
-        eventData.accountReference ||
-        ""
-    ).trim();
+    const amountCandidates = [
+      payload.amount,
+      payload.amountPaid,
+      payload.amount_paid,
+      payload.settledAmount,
+      payload.settled_amount,
+      payload.orderAmount,
+      payload.order_amount,
+      payload.total_amount,
+      eventData.amountPaid,
+      eventData.amount_paid,
+      eventData.settledAmount,
+      eventData.settled_amount,
+      eventData.orderAmount,
+      eventData.order_amount,
+      eventData.total_amount,
+      eventData.amount,
+      params.expectedAmount,
+    ];
+    let amount = 0;
+    for (const cand of amountCandidates) {
+      const parsed = typeof cand === "number" ? cand : parseFloat(String(cand ?? "").replace(/,/g, ""));
+      if (!isNaN(parsed) && isFinite(parsed) && parsed > 0) {
+        amount = parsed;
+        break;
+      }
+    }
 
     const rawStatus = String(
       payload.status ||
@@ -338,7 +359,7 @@ export class PaymentVerificationReconciliationEngine {
         "SUCCESS"
     ).toUpperCase();
 
-    // Signature verification (ALWAYS enforced unless explicitly invoked by trusted internal reconciliation worker)
+    // Signature verification (ALWAYS enforced unless invoked by trusted internal recovery)
     let signatureVerified = Boolean(params.internalTrustedReconcile);
     let signatureFailureReason: string | undefined = undefined;
     if (!params.internalTrustedReconcile) {
@@ -349,11 +370,15 @@ export class PaymentVerificationReconciliationEngine {
       }
     }
 
-    // 3. Establish Genuine Unique Payment Key (Guarantees Protection Against Duplicate Crediting without Blocking Subsequent Deposits)
-    if (!db.processed_payment_references) db.processed_payment_references = [];
-    if (!db.processed_provider_tx_ids) db.processed_provider_tx_ids = [];
-    if (!db.reconciliation_records) db.reconciliation_records = [];
+    if (!signatureVerified) {
+      return {
+        success: false,
+        code: "INVALID_SIGNATURE",
+        message: signatureFailureReason || "Webhook signature verification failed.",
+      };
+    }
 
+    // 3. Establish Canonical Unique Payment Key
     const isVirtualAccRef = rawReference.startsWith("SL-") || rawReference === virtualAccountReservationRef;
     const txTime = eventData.paid_at || eventData.created_at || eventData.timestamp || eventData.date || "";
 
@@ -364,6 +389,9 @@ export class PaymentVerificationReconciliationEngine {
       uniquePaymentKey = providerTransactionId;
     } else if (txTime) {
       uniquePaymentKey = `${rawReference || "DEP"}_${cleanAccPadded || "ACC"}_${amount}_${txTime}`;
+    } else if (cleanAccPadded && amount > 0) {
+      const hash = crypto.createHash("sha256").update(JSON.stringify(payload || {})).digest("hex").slice(0, 16);
+      uniquePaymentKey = `ASP_${cleanAccPadded}_${amount}_${hash}`;
     } else {
       return {
         success: false,
@@ -374,23 +402,22 @@ export class PaymentVerificationReconciliationEngine {
 
     const effectiveRef = rawReference || uniquePaymentKey;
 
-    if (!signatureVerified) {
-      return {
-        success: false,
-        code: "INVALID_SIGNATURE",
-        message: signatureFailureReason || "Webhook signature verification failed.",
-      };
-    }
-
-    // Strict duplicate payment protection (memory + Turso)
+    // 4. Strict Duplicate Payment Protection purely against Turso Ledger
     const existingTursoTx = await TransactionRepository.findByReference(uniquePaymentKey).catch(() => null);
-    const isDuplicate =
-      db.processed_provider_tx_ids.includes(uniquePaymentKey) ||
-      db.processed_payment_references.includes(uniquePaymentKey) ||
-      (!isVirtualAccRef && effectiveRef && db.processed_payment_references.includes(effectiveRef)) ||
-      Boolean(existingTursoTx);
+    const existingPayment = await PaymentRepository.findByReference(uniquePaymentKey).catch(() => null);
+    const existingRec = await ReconciliationRepository.findByReference(uniquePaymentKey).catch(() => null);
+    const existingAltTx =
+      !isVirtualAccRef && effectiveRef && effectiveRef !== uniquePaymentKey
+        ? await TransactionRepository.findByReference(effectiveRef).catch(() => null)
+        : null;
 
-    if (isDuplicate) {
+    const alreadyCredited =
+      Boolean(existingTursoTx) ||
+      Boolean(existingAltTx) ||
+      (existingPayment && String(existingPayment.status || "").toUpperCase() === "SUCCESS") ||
+      (existingRec && String(existingRec.status || "").toUpperCase() === "VERIFIED");
+
+    if (alreadyCredited) {
       return {
         success: false,
         isDuplicate: true,
@@ -399,25 +426,26 @@ export class PaymentVerificationReconciliationEngine {
       };
     }
 
-    // 4. Validate Status and Server-to-Server Verification (Requirement 3)
-    const isSuccessfulStatus = [
-      "SUCCESS",
-      "SUCCESSFUL",
-      "PAID",
-      "COMPLETED",
-      "APPROVED",
-      "PAYMENT_NOTIFICATION",
-      "RESERVED_ACCOUNT_TRANSACTION",
-      "CHARGE.SUCCESS",
-      "CHARGE.COMPLETED",
-      "TRANSFER.SUCCESS",
-      "PAYMENT",
-      "00",
-      "0",
-      "PAID_SUCCESSFUL",
-      "SUCCESSFUL_TRANSACTION",
-      "PAYMENT_SUCCESS",
-    ].some((s) => rawStatus.includes(s)) ||
+    // 5. Status Validation & Optional Server-to-Server Provider Verification
+    const isSuccessfulStatus =
+      [
+        "SUCCESS",
+        "SUCCESSFUL",
+        "PAID",
+        "COMPLETED",
+        "APPROVED",
+        "PAYMENT_NOTIFICATION",
+        "RESERVED_ACCOUNT_TRANSACTION",
+        "CHARGE.SUCCESS",
+        "CHARGE.COMPLETED",
+        "TRANSFER.SUCCESS",
+        "PAYMENT",
+        "00",
+        "0",
+        "PAID_SUCCESSFUL",
+        "SUCCESSFUL_TRANSACTION",
+        "PAYMENT_SUCCESS",
+      ].some((s) => rawStatus.includes(s)) ||
       String(payload.event || "").toUpperCase().includes("PAYMENT") ||
       String(payload.event || "").toUpperCase().includes("CHARGE") ||
       String(eventData.type || "").toUpperCase().includes("TRANSACTION") ||
@@ -436,13 +464,22 @@ export class PaymentVerificationReconciliationEngine {
     let verifiedAmount = amount;
     let apiVerificationFailureReason: string | undefined = undefined;
 
-    // Direct Server-to-Server Verification with Aspfiy when non-VA transaction reference is available
-    const verifiableRef = (!isVirtualAccRef && rawReference) ? rawReference : (providerTransactionId && !providerTransactionId.startsWith("SL-") ? providerTransactionId : "");
+    const verifiableRef =
+      !isVirtualAccRef && rawReference
+        ? rawReference
+        : providerTransactionId && !providerTransactionId.startsWith("SL-")
+          ? providerTransactionId
+          : "";
     if (isAspfiy && verifiableRef) {
       try {
-        const resolved = getActiveProviderAndAdapter(db);
+        const virtualDbCtx = { api_providers: [activeProvider] };
+        const resolved = getActiveProviderAndAdapter(virtualDbCtx);
         if (resolved && resolved.adapter && typeof resolved.adapter.verifyTransaction === "function") {
-          const verifiedData = await resolved.adapter.verifyTransaction(db, verifiableRef, resolved.provider || activeProvider);
+          const verifiedData = await resolved.adapter.verifyTransaction(
+            virtualDbCtx,
+            verifiableRef,
+            resolved.provider || activeProvider
+          );
           if (verifiedData && verifiedData.verified) {
             const gatewayAmt = Number(verifiedData.amountPaid || 0);
             if (isNaN(gatewayAmt) || gatewayAmt <= 0) {
@@ -450,10 +487,13 @@ export class PaymentVerificationReconciliationEngine {
             } else {
               verifiedAmount = gatewayAmt;
             }
-          } else if (verifiedData && (verifiedData.paymentStatus === "FAILED" || verifiedData.paymentStatus === "CANCELLED" || verifiedData.paymentStatus === "REVERSED")) {
+          } else if (
+            verifiedData &&
+            (verifiedData.paymentStatus === "FAILED" ||
+              verifiedData.paymentStatus === "CANCELLED" ||
+              verifiedData.paymentStatus === "REVERSED")
+          ) {
             apiVerificationFailureReason = `Aspfiy reported transaction status as ${verifiedData.paymentStatus}`;
-          } else if (params.internalTrustedReconcile && (!verifiedData || !verifiedData.verified)) {
-            apiVerificationFailureReason = verifiedData?.error || "Aspfiy transaction could not be confirmed.";
           }
         }
       } catch (err: any) {
@@ -464,12 +504,13 @@ export class PaymentVerificationReconciliationEngine {
     const amountMatch =
       !isNaN(verifiedAmount) &&
       verifiedAmount > 0 &&
-      (params.expectedAmount === undefined || params.expectedAmount === null || Math.abs(verifiedAmount - params.expectedAmount) < 0.01) &&
+      (params.expectedAmount === undefined ||
+        params.expectedAmount === null ||
+        Math.abs(verifiedAmount - params.expectedAmount) < 0.01) &&
       !apiVerificationFailureReason;
 
     const referenceMatch =
-      !params.expectedReference ||
-      params.expectedReference.toLowerCase() === effectiveRef.toLowerCase();
+      !params.expectedReference || params.expectedReference.toLowerCase() === effectiveRef.toLowerCase();
 
     const accountMatch =
       !params.expectedAccount ||
@@ -492,7 +533,6 @@ export class PaymentVerificationReconciliationEngine {
       verifiedAccount: accountNumber,
     };
 
-    // Determine Initial Payment State
     let state: PaymentState = "PENDING";
     if (isReversedStatus) {
       state = "REVERSED";
@@ -502,12 +542,11 @@ export class PaymentVerificationReconciliationEngine {
       state = "VERIFIED";
     }
 
-    // 5. Multi-Strategy User & Wallet Matching (Account Number, Reservation Reference, Email, Phone)
+    // 6. Multi-Strategy User & Wallet Matching purely against Turso
     let matchedUser: any = null;
 
-    // Strategy 5A: Account Number Lookup (Turso user_virtual_accounts + memory virtualAccounts)
+    // Strategy 6A: Turso user_virtual_accounts lookup
     if (cleanAccDigits) {
-      // 1. Direct query on Turso SQL user_virtual_accounts table (checking both raw and zero-padded)
       try {
         const tursoVa =
           (await VirtualAccountRepository.findByAccountNumber(cleanAccPadded)) ||
@@ -515,67 +554,22 @@ export class PaymentVerificationReconciliationEngine {
 
         if (tursoVa && tursoVa.user_id) {
           matchedUser =
+            (await UserRepository.findByUid(tursoVa.user_id)) ||
             (await usersStore.getUserById(tursoVa.user_id)) ||
-            (await usersStore.getUserByUid(tursoVa.user_id)) ||
-            (await UserRepository.findByUid(tursoVa.user_id));
-
-          if (matchedUser) {
-            // Keep in-memory virtualAccounts synchronized
-            if (!Array.isArray(db.virtualAccounts)) db.virtualAccounts = [];
-            const cleanAcc = cleanAccPadded;
-            const existingIdx = db.virtualAccounts.findIndex(
-              (va: any) => String(va.accountNumber || va.account_number || "").replace(/\D/g, "") === cleanAcc
-            );
-            const vaEntry = {
-              id: tursoVa.id || `va_${tursoVa.provider || "aspfiy"}_${tursoVa.user_id}`,
-              userId: tursoVa.user_id,
-              userEmail: matchedUser.email || "",
-              userName: tursoVa.account_name || matchedUser.fullName,
-              accountNumber: tursoVa.account_number,
-              bankName: tursoVa.bank_name,
-              provider: tursoVa.provider,
-              reference: tursoVa.reference,
-              status: "ACTIVE",
-            };
-            if (existingIdx !== -1) {
-              db.virtualAccounts[existingIdx] = { ...db.virtualAccounts[existingIdx], ...vaEntry };
-            } else {
-              db.virtualAccounts.push(vaEntry);
-            }
-          }
+            (await usersStore.getUserByUid(tursoVa.user_id));
         }
       } catch (vaErr) {
         console.warn(`[ReconciliationEngine] Turso virtual account lookup note: ${vaErr}`);
       }
 
-      // 2. Secondary: in-memory db.virtualAccounts and db.walletAccounts
-      if (!matchedUser) {
-        const allAccounts = (db.virtualAccounts || []).concat(db.walletAccounts || []);
-        const matchedAccount = allAccounts.find((acc: any) => {
-          const accNum = String(acc.accountNumber || acc.virtualAccountNumber || acc.account_number || "").replace(/\D/g, "");
-          return (
-            accNum &&
-            (accNum === cleanAccDigits ||
-              accNum === cleanAccPadded ||
-              (accNum.length === 10 && cleanAccDigits.length === 9 && accNum.slice(1) === cleanAccDigits) ||
-              (cleanAccDigits.length === 10 && accNum.length === 9 && cleanAccDigits.slice(1) === accNum))
-          );
-        });
-
-        if (matchedAccount && matchedAccount.userId && typeof matchedAccount.userId === "string" && !matchedAccount.userId.startsWith("{")) {
-          matchedUser =
-            (await usersStore.getUserById(matchedAccount.userId)) ||
-            (await usersStore.getUserByUid(matchedAccount.userId)) ||
-            (matchedAccount.userEmail ? await usersStore.getUserByEmail(matchedAccount.userEmail) : null);
-        }
-      }
-
-      // 3. User profile scan
+      // Scan users stored in Turso if VA account number was stored on user profile
       if (!matchedUser) {
         try {
           const allUsers = await usersStore.getAllUsers();
           matchedUser = allUsers.find((u: any) => {
-            const userAcc = String(u.virtualAccountNumber || u.accountNumber || (u.virtualAccount && u.virtualAccount.accountNumber) || "").replace(/\D/g, "");
+            const userAcc = String(
+              u.virtualAccountNumber || u.accountNumber || (u.virtualAccount && u.virtualAccount.accountNumber) || ""
+            ).replace(/\D/g, "");
             return (
               userAcc &&
               (userAcc === cleanAccDigits ||
@@ -588,17 +582,19 @@ export class PaymentVerificationReconciliationEngine {
       }
     }
 
-    // Strategy 5B: Virtual Account Reservation Reference Match (e.g. SL-${userId}-...)
+    // Strategy 6B: Reservation Reference (e.g., SL-<uid>-...)
     const candidateRef = virtualAccountReservationRef || (rawReference.startsWith("SL-") ? rawReference : "");
-    if (!matchedUser && candidateRef && candidateRef.startsWith("SL-")) {
-      const parts = candidateRef.split("-");
-      if (parts.length >= 2) {
-        const extractedUid = parts[1];
-        if (extractedUid && extractedUid !== "objectObject" && !extractedUid.startsWith("{")) {
-          matchedUser =
-            (await usersStore.getUserById(extractedUid)) ||
-            (await usersStore.getUserByUid(extractedUid)) ||
-            (await UserRepository.findByUid(extractedUid));
+    if (!matchedUser && candidateRef) {
+      if (candidateRef.startsWith("SL-")) {
+        const parts = candidateRef.split("-");
+        if (parts.length >= 2) {
+          const extractedUid = parts[1];
+          if (extractedUid && extractedUid !== "objectObject" && !extractedUid.startsWith("{")) {
+            matchedUser =
+              (await UserRepository.findByUid(extractedUid)) ||
+              (await usersStore.getUserById(extractedUid)) ||
+              (await usersStore.getUserByUid(extractedUid));
+          }
         }
       }
 
@@ -607,15 +603,15 @@ export class PaymentVerificationReconciliationEngine {
           const tursoVaRef = await VirtualAccountRepository.findByReference(candidateRef);
           if (tursoVaRef && tursoVaRef.user_id) {
             matchedUser =
+              (await UserRepository.findByUid(tursoVaRef.user_id)) ||
               (await usersStore.getUserById(tursoVaRef.user_id)) ||
-              (await usersStore.getUserByUid(tursoVaRef.user_id)) ||
-              (await UserRepository.findByUid(tursoVaRef.user_id));
+              (await usersStore.getUserByUid(tursoVaRef.user_id));
           }
         } catch {}
       }
     }
 
-    // Strategy 5C: Customer Email Fallback Lookup
+    // Strategy 6C: Customer Email Lookup in Turso
     if (!matchedUser) {
       const extractedEmail = String(
         payload.email ||
@@ -625,17 +621,18 @@ export class PaymentVerificationReconciliationEngine {
           eventData.customerEmail ||
           (eventData.customer && (eventData.customer.email || eventData.customer.customerEmail)) ||
           ""
-      ).trim().toLowerCase();
+      )
+        .trim()
+        .toLowerCase();
 
       if (extractedEmail && extractedEmail.includes("@")) {
         matchedUser =
-          (await usersStore.getUserByEmail(extractedEmail)) ||
           (await UserRepository.findByEmail(extractedEmail)) ||
-          (db.users || []).find((u: any) => u.email && u.email.toLowerCase() === extractedEmail);
+          (await usersStore.getUserByEmail(extractedEmail));
       }
     }
 
-    // Strategy 5D: Customer Phone Number Fallback Lookup
+    // Strategy 6D: Customer Phone Number Lookup in Turso
     if (!matchedUser) {
       const extractedPhoneRaw = String(
         payload.phone ||
@@ -660,18 +657,15 @@ export class PaymentVerificationReconciliationEngine {
       }
     }
 
-    // Ensure matchedUser identifier normalization
     if (matchedUser) {
       if (!matchedUser.uid && matchedUser.id) matchedUser.uid = matchedUser.id;
       if (!matchedUser.id && matchedUser.uid) matchedUser.id = matchedUser.uid;
     }
 
-    // If payment is verified but cannot be matched to a user => UNMATCHED state for automated recovery
     if (state === "VERIFIED" && !matchedUser) {
       state = "UNMATCHED";
     }
 
-    // Build Verification Result
     const verificationResult: VerificationResult = {
       verified: state === "VERIFIED",
       matched: !!matchedUser,
@@ -682,69 +676,77 @@ export class PaymentVerificationReconciliationEngine {
         state === "VERIFIED"
           ? "Payment verified and matched successfully."
           : state === "UNMATCHED"
-          ? "Payment verified through Aspfiy but awaiting account matching. Saved for automated reconciliation."
-          : state === "FAILED"
-          ? `Payment verification failed (Status: ${rawStatus}, Amount: ${amount}).`
-          : state === "REVERSED"
-          ? "Payment has been reversed or refunded by provider."
-          : "Payment verification pending.",
+            ? "Payment verified through provider but awaiting account matching. Saved in Turso for automated reconciliation."
+            : state === "FAILED"
+              ? `Payment verification failed (Status: ${rawStatus}, Amount: ${amount}).`
+              : state === "REVERSED"
+                ? "Payment has been reversed or refunded by provider."
+                : "Payment verification pending.",
       failureReason:
         state === "FAILED"
-          ? `Invalid payment status or amount mismatch.`
+          ? "Invalid payment status or amount mismatch."
           : state === "UNMATCHED"
-          ? `No matching user account found for account ${accountNumber || "N/A"}.`
-          : undefined,
+            ? `No matching user account found for account ${accountNumber || "N/A"}.`
+            : undefined,
     };
+
+    const recId = `rec_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const targetUid = matchedUser ? matchedUser.uid : "UNMATCHED";
+    const targetEmail = matchedUser ? matchedUser.email : "unmatched@smartlink.ng";
+    const walletId = matchedUser ? `wal_${matchedUser.uid}` : "N/A";
+    const nowIso = new Date().toISOString();
 
     const reconciliationRecord: ReconciliationRecord = {
-      id: `rec_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`,
-      paymentReference: effectiveRef,
-      providerTransactionId: uniquePaymentKey,
+      id: recId,
+      paymentReference: uniquePaymentKey,
+      providerTransactionId: providerTransactionId || uniquePaymentKey,
       provider: providerName,
-      amount: isNaN(amount) ? 0 : amount,
+      amount: isNaN(verifiedAmount) ? 0 : verifiedAmount,
       accountNumber: accountNumber || "N/A",
       status: state,
-      userId: matchedUser ? matchedUser.uid : "UNMATCHED",
-      userEmail: matchedUser ? matchedUser.email : "unmatched@smartlink.com",
-      walletId: matchedUser ? `wlt_${matchedUser.uid}` : "N/A",
-      date: new Date().toISOString(),
+      userId: targetUid,
+      userEmail: targetEmail,
+      walletId,
+      date: nowIso,
       verificationResult,
       rawPayload: payload,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
-    // Store record in reconciliation ledger
-    db.reconciliation_records.unshift(reconciliationRecord);
+    // Persist reconciliation entry in Turso
+    await ReconciliationRepository.upsert({
+      id: recId,
+      reconciliation_id: recId,
+      payment_reference: uniquePaymentKey,
+      provider_transaction_id: providerTransactionId || uniquePaymentKey,
+      provider: providerName,
+      amount: isNaN(verifiedAmount) ? 0 : verifiedAmount,
+      account_number: accountNumber || "N/A",
+      status: state,
+      user_id: matchedUser ? targetUid : undefined,
+      wallet_id: matchedUser ? walletId : undefined,
+      verification_result: JSON.stringify(verificationResult),
+      raw_payload: JSON.stringify(payload),
+    }).catch((err) => console.warn("[ReconciliationEngine] Turso reconciliation upsert warning:", err?.message));
 
-    // If state is UNMATCHED or FAILED, store in unmatched payments for automatic background recovery
+    // If UNMATCHED or FAILED, persist in Turso unmatched_payments for automated background/on-demand recovery
     if (state === "UNMATCHED" || state === "FAILED") {
-      if (!db.unmatched_payments) db.unmatched_payments = [];
-      const unmatchedItem = {
-        id: reconciliationRecord.id,
-        paymentReference: effectiveRef,
-        providerTransactionId: uniquePaymentKey,
+      await UnmatchedPaymentRepository.upsert({
+        id: recId,
+        provider_reference: uniquePaymentKey,
+        payment_reference: effectiveRef,
         provider: providerName,
-        amount: reconciliationRecord.amount,
-        accountNumber: reconciliationRecord.accountNumber,
+        amount: isNaN(amount) ? 0 : amount,
+        account_number: accountNumber || "N/A",
+        user_id: matchedUser ? targetUid : "UNMATCHED",
+        user_email: targetEmail,
+        wallet_id: walletId,
         status: state,
-        userId: reconciliationRecord.userId,
-        userEmail: reconciliationRecord.userEmail,
-        walletId: reconciliationRecord.walletId,
-        date: reconciliationRecord.date,
-        verificationResult,
-        rawPayload: payload,
-        createdAt: reconciliationRecord.createdAt,
-      };
-      // Check if already in unmatched payments
-      const existingUnmatchedIdx = db.unmatched_payments.findIndex(
-        (u: any) => u.paymentReference === effectiveRef || (uniquePaymentKey && u.providerTransactionId === uniquePaymentKey)
-      );
-      if (existingUnmatchedIdx !== -1) {
-        db.unmatched_payments[existingUnmatchedIdx] = unmatchedItem;
-      } else {
-        db.unmatched_payments.unshift(unmatchedItem);
-      }
+        failure_reason: verificationResult.failureReason || verificationResult.message,
+        raw_payload: JSON.stringify(payload),
+        resolved: 0,
+      }).catch((err) => console.warn("[ReconciliationEngine] Turso unmatched_payments upsert warning:", err?.message));
 
       return {
         success: false,
@@ -754,10 +756,19 @@ export class PaymentVerificationReconciliationEngine {
       };
     }
 
-    // 6. Valid & Verified: Credit Wallet via ServerWalletEngine using authoritative verifiedAmount
+    if (state === "REVERSED") {
+      return {
+        success: false,
+        code: "PAYMENT_REVERSED",
+        message: verificationResult.message,
+        record: reconciliationRecord,
+      };
+    }
+
+    // 7. Valid & Verified: Atomically Credit Wallet strictly via Turso AtomicWalletOperations
     let creditResult: any;
     try {
-      creditResult = await ServerWalletEngine.creditWallet(db, {
+      creditResult = await ServerWalletEngine.creditWallet(null, {
         userId: matchedUser.uid,
         amount: verifiedAmount,
         serviceName: "Automated Virtual Account Top-Up",
@@ -770,45 +781,83 @@ export class PaymentVerificationReconciliationEngine {
         idempotencyKey: uniquePaymentKey,
       });
     } catch (err: any) {
-      reconciliationRecord.status = "FAILED";
-      reconciliationRecord.verificationResult.message = `Wallet Engine credit error: ${err.message}`;
+      await ReconciliationRepository.upsert({
+        id: recId,
+        reconciliation_id: recId,
+        payment_reference: uniquePaymentKey,
+        provider_transaction_id: providerTransactionId || uniquePaymentKey,
+        provider: providerName,
+        amount: verifiedAmount,
+        account_number: accountNumber || "N/A",
+        status: "FAILED",
+        user_id: matchedUser.uid,
+        wallet_id: walletId,
+        verification_result: JSON.stringify({ ...verificationResult, error: err?.message }),
+        raw_payload: JSON.stringify(payload),
+      }).catch(() => {});
+
       return {
         success: false,
         code: "WALLET_CREDIT_FAILED",
-        message: err.message || "Failed to credit user wallet via Wallet Engine.",
-        record: reconciliationRecord,
+        message: err?.message || "Failed to credit user wallet in Turso.",
+        record: { ...reconciliationRecord, status: "FAILED" },
       };
     }
 
-    // Mark unique transaction key as processed
-    if (uniquePaymentKey) {
-      if (!db.processed_provider_tx_ids.includes(uniquePaymentKey)) {
-        db.processed_provider_tx_ids.push(uniquePaymentKey);
-      }
-    }
-    if (!isVirtualAccRef && effectiveRef) {
-      if (!db.processed_payment_references.includes(effectiveRef)) {
-        db.processed_payment_references.push(effectiveRef);
-      }
+    // Record authoritative Turso payment entry
+    await PaymentRepository.create({
+      id: `pay_${crypto.randomBytes(6).toString("hex")}`,
+      payment_reference: uniquePaymentKey,
+      provider_reference: providerTransactionId || effectiveRef,
+      provider: providerName,
+      user_id: matchedUser.uid,
+      wallet_id: creditResult.wallet?.walletId || walletId,
+      amount: verifiedAmount,
+      fee: 0,
+      currency: "NGN",
+      account_number: accountNumber || undefined,
+      bank_name: "PalmPay",
+      channel: "VIRTUAL_ACCOUNT",
+      status: "VERIFIED",
+      raw_webhook_payload: JSON.stringify(payload),
+      verified_at: nowIso,
+    }).catch(() => {});
+
+    // Mark any previously unmatched entries as resolved in Turso
+    await UnmatchedPaymentRepository.markResolved(
+      uniquePaymentKey,
+      "SYSTEM_RECONCILER",
+      `Matched and credited ₦${verifiedAmount.toLocaleString()} to user ${matchedUser.uid}`,
+      matchedUser.uid
+    ).catch(() => {});
+
+    if (effectiveRef && effectiveRef !== uniquePaymentKey && !effectiveRef.startsWith("SL-")) {
+      await UnmatchedPaymentRepository.markResolved(
+        effectiveRef,
+        "SYSTEM_RECONCILER",
+        `Matched and credited ₦${verifiedAmount.toLocaleString()} to user ${matchedUser.uid}`,
+        matchedUser.uid
+      ).catch(() => {});
     }
 
-    // Clean up from unmatched_payments if it was previously logged
-    if (Array.isArray(db.unmatched_payments)) {
-      db.unmatched_payments = db.unmatched_payments.filter(
-        (u: any) =>
-          u.paymentReference !== effectiveRef &&
-          u.providerTransactionId !== uniquePaymentKey &&
-          (!cleanAccDigits || u.accountNumber !== cleanAccPadded)
-      );
-    }
+    await AuditLogRepository.recordLog({
+      user_id: matchedUser.uid,
+      action: "WALLET_DEPOSIT_CREDITED",
+      resource_type: "WALLET",
+      resource_id: uniquePaymentKey,
+      status: "SUCCESS",
+      details: `Verified and credited ₦${verifiedAmount.toLocaleString()} via ${providerName} (Ref: ${uniquePaymentKey})`,
+    }).catch(() => {});
 
-    // Notify customer in real-time
+    // Notify customer in real-time via Turso
     try {
       await createNotification({
         userId: matchedUser.uid,
+        userEmail: matchedUser.email,
         title: "Wallet Credited Successfully",
         message: `Your bank transfer deposit of ${formatNaira(verifiedAmount, true)} has been verified and credited to your wallet balance.`,
         type: "WALLET_FUNDING",
+        reference: uniquePaymentKey,
         read: false,
       });
     } catch {}
@@ -828,37 +877,54 @@ export class PaymentVerificationReconciliationEngine {
   }
 
   /**
-   * Super Admin Helper: Get All Reconciliation Records
+   * Super Admin Helper: Get All Reconciliation Records from Turso
    */
-  static getReconciliationRecords(
-    db: any,
+  static async getReconciliationRecords(
+    _db?: any,
     filters?: {
       status?: string;
       provider?: string;
       search?: string;
     }
-  ): ReconciliationRecord[] {
-    if (!db || !db.reconciliation_records) return [];
+  ): Promise<ReconciliationRecord[]> {
+    const rows = await ReconciliationRepository.listFiltered({
+      status: filters?.status,
+      provider: filters?.provider,
+      limit: 500,
+    }).catch(() => []);
 
-    let records = db.reconciliation_records;
-
-    if (filters?.status && filters.status !== "ALL") {
-      records = records.filter(
-        (r: ReconciliationRecord) => r.status.toUpperCase() === filters.status!.toUpperCase()
-      );
-    }
-
-    if (filters?.provider && filters.provider !== "ALL") {
-      records = records.filter(
-        (r: ReconciliationRecord) =>
-          r.provider.toLowerCase().includes(filters.provider!.toLowerCase())
-      );
-    }
+    let mapped: ReconciliationRecord[] = (rows || []).map((r: any) => {
+      let verRes: any = {};
+      try {
+        verRes = r.verification_result ? JSON.parse(r.verification_result) : {};
+      } catch {}
+      let rawPay: any = undefined;
+      try {
+        rawPay = r.raw_payload ? JSON.parse(r.raw_payload) : undefined;
+      } catch {}
+      return {
+        id: r.id,
+        paymentReference: r.payment_reference,
+        providerTransactionId: r.provider_transaction_id || r.payment_reference,
+        provider: r.provider,
+        amount: Number(r.amount || 0),
+        accountNumber: r.account_number || "N/A",
+        status: (r.status || "PENDING") as PaymentState,
+        userId: r.user_id || "UNMATCHED",
+        userEmail: verRes?.userEmail || "",
+        walletId: r.wallet_id || "N/A",
+        date: r.created_at,
+        verificationResult: verRes,
+        rawPayload: rawPay,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at || r.created_at,
+      };
+    });
 
     if (filters?.search) {
       const q = filters.search.toLowerCase();
-      records = records.filter(
-        (r: ReconciliationRecord) =>
+      mapped = mapped.filter(
+        (r) =>
           r.paymentReference.toLowerCase().includes(q) ||
           r.providerTransactionId.toLowerCase().includes(q) ||
           r.userEmail.toLowerCase().includes(q) ||
@@ -866,6 +932,6 @@ export class PaymentVerificationReconciliationEngine {
       );
     }
 
-    return records;
+    return mapped;
   }
 }

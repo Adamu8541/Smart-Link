@@ -130,7 +130,8 @@ export async function executeTurso(sql: string, args: any[] = []) {
       await client.execute("PRAGMA foreign_keys = ON;");
     } catch {}
   }
-  return await client.execute({ sql, args });
+  const safeArgs = Array.isArray(args) ? args.map((v) => (v === undefined ? null : v)) : [];
+  return await client.execute({ sql, args: safeArgs });
 }
 
 /**

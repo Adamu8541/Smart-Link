@@ -92,18 +92,40 @@ export function getActiveProviderAndAdapter(
   }
 
   // Default payment provider (Aspfiy) for banking, virtual accounts, and checkout
-  const secretKey = String(process.env.ASPFIY_SECRET_KEY || process.env.ASPFIY_API_KEY || "").trim();
-  const publicKey = String(process.env.ASPFIY_PUBLIC_KEY || "").trim();
-  const baseUrl = String(process.env.ASPFIY_BASE_URL || "https://api-v1.aspfiy.com").trim();
+  const allProviders = (Array.isArray(db?.api_providers) && db.api_providers.length > 0)
+    ? db.api_providers
+    : (Array.isArray(db?.apiProviders) ? db.apiProviders : []);
+  const aspfiyRow = allProviders.find((p: any) =>
+    p && (p.id === "prov_aspfiy" || String(p.name || "").toLowerCase().includes("aspfiy"))
+  );
+
+  const secretKey = String(
+    process.env.ASPFIY_SECRET_KEY ||
+    process.env.ASPFIY_API_KEY ||
+    aspfiyRow?.secretKey ||
+    aspfiyRow?.apiKey ||
+    ""
+  ).trim();
+  const publicKey = String(
+    process.env.ASPFIY_PUBLIC_KEY ||
+    aspfiyRow?.publicKey ||
+    ""
+  ).trim();
+  const baseUrl = String(
+    process.env.ASPFIY_BASE_URL ||
+    aspfiyRow?.baseUrl ||
+    "https://api-v1.aspfiy.com"
+  ).trim();
 
   const provider: PaymentProviderConfig = {
-    id: "prov_aspfiy",
-    name: "Aspfiy Payment Portal",
+    ...(aspfiyRow || {}),
+    id: aspfiyRow?.id || "prov_aspfiy",
+    name: aspfiyRow?.name || "Aspfiy Payment Portal",
     secretKey,
     apiKey: secretKey,
     publicKey,
     baseUrl,
-    webhookUrl: "https://smartlinkng.com.ng/api/webhooks/aspfiy",
+    webhookUrl: aspfiyRow?.webhookUrl || "https://smartlinkng.com.ng/api/webhooks/aspfiy",
     status: "Active",
     isActive: true,
   };
