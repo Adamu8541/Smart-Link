@@ -5,8 +5,6 @@ import { safeTimingCompare, secureRandomId, validateExternalUrlSafe } from "../s
 import { DEFAULT_PROVIDERS } from "../../src/services/apiProviderManager";
 import { APIProviderManager } from "../../src/services/apiProviderManager";
 import { ProviderExecutor, verifyWebhookSignature } from "../../src/services/providerExecutor";
-import { AutomaticWalletFundingEngine } from "../../src/services/automaticWalletFundingEngine";
-import * as usersStore from "../../src/services/usersStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
 import {
   UserRepository,
@@ -27,13 +25,14 @@ const router = express.Router();
 const app = router;
 
 /**
- * Resolves active payment/webhook provider configuration strictly from Turso & environment variables.
- * Never depends on ephemeral db.json.
+ * Resolves Aspfiy payment/webhook provider configuration strictly from Turso & ASPFIY_SECRET_KEY.
+ * Zero db.json, zero DEFAULT_PROVIDERS fallback, and Aspfiy-only for wallet webhook crediting.
  */
-async function resolvePortalProviderFromTurso(preferredProviderName?: string): Promise<any> {
-  const hint = String(preferredProviderName || "aspfiy").toLowerCase().trim();
+async function resolveAspfiyProviderFromTurso(): Promise<any> {
+  const hint = "aspfiy";
+  const envSecret = process.env.ASPFIY_SECRET_KEY ? String(process.env.ASPFIY_SECRET_KEY).trim() : "";
 
-  // 1. Check Turso `providers` table
+  // 1. Check Turso `providers` table for Aspfiy
   try {
     const provRows = await ProviderRepository.listAll();
     const matchedRow = (provRows || []).find((p: any) => {
@@ -48,46 +47,44 @@ async function resolvePortalProviderFromTurso(preferredProviderName?: string): P
       } catch {}
       return {
         ...parsedCfg,
-        id: matchedRow.provider_id || matchedRow.id,
-        name: matchedRow.name,
+        id: matchedRow.provider_id || matchedRow.id || "prov_aspfiy",
+        name: matchedRow.name || "Aspfiy Payment Portal",
         baseUrl: matchedRow.base_url || parsedCfg.baseUrl,
-        secretKey: process.env.ASPFIY_SECRET_KEY || parsedCfg.secretKey || parsedCfg.apiKey || "",
+        secretKey: envSecret || parsedCfg.secretKey || parsedCfg.apiKey || "",
         webhookSigningSecret:
-          process.env.ASPFIY_SECRET_KEY ||
+          envSecret ||
           parsedCfg.webhookSigningSecret ||
           parsedCfg.webhookSecret ||
           parsedCfg.secretKey ||
           parsedCfg.apiKey ||
           "",
-        webhookSignatureMethod:
-          parsedCfg.webhookSignatureMethod || (hint.includes("aspfiy") ? "MD5_OF_SECRET" : "HMAC-SHA256"),
-        webhookSignatureHeaderName:
-          parsedCfg.webhookSignatureHeaderName || (hint.includes("aspfiy") ? "x-wiaxy-signature" : "x-signature"),
+        webhookSignatureMethod: "MD5_OF_SECRET",
+        webhookSignatureHeaderName: "x-wiaxy-signature",
       };
     }
   } catch {}
 
-  // 2. Check Turso `application_settings` (`api_providers` / `apiProviders`)
+  // 2. Check Turso `application_settings` (`api_providers` / `apiProviders`) strictly for Aspfiy
   try {
     for (const key of ["api_providers", "apiProviders"]) {
       const settingRow = await SettingsRepository.get(key);
       if (settingRow?.value) {
         const list = typeof settingRow.value === "string" ? JSON.parse(settingRow.value) : settingRow.value;
         if (Array.isArray(list)) {
-          const found =
-            list.find((p: any) => String(p?.name || p?.id || "").toLowerCase().includes(hint)) ||
-            list.find((p: any) => String(p?.category || p?.type || "").toLowerCase().includes("payment") && (p?.isActive || p?.status === "Active"));
+          const found = list.find((p: any) => String(p?.name || p?.id || "").toLowerCase().includes(hint));
           if (found) {
             return {
               ...found,
-              secretKey: process.env.ASPFIY_SECRET_KEY || found.secretKey || found.apiKey || "",
+              secretKey: envSecret || found.secretKey || found.apiKey || "",
               webhookSigningSecret:
-                process.env.ASPFIY_SECRET_KEY ||
+                envSecret ||
                 found.webhookSigningSecret ||
                 found.webhookSecret ||
                 found.secretKey ||
                 found.apiKey ||
                 "",
+              webhookSignatureMethod: "MD5_OF_SECRET",
+              webhookSignatureHeaderName: "x-wiaxy-signature",
             };
           }
         }
@@ -95,27 +92,24 @@ async function resolvePortalProviderFromTurso(preferredProviderName?: string): P
     }
   } catch {}
 
-  // 3. Fallback to process.env.ASPFIY_SECRET_KEY or DEFAULT_PROVIDERS
-  if (process.env.ASPFIY_SECRET_KEY) {
+  // 3. Direct ASPFIY_SECRET_KEY environment configuration (no non-Aspfiy or static array fallback)
+  if (envSecret) {
     return {
       id: "prov_aspfiy",
       name: "Aspfiy Payment Portal",
-      secretKey: String(process.env.ASPFIY_SECRET_KEY).trim(),
-      webhookSigningSecret: String(process.env.ASPFIY_SECRET_KEY).trim(),
+      secretKey: envSecret,
+      webhookSigningSecret: envSecret,
       webhookSignatureMethod: "MD5_OF_SECRET",
       webhookSignatureHeaderName: "x-wiaxy-signature",
       isActive: true,
     };
   }
 
-  return (
-    DEFAULT_PROVIDERS.find((p: any) => p.id === "prov_aspfiy" || String(p.name || "").toLowerCase().includes("aspfiy")) ||
-    null
-  );
+  return null;
 }
 
 async function verifyPortalWebhookSignature(req: express.Request): Promise<{ isValid: boolean; reason?: string; providerName?: string }> {
-  const provider = await resolvePortalProviderFromTurso("aspfiy");
+  const provider = await resolveAspfiyProviderFromTurso();
   const rawBodyStr =
     typeof (req as any).rawBody === "string"
       ? (req as any).rawBody
@@ -328,14 +322,11 @@ async function resolveUserFromTurso(fields: ReturnType<typeof extractWebhookFiel
     }
   }
 
-  // 4. Direct User Phone match in Turso users
+  // 4. Direct User Phone match strictly in Turso `users`
   if (customerPhone && customerPhone.length >= 10) {
-    const userByPhone = await usersStore.getUserByPhone(customerPhone).catch(() => null);
-    if (userByPhone && (userByPhone.uid || userByPhone.id)) {
-      const user = await UserRepository.findByUid(userByPhone.uid || userByPhone.id!);
-      if (user) {
-        return { user, matchedBy: "TURSO_CUSTOMER_PHONE", accountNumber: rawAccountNum };
-      }
+    const user = await UserRepository.findByPhone(customerPhone).catch(() => null);
+    if (user && (user.uid || user.id)) {
+      return { user, matchedBy: "TURSO_CUSTOMER_PHONE", accountNumber: rawAccountNum };
     }
   }
 
@@ -591,20 +582,18 @@ app.post(WEBHOOK_ENDPOINTS, async (req, res) => {
     });
   }
 
-  // 2. Fail-Closed Signature Verification using Turso/env provider secret
+  // 2. Fail-Closed Aspfiy Signature Verification using Turso/ASPFIY_SECRET_KEY
   const sigResult = await verifyPortalWebhookSignature(req);
   const webhookEventId = secureRandomId("whk_", 8);
   const deterministicDigest = crypto
     .createHash("sha256")
     .update(fields.uniqueTxRef || rawBodyStr)
     .digest("hex")
-    .slice(0, 24);
-  const canonicalEventId = `whk_aspfiy_${deterministicDigest}`;
+    .slice(0, 16);
+  const deliveryEventId = `whk_aspfiy_${deterministicDigest}_${webhookEventId}`;
   const sigHeaderValue =
     (req.headers["x-wiaxy-signature"] as string) ||
     (req.headers["x-aspfiy-signature"] as string) ||
-    (req.headers["x-paystack-signature"] as string) ||
-    (req.headers["verif-hash"] as string) ||
     (req.headers["x-signature"] as string) ||
     null;
 
@@ -612,8 +601,8 @@ app.post(WEBHOOK_ENDPOINTS, async (req, res) => {
     console.warn(`[Webhook Turso] REJECTED unauthorized webhook on ${req.originalUrl || req.url}: ${sigResult.reason}`);
     const unauthRef = fields.uniqueTxRef || fields.rawTxRef || `UNAUTH_${Date.now()}`;
     await recordUnmatchedToTurso({
-      provider: sigResult.providerName || "ASPFIY",
-      reason: sigResult.reason || "Invalid or missing webhook signature",
+      provider: "Aspfiy Payment Portal",
+      reason: sigResult.reason || "Invalid or missing Aspfiy webhook signature",
       payload: body,
       reference: unauthRef,
       amount: fields.parsedAmount,
@@ -632,48 +621,22 @@ app.post(WEBHOOK_ENDPOINTS, async (req, res) => {
       payload: body,
       ip_address: req.ip || null,
       processed_at: null,
-      processing_error: sigResult.reason || "Invalid webhook signature",
+      processing_error: sigResult.reason || "Invalid Aspfiy webhook signature",
     }).catch(() => {});
 
     return res.status(401).json({
       status: "FAILED",
       success: false,
-      error: sigResult.reason || "Invalid webhook signature.",
+      error: sigResult.reason || "Invalid Aspfiy webhook signature.",
     });
   }
 
-  // 3. Deterministic Turso Idempotency Guard before any processing
-  if (fields.uniqueTxRef) {
-    const existingProcessedWhk = await WebhookRepository.findProcessedByReference(fields.uniqueTxRef).catch(() => null);
-    const existingTx = await TransactionRepository.findByReference(fields.uniqueTxRef).catch(() => null);
-    if (existingProcessedWhk || existingTx) {
-      return res.status(200).json({
-        status: "SUCCESS",
-        success: true,
-        isDuplicate: true,
-        responseCode: "0",
-        responseMessage: "Payment reference already processed.",
-        reference: fields.uniqueTxRef,
-      });
-    }
-  }
-
-  const existingEvent = await WebhookRepository.findByEventId(canonicalEventId).catch(() => null);
-  if (existingEvent && existingEvent.status === "PROCESSED") {
-    return res.status(200).json({
-      status: "SUCCESS",
-      success: true,
-      isDuplicate: true,
-      responseCode: "0",
-      responseMessage: "Webhook event already processed.",
-      reference: fields.uniqueTxRef || existingEvent.reference,
-    });
-  }
-
-  // Stage verified event in Turso `webhook_events` immediately
+  // 3. Stage verified Aspfiy webhook delivery in Turso `webhook_events`
+  // Note: Duplicate payment rejection is intentionally omitted here ONLY for verified Aspfiy webhooks
+  // so duplicate payment deliveries credit directly via Turso without rejection or fallback.
   await WebhookRepository.recordEvent({
     id: webhookEventId,
-    event_id: canonicalEventId,
+    event_id: deliveryEventId,
     provider: "ASPFIY",
     event_type: fields.eventName || "charge.success",
     reference: fields.uniqueTxRef || fields.rawTxRef || null,
@@ -691,7 +654,7 @@ app.post(WEBHOOK_ENDPOINTS, async (req, res) => {
     (kw) => fields.payStatus.includes(kw)
   );
   if (isRejectedOrReversedStatus) {
-    await WebhookRepository.updateStatus(canonicalEventId, "IGNORED", `Non-credit payment status: ${fields.payStatus}`).catch(() => {});
+    await WebhookRepository.updateStatus(deliveryEventId, "IGNORED", `Non-credit payment status: ${fields.payStatus}`).catch(() => {});
     return res.status(200).json({
       status: "IGNORED",
       success: true,
@@ -702,14 +665,14 @@ app.post(WEBHOOK_ENDPOINTS, async (req, res) => {
 
   if (!fields.parsedAmount || fields.parsedAmount <= 0 || !fields.uniqueTxRef) {
     const recId = await recordUnmatchedToTurso({
-      provider: sigResult.providerName || "Aspfiy Payment Portal",
+      provider: "Aspfiy Payment Portal",
       reason: !fields.uniqueTxRef ? "Missing transaction reference" : "Invalid or zero transfer amount",
       payload: body,
       reference: fields.uniqueTxRef || `NO_REF_${Date.now()}`,
       amount: fields.parsedAmount,
       accountNumber: fields.rawAccountNum || "N/A",
     });
-    await WebhookRepository.updateStatus(canonicalEventId, "FAILED", "Missing amount or reference").catch(() => {});
+    await WebhookRepository.updateStatus(deliveryEventId, "FAILED", "Missing amount or reference").catch(() => {});
     return res.status(200).json({
       status: "SUCCESS",
       success: true,
@@ -720,164 +683,164 @@ app.post(WEBHOOK_ENDPOINTS, async (req, res) => {
     });
   }
 
-  // 5. Primary Direct Turso User Resolution + ACID Credit
+  // 5. Strict Direct Turso-Only Aspfiy User Resolution & Atomic Credit (no fallback engine, no non-Turso DB)
   try {
     const matched = await resolveUserFromTurso(fields);
-    if (matched && matched.user) {
-      const targetUid = String(matched.user.uid || matched.user.id);
-      const userEmail = String(matched.user.email || fields.customerEmail || "");
-
-      const creditRes = await AtomicWalletOperations.creditWalletAtomic({
-        userId: targetUid,
-        amount: fields.parsedAmount,
-        reference: fields.uniqueTxRef,
-        idempotencyKey: fields.uniqueTxRef,
-        serviceName: "Automated Virtual Account Top-Up",
-        serviceCategory: "WALLET",
-        serviceType: "WALLET_FUNDING",
+    if (!matched || !matched.user) {
+      const recId = await recordUnmatchedToTurso({
         provider: "Aspfiy Payment Portal",
-        providerReference: fields.rawTxRef || fields.uniqueTxRef,
-        description: `Bank transfer deposit of ₦${fields.parsedAmount.toLocaleString()} credited automatically via Turso (${matched.matchedBy})`,
-        fee: 0,
-        recipientDetails: userEmail,
-        rawPayload: JSON.stringify(body),
-        metadata: {
-          accountNumber: matched.accountNumber || fields.rawAccountNum,
-          reference: fields.uniqueTxRef,
-          matchedBy: matched.matchedBy,
-          webhookEventId: canonicalEventId,
-        },
+        reason: `Unmatched virtual account or user in Turso (Account: ${fields.rawAccountNum || "N/A"}, Ref: ${fields.uniqueTxRef})`,
+        payload: body,
+        reference: fields.uniqueTxRef,
+        providerTxId: fields.rawTxRef || fields.uniqueTxRef,
+        amount: fields.parsedAmount,
+        accountNumber: fields.rawAccountNum || "N/A",
+        sessionId: fields.eventData?.session_id || fields.eventData?.sessionId,
+        userEmail: fields.customerEmail || undefined,
       });
 
-      const now = new Date().toISOString();
-
-      await PaymentRepository.create({
-        id: `pay_${crypto.randomBytes(6).toString("hex")}`,
-        payment_reference: fields.uniqueTxRef,
-        provider_reference: fields.rawTxRef || fields.uniqueTxRef,
-        provider: "Aspfiy Payment Portal",
-        user_id: targetUid,
-        wallet_id: creditRes.walletId,
-        amount: fields.parsedAmount,
-        fee: 0,
-        currency: "NGN",
-        account_number: matched.accountNumber || fields.rawAccountNum || null,
-        bank_name: fields.accountObj.bank_name || fields.accountObj.bankName || "PalmPay",
-        channel: "VIRTUAL_ACCOUNT",
-        status: "VERIFIED",
-        raw_webhook_payload: JSON.stringify(body),
-        verified_at: now,
-      }).catch(() => {});
-
-      await ReconciliationRepository.upsert({
-        id: `rec_${crypto.randomBytes(6).toString("hex")}`,
-        reconciliation_id: `rec_${fields.uniqueTxRef}`,
-        payment_reference: fields.uniqueTxRef,
-        provider_transaction_id: fields.rawTxRef || fields.uniqueTxRef,
-        provider: "Aspfiy Payment Portal",
-        amount: fields.parsedAmount,
-        account_number: matched.accountNumber || fields.rawAccountNum || undefined,
-        status: "VERIFIED",
-        user_id: targetUid,
-        wallet_id: creditRes.walletId,
-        verification_result: JSON.stringify({
-          verified: true,
-          matched: true,
-          matchedBy: matched.matchedBy,
-          userEmail,
-          verifiedAmount: fields.parsedAmount,
-        }),
-        raw_payload: JSON.stringify(body),
-      }).catch(() => {});
-
-      await UnmatchedPaymentRepository.markResolved(
-        fields.uniqueTxRef,
-        "SYSTEM_WEBHOOK",
-        `Automatically credited via webhook (${matched.matchedBy})`,
-        targetUid
+      await WebhookRepository.updateStatus(
+        deliveryEventId,
+        "FAILED",
+        "Unmatched virtual account or user in Turso"
       ).catch(() => {});
 
-      await WebhookRepository.updateStatus(canonicalEventId, "PROCESSED").catch(() => {});
-
-      await AuditLogRepository.recordLog({
-        id: `aud_${creditRes.txId}`,
-        user_id: targetUid,
-        action: "WEBHOOK_WALLET_CREDIT",
-        resource_type: "WALLET_CREDIT",
-        resource_id: creditRes.txId,
+      return res.status(200).json({
         status: "SUCCESS",
-        details: `Credited ₦${fields.parsedAmount.toLocaleString()} to ${userEmail} via Aspfiy webhook (${matched.matchedBy}). Ref: ${fields.uniqueTxRef}. New Balance: ₦${creditRes.newBalance.toLocaleString()}`,
-      }).catch(() => {});
+        success: true,
+        responseCode: "0",
+        code: "UNMATCHED_PAYMENT_LOGGED",
+        unmatchedPaymentId: recId,
+        responseMessage: "Webhook recorded in Turso for manual reconciliation.",
+      });
+    }
 
-      await notificationsStore.createNotification({
-        userId: targetUid,
+    const targetUid = String(matched.user.uid || matched.user.id);
+    const userEmail = String(matched.user.email || fields.customerEmail || "");
+
+    const creditRes = await AtomicWalletOperations.creditWalletAtomic({
+      userId: targetUid,
+      amount: fields.parsedAmount,
+      reference: fields.uniqueTxRef,
+      idempotencyKey: fields.uniqueTxRef,
+      serviceName: "Automated Virtual Account Top-Up",
+      serviceCategory: "WALLET",
+      serviceType: "WALLET_FUNDING",
+      provider: "Aspfiy Payment Portal",
+      providerReference: fields.rawTxRef || fields.uniqueTxRef,
+      description: `Bank transfer deposit of ₦${fields.parsedAmount.toLocaleString()} credited via Aspfiy webhook (Turso: ${matched.matchedBy})`,
+      fee: 0,
+      recipientDetails: userEmail,
+      rawPayload: JSON.stringify(body),
+      allowDuplicate: true,
+      metadata: {
+        accountNumber: matched.accountNumber || fields.rawAccountNum,
+        reference: fields.uniqueTxRef,
+        matchedBy: matched.matchedBy,
+        webhookEventId: deliveryEventId,
+        provider: "ASPFIY",
+      },
+    });
+
+    const actualCreditRef = String(creditRes.transaction?.reference || fields.uniqueTxRef);
+    const now = new Date().toISOString();
+
+    await PaymentRepository.create({
+      id: `pay_${crypto.randomBytes(6).toString("hex")}`,
+      payment_reference: actualCreditRef,
+      provider_reference: fields.rawTxRef || fields.uniqueTxRef,
+      provider: "Aspfiy Payment Portal",
+      user_id: targetUid,
+      wallet_id: creditRes.walletId,
+      amount: fields.parsedAmount,
+      fee: 0,
+      currency: "NGN",
+      account_number: matched.accountNumber || fields.rawAccountNum || null,
+      bank_name: fields.accountObj.bank_name || fields.accountObj.bankName || "PalmPay",
+      channel: "VIRTUAL_ACCOUNT",
+      status: "VERIFIED",
+      raw_webhook_payload: JSON.stringify(body),
+      verified_at: now,
+    }).catch(() => {});
+
+    await ReconciliationRepository.upsert({
+      id: `rec_${crypto.randomBytes(6).toString("hex")}`,
+      reconciliation_id: `rec_${actualCreditRef}`,
+      payment_reference: actualCreditRef,
+      provider_transaction_id: fields.rawTxRef || fields.uniqueTxRef,
+      provider: "Aspfiy Payment Portal",
+      amount: fields.parsedAmount,
+      account_number: matched.accountNumber || fields.rawAccountNum || undefined,
+      status: "VERIFIED",
+      user_id: targetUid,
+      wallet_id: creditRes.walletId,
+      verification_result: JSON.stringify({
+        verified: true,
+        matched: true,
+        matchedBy: matched.matchedBy,
         userEmail,
-        title: "Wallet Credited Successfully",
-        message: `Your bank transfer deposit of ₦${fields.parsedAmount.toLocaleString()} has been verified and credited to your wallet balance.`,
-        type: "WALLET_FUNDING",
-        reference: fields.uniqueTxRef,
-        read: false,
-      }).catch(() => {});
+        verifiedAmount: fields.parsedAmount,
+        isDuplicateCredit: Boolean(creditRes.isDuplicateCredit),
+        originalReference: fields.uniqueTxRef,
+      }),
+      raw_payload: JSON.stringify(body),
+    }).catch(() => {});
 
-      console.log(`[Webhook Turso] CREDITED ₦${fields.parsedAmount} to ${userEmail} (${targetUid}). New balance: ₦${creditRes.newBalance}`);
+    await UnmatchedPaymentRepository.markResolved(
+      fields.uniqueTxRef,
+      "SYSTEM_WEBHOOK",
+      `Automatically credited via Aspfiy webhook (${matched.matchedBy})`,
+      targetUid
+    ).catch(() => {});
 
-      return res.status(200).json({
-        status: "SUCCESS",
-        success: true,
-        responseCode: "0",
-        responseMessage: `Payment of ₦${fields.parsedAmount.toLocaleString()} successfully credited directly to Turso wallet.`,
-        walletBalance: creditRes.newBalance,
-        userId: targetUid,
-        reference: fields.uniqueTxRef,
-      });
-    }
-  } catch (creditErr: any) {
-    const errMsg = String(creditErr?.message || "");
-    if (creditErr?.code === "DUPLICATE_TRANSACTION" || errMsg.toLowerCase().includes("duplicate") || errMsg.toLowerCase().includes("unique constraint")) {
-      await WebhookRepository.updateStatus(canonicalEventId, "DUPLICATE").catch(() => {});
-      return res.status(200).json({
-        status: "SUCCESS",
-        success: true,
-        isDuplicate: true,
-        responseCode: "0",
-        responseMessage: "Payment already processed.",
-        reference: fields.uniqueTxRef,
-      });
-    }
-    console.warn(`[Webhook Turso] Direct match/credit note:`, errMsg);
-  }
+    await WebhookRepository.updateStatus(deliveryEventId, "PROCESSED").catch(() => {});
 
-  // 6. Fallback through Turso-backed AutomaticWalletFundingEngine (still fail-closed, Turso-only)
-  const fallbackResult = await AutomaticWalletFundingEngine.processIncomingPaymentNotification(null, {
-    payload: body,
-    headers: req.headers,
-    providerOverride: "Aspfiy Payment Portal",
-  });
+    await AuditLogRepository.recordLog({
+      id: `aud_${creditRes.txId}`,
+      user_id: targetUid,
+      action: creditRes.isDuplicateCredit ? "WEBHOOK_DUPLICATE_WALLET_CREDIT" : "WEBHOOK_WALLET_CREDIT",
+      resource_type: "WALLET_CREDIT",
+      resource_id: creditRes.txId,
+      status: "SUCCESS",
+      details: `Credited ₦${fields.parsedAmount.toLocaleString()} to ${userEmail} via Aspfiy webhook (${matched.matchedBy}). Ref: ${actualCreditRef} (Original: ${fields.uniqueTxRef}). New Balance: ₦${creditRes.newBalance.toLocaleString()}`,
+    }).catch(() => {});
 
-  if (fallbackResult.success) {
-    await WebhookRepository.updateStatus(canonicalEventId, "PROCESSED").catch(() => {});
+    await notificationsStore.createNotification({
+      userId: targetUid,
+      userEmail,
+      title: "Wallet Credited Successfully",
+      message: `Your bank transfer deposit of ₦${fields.parsedAmount.toLocaleString()} has been verified and credited to your wallet balance.`,
+      type: "WALLET_FUNDING",
+      reference: actualCreditRef,
+      read: false,
+    }).catch(() => {});
+
+    console.log(
+      `[Webhook Turso] CREDITED${creditRes.isDuplicateCredit ? " (DUPLICATE WEBHOOK)" : ""} ₦${fields.parsedAmount} to ${userEmail} (${targetUid}). New balance: ₦${creditRes.newBalance}`
+    );
+
     return res.status(200).json({
       status: "SUCCESS",
       success: true,
       responseCode: "0",
-      responseMessage: fallbackResult.message || "Payment successfully verified and credited to Turso wallet.",
-      data: fallbackResult,
-      ...fallbackResult,
+      responseMessage: `Payment of ₦${fields.parsedAmount.toLocaleString()} successfully credited directly to Turso wallet.`,
+      walletBalance: creditRes.newBalance,
+      userId: targetUid,
+      reference: actualCreditRef,
+      originalReference: fields.uniqueTxRef,
+      isDuplicateCredit: Boolean(creditRes.isDuplicateCredit),
+      provider: "Aspfiy Payment Portal",
+    });
+  } catch (creditErr: any) {
+    const errMsg = String(creditErr?.message || "Failed to credit Turso wallet from Aspfiy webhook.");
+    console.error(`[Webhook Turso] Credit error:`, errMsg);
+    await WebhookRepository.updateStatus(deliveryEventId, "FAILED", errMsg).catch(() => {});
+    return res.status(500).json({
+      status: "FAILED",
+      success: false,
+      error: errMsg,
     });
   }
-
-  // Ensure unmatched transfer is saved in Turso unmatched_payments + reconciliations
-  await WebhookRepository.updateStatus(canonicalEventId, "FAILED", fallbackResult.message || "Unmatched virtual account or user").catch(() => {});
-
-  return res.status(200).json({
-    status: "SUCCESS",
-    success: true,
-    responseCode: "0",
-    responseMessage: fallbackResult.message || "Webhook received and persisted in Turso for reconciliation.",
-    code: fallbackResult.code || "UNMATCHED_PAYMENT_LOGGED",
-    unmatchedPaymentId: fallbackResult.unmatchedPaymentId,
-    data: fallbackResult,
-  });
 });
 
 // Admin Unmatched Payments Review Endpoint (100% Turso)
@@ -950,9 +913,7 @@ app.post("/api/admin/unmatched-payments/reconcile", requireAdmin, async (req, re
   const cleanTargetUser = String(targetUserId).trim();
   const targetUser =
     (await UserRepository.findByUid(cleanTargetUser)) ||
-    (await UserRepository.findByEmail(cleanTargetUser)) ||
-    (await usersStore.getUserById(cleanTargetUser)) ||
-    (await usersStore.getUserByEmail(cleanTargetUser));
+    (await UserRepository.findByEmail(cleanTargetUser));
 
   if (!targetUser || !(targetUser.uid || targetUser.id)) {
     return res.status(404).json({ success: false, message: `Target user '${targetUserId}' not found.` });

@@ -80,6 +80,42 @@ export class UserRepository {
     return (result.rows[0] as unknown as TursoUser) || null;
   }
 
+  static async findByPhone(phoneNumber: string): Promise<TursoUser | null> {
+    if (!phoneNumber || !phoneNumber.trim()) return null;
+    const raw = phoneNumber.trim();
+    const digits = raw.replace(/\D/g, "");
+    const tail10 = digits.length >= 10 ? digits.slice(-10) : "";
+    const candidates = Array.from(
+      new Set(
+        [
+          raw,
+          digits,
+          tail10 ? `0${tail10}` : "",
+          tail10 ? `234${tail10}` : "",
+          tail10 ? `+234${tail10}` : "",
+        ].filter(Boolean)
+      )
+    );
+    if (candidates.length > 0) {
+      const placeholders = candidates.map(() => "?").join(", ");
+      const result = await executeTurso(
+        `SELECT * FROM users WHERE phone_number IN (${placeholders}) LIMIT 1;`,
+        candidates
+      );
+      if (result.rows && result.rows.length > 0) {
+        return result.rows[0] as unknown as TursoUser;
+      }
+    }
+    if (tail10) {
+      const likeResult = await executeTurso(
+        `SELECT * FROM users WHERE replace(replace(replace(phone_number, '+', ''), '-', ''), ' ', '') LIKE ? LIMIT 1;`,
+        [`%${tail10}`]
+      );
+      return (likeResult.rows[0] as unknown as TursoUser) || null;
+    }
+    return null;
+  }
+
   static async update(uid: string, fields: Partial<TursoUser>): Promise<TursoUser | null> {
     const keys = Object.keys(fields).filter(
       (k) => k !== "id" && k !== "uid" && k !== "created_at"
@@ -1411,7 +1447,8 @@ export class AtomicWalletOperations {
   }
 
   /**
-   * Executes atomic wallet credit with double-entry ledger logging and strict idempotency.
+   * Executes atomic wallet credit with double-entry ledger logging.
+   * Enforces strict idempotency by default; only permits duplicate reference credits when allowDuplicate === true (verified webhook flow).
    */
   static async creditWalletAtomic(params: {
     userId: string;
@@ -1429,6 +1466,7 @@ export class AtomicWalletOperations {
     rawPayload?: string;
     rawResponse?: string;
     metadata?: any;
+    allowDuplicate?: boolean;
   }): Promise<{
     success: boolean;
     newBalance: number;
@@ -1437,6 +1475,7 @@ export class AtomicWalletOperations {
     txId: string;
     walletId: string;
     userId: string;
+    isDuplicateCredit: boolean;
     transaction: TursoTransaction;
   }> {
     const {
@@ -1455,6 +1494,7 @@ export class AtomicWalletOperations {
       rawPayload,
       rawResponse,
       metadata,
+      allowDuplicate = false,
     } = params;
 
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -1480,11 +1520,29 @@ export class AtomicWalletOperations {
         args: [effectiveReference, effectiveIdempotencyKey, providerReference || effectiveReference],
       });
 
-      if (checkRef.rows.length > 0) {
+      const hasExistingMatch = checkRef.rows.length > 0;
+      if (hasExistingMatch && !allowDuplicate) {
         const dupErr: any = new Error(`Duplicate transaction detected: reference '${effectiveReference}' already processed.`);
         dupErr.code = "DUPLICATE_TRANSACTION";
         throw dupErr;
       }
+
+      const actualTxReference = hasExistingMatch
+        ? `${effectiveReference}_DUP_${crypto.randomBytes(4).toString("hex").toUpperCase()}`
+        : effectiveReference;
+      const actualIdempotencyKey = hasExistingMatch ? actualTxReference : effectiveIdempotencyKey;
+      const actualDescription = hasExistingMatch
+        ? `${description} (Duplicate Webhook Credit - Ref: ${effectiveReference})`
+        : description;
+      const actualMetadata =
+        metadata && typeof metadata === "object"
+          ? {
+              ...metadata,
+              ...(hasExistingMatch ? { isDuplicateCredit: true, originalReference: effectiveReference } : {}),
+            }
+          : hasExistingMatch
+            ? { isDuplicateCredit: true, originalReference: effectiveReference }
+            : metadata;
 
       // 2. Resolve canonical user & wallet
       const { canonicalUid, wallet } = await this.resolveUserAndWalletInTx(tx, userId, true);
@@ -1533,12 +1591,12 @@ export class AtomicWalletOperations {
           fee,
           balanceBefore,
           balanceAfter,
-          effectiveReference,
-          effectiveIdempotencyKey,
+          actualTxReference,
+          actualIdempotencyKey,
           serviceName,
           provider,
-          description,
-          metadata ? JSON.stringify(metadata) : null,
+          actualDescription,
+          actualMetadata ? JSON.stringify(actualMetadata) : null,
           now,
         ],
       });
@@ -1559,8 +1617,8 @@ export class AtomicWalletOperations {
         args: [
           txId,
           txId,
-          effectiveReference,
-          effectiveIdempotencyKey,
+          actualTxReference,
+          actualIdempotencyKey,
           canonicalUid,
           wallet.id,
           serviceName,
@@ -1574,8 +1632,8 @@ export class AtomicWalletOperations {
           provider,
           providerReference || effectiveReference,
           recipientDetails || null,
-          description,
-          rawPayload || (metadata ? JSON.stringify(metadata) : null),
+          actualDescription,
+          rawPayload || (actualMetadata ? JSON.stringify(actualMetadata) : null),
           rawResponse || null,
           now,
           now,
@@ -1590,6 +1648,7 @@ export class AtomicWalletOperations {
         txId,
         walletId: wallet.id,
         userId: canonicalUid,
+        isDuplicateCredit: hasExistingMatch,
         transaction: txInsert.rows[0] as unknown as TursoTransaction,
       };
     });

@@ -1207,6 +1207,18 @@
       "reference": "SL-user_test_funding_1793640233232-VA99",
       "status": "ACTIVE",
       "createdAt": "2026-11-03T15:55:17.704Z"
+    },
+    {
+      "id": "va_test_1",
+      "userId": "usr_test_1",
+      "accountNumber": "9012345678",
+      "bankName": "PalmPay",
+      "bankCode": "999991",
+      "accountName": "Test User",
+      "provider": "Aspfiy Payment Portal",
+      "reference": "SL-usr_test_1",
+      "status": "ACTIVE",
+      "createdAt": "2026-12-08T17:51:53.474Z"
     }
   ],
   "system_settings": {
