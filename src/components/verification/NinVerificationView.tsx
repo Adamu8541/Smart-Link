@@ -546,9 +546,12 @@ export const NinVerificationView: React.FC<NinVerificationViewProps> = ({
                     className="mt-0.5 w-3.5 h-3.5 rounded-sm border-slate-300 text-[#0F2D5C] focus:ring-[#0F2D5C] cursor-pointer"
                   />
                   <div>
-                    <p className="text-xs font-bold text-slate-900">I confirm that:</p>
+                    <p className="text-xs font-bold text-slate-900">I confirm and agree that:</p>
                     <p className="text-[10px] sm:text-xs text-slate-600 mt-0.5 leading-relaxed">
                       • I have obtained proper consent from the NIN owner for this verification
+                    </p>
+                    <p className="text-[10px] sm:text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      • The generated card/slip is for verification purposes only and is NOT an official or government-issued document
                     </p>
                   </div>
                 </label>

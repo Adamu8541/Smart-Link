@@ -102,14 +102,14 @@ export const CONFIG = {
   },
   firstName: {
     x: 268.0,
-    y: 640.8,   // baseline
+    y: 623.6,   // lower baseline (first name & other/middle names)
     size: 6.5,
     color: rgb(0.05, 0.05, 0.1),
     bold: false,
   },
   lastName: {
     x: 268.0,
-    y: 623.5,
+    y: 640.9,   // upper baseline (surname)
     size: 6.5,
     color: rgb(0.05, 0.05, 0.1),
     bold: false,
@@ -376,14 +376,93 @@ export const BVN_SLIP_CONFIG = {
 // 3. Small helpers
 // ---------------------------------------------------------------
 
-async function loadBrowserImageToJpegBytes(src: string): Promise<Uint8Array> {
+/**
+ * Sanitizes arbitrary Unicode text to strictly WinAnsi-encodable characters
+ * so pdf-lib's StandardFonts never throw "WinAnsi cannot encode ...".
+ */
+export function sanitizeWinAnsiText(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  let s = String(value);
+  // Map common Nigerian extended Latin characters & typographic punctuation before NFKD
+  s = s
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u02BB]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014\u2015]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/\u00A0/g, " ")
+    .replace(/\u20A6/g, "NGN ")
+    .replace(/\u0198/g, "K")
+    .replace(/\u0199/g, "k")
+    .replace(/\u0181/g, "B")
+    .replace(/\u0253/g, "b")
+    .replace(/\u018A/g, "D")
+    .replace(/\u0257/g, "d")
+    .replace(/\u01B3/g, "Y")
+    .replace(/\u01B4/g, "y")
+    .replace(/\u018F/g, "E")
+    .replace(/\u0259/g, "e");
+
+  try {
+    s = s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  } catch {
+    // ignore normalize errors
+  }
+
+  // Keep only WinAnsi-safe Latin-1 printable range (0x20-0x7E and 0xA0-0xFF)
+  return s.replace(/[^\x20-\x7E\xA0-\xFF]/g, "").replace(/\s{2,}/g, " ").trim();
+}
+
+function safeDrawText(
+  page: PDFPage,
+  text: unknown,
+  options: Parameters<PDFPage["drawText"]>[1]
+): void {
+  const clean = sanitizeWinAnsiText(text);
+  if (!clean) return;
+  try {
+    page.drawText(clean, options);
+  } catch (err) {
+    // Ultra-safe ASCII fallback if a Latin-1 symbol fails an obscure font table
+    const asciiOnly = clean.replace(/[^\x20-\x7E]/g, "");
+    if (asciiOnly) {
+      page.drawText(asciiOnly, options);
+    } else {
+      console.warn("[identitySlipPdfOverlay] Skipped undrawable text:", err);
+    }
+  }
+}
+
+function safeTextWidth(font: PDFFont, text: unknown, size: number): number {
+  const clean = sanitizeWinAnsiText(text);
+  if (!clean) return 0;
+  try {
+    return font.widthOfTextAtSize(clean, size);
+  } catch {
+    const asciiOnly = clean.replace(/[^\x20-\x7E]/g, "");
+    return asciiOnly ? font.widthOfTextAtSize(asciiOnly, size) : 0;
+  }
+}
+
+async function loadBrowserImageToJpegBytes(src: string, timeoutMs = 8000): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     if (typeof window === "undefined" || typeof document === "undefined") {
       return reject(new Error("Browser DOM environment not available for canvas rendering"));
     }
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("Timed out loading image from src"));
+      }
+    }, timeoutMs);
+
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       try {
         const canvas = document.createElement("canvas");
         canvas.width = img.naturalWidth || img.width || 300;
@@ -405,7 +484,12 @@ async function loadBrowserImageToJpegBytes(src: string): Promise<Uint8Array> {
         reject(err);
       }
     };
-    img.onerror = () => reject(new Error("Failed to load image from src"));
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error("Failed to load image from src"));
+    };
     img.src = src;
   });
 }
@@ -466,28 +550,35 @@ async function embedProviderImage(pdfDoc: PDFDocument, photoInput: string): Prom
 
   // 1. If it is a remote HTTP(S) URL or relative URL (/...)
   if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("/")) {
+    const proxyUrl = raw.startsWith("http") ? `/api/slips/proxy-image?url=${encodeURIComponent(raw)}` : raw;
     if (typeof window !== "undefined") {
       try {
-        const jpegBytes = await loadBrowserImageToJpegBytes(raw);
+        const jpegBytes = await loadBrowserImageToJpegBytes(raw, 6000);
         return await pdfDoc.embedJpg(jpegBytes);
       } catch {
         try {
-          const proxyUrl = raw.startsWith("http") ? `/api/slips/proxy-image?url=${encodeURIComponent(raw)}` : raw;
-          const jpegBytes = await loadBrowserImageToJpegBytes(proxyUrl);
+          const jpegBytes = await loadBrowserImageToJpegBytes(proxyUrl, 6000);
           return await pdfDoc.embedJpg(jpegBytes);
         } catch {}
       }
     }
 
+    const fetchTarget = typeof window !== "undefined" && raw.startsWith("http") ? proxyUrl : raw;
     try {
-      const res = await fetch(raw);
-      if (!res.ok) throw new Error(`HTTP ${res.status} fetching photo from ${raw}`);
-      const buf = await res.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      if (bytes[0] === 0x89 && bytes[1] === 0x50) {
-        return await pdfDoc.embedPng(bytes);
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 7000) : null;
+      try {
+        const res = await fetch(fetchTarget, controller ? { signal: controller.signal } : undefined);
+        if (!res.ok) throw new Error(`HTTP ${res.status} fetching photo from ${fetchTarget}`);
+        const buf = await res.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        if (bytes[0] === 0x89 && bytes[1] === 0x50) {
+          return await pdfDoc.embedPng(bytes);
+        }
+        return await pdfDoc.embedJpg(bytes);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      return await pdfDoc.embedJpg(bytes);
     } catch (fetchErr) {
       console.warn("[identitySlipPdfOverlay] Direct fetch of photo URL failed:", fetchErr);
     }
@@ -747,7 +838,7 @@ function drawGroupedNumber(
     const group = clean.slice(offset, offset + groupLen);
     offset += groupLen;
 
-    page.drawText(group, {
+    safeDrawText(page, group, {
       x: cursor,
       y: cfg.y,
       size: cfg.size,
@@ -755,7 +846,7 @@ function drawGroupedNumber(
       color: cfg.color,
     });
 
-    const groupWidth = font.widthOfTextAtSize(group, cfg.size);
+    const groupWidth = safeTextWidth(font, group, cfg.size);
     cursor += groupWidth + cfg.groupGapPt;
   }
 }
@@ -922,19 +1013,19 @@ export async function generatePremiumCardPdf(
   const maxNameWidth = 92;
   const firstFont = CONFIG.firstName.bold ? fontBold : fontRegular;
   let firstSize: number = CONFIG.firstName.size;
-  const currentFirstWidth = firstFont.widthOfTextAtSize(firstName, firstSize);
+  const currentFirstWidth = safeTextWidth(firstFont, firstName, firstSize);
   if (currentFirstWidth > maxNameWidth && currentFirstWidth > 0) {
     firstSize = Math.max(5.0, (maxNameWidth / currentFirstWidth) * firstSize);
   }
 
   const lastFont = CONFIG.lastName.bold ? fontBold : fontRegular;
   let lastSize: number = CONFIG.lastName.size;
-  const currentLastWidth = lastFont.widthOfTextAtSize(lastName, lastSize);
+  const currentLastWidth = safeTextWidth(lastFont, lastName, lastSize);
   if (currentLastWidth > maxNameWidth && currentLastWidth > 0) {
     lastSize = Math.max(5.0, (maxNameWidth / currentLastWidth) * lastSize);
   }
 
-  page.drawText(firstName, {
+  safeDrawText(page, firstName, {
     x: CONFIG.firstName.x,
     y: CONFIG.firstName.y,
     size: firstSize,
@@ -942,7 +1033,7 @@ export async function generatePremiumCardPdf(
     color: CONFIG.firstName.color,
   });
 
-  page.drawText(lastName, {
+  safeDrawText(page, lastName, {
     x: CONFIG.lastName.x,
     y: CONFIG.lastName.y,
     size: lastSize,
@@ -961,7 +1052,7 @@ export async function generatePremiumCardPdf(
     "";
   const formattedDob = formatDateLikeTemplate(rawDob);
 
-  page.drawText(formattedDob, {
+  safeDrawText(page, formattedDob, {
     x: CONFIG.dateOfBirth.x,
     y: CONFIG.dateOfBirth.y,
     size: CONFIG.dateOfBirth.size,
@@ -969,7 +1060,7 @@ export async function generatePremiumCardPdf(
     color: CONFIG.dateOfBirth.color,
   });
 
-  page.drawText(normalizeGender(data.gender), {
+  safeDrawText(page, normalizeGender(data.gender), {
     x: CONFIG.gender.x,
     y: CONFIG.gender.y,
     size: CONFIG.gender.size,
@@ -978,7 +1069,7 @@ export async function generatePremiumCardPdf(
   });
 
   // ---- Issue / verification date ---------------------------------
-  page.drawText(formatDateLikeTemplate(data.verificationDate || new Date()), {
+  safeDrawText(page, formatDateLikeTemplate(data.verificationDate || new Date()), {
     x: CONFIG.issueDate.x,
     y: CONFIG.issueDate.y,
     size: CONFIG.issueDate.size,
@@ -993,24 +1084,28 @@ export async function generatePremiumCardPdf(
   }
 
   // ---- QR code (encodes First Name, Surname, Date of Birth, NIN) ----------------
-  const qrPayload = generateIdentitySlipQrPayload({
-    firstName,
-    lastName,
-    dateOfBirth: formattedDob || rawDob,
-    dob: formattedDob || rawDob,
-    birthdate: formattedDob || rawDob,
-    nin: idNumber,
-    customPayload: data.qrPayload,
-  });
-  const qrDataUrl = await QRCode.toDataURL(qrPayload, { margin: 0, width: 400 });
-  const { bytes: qrBytes } = decodeBase64Image(qrDataUrl);
-  const qrImage = await pdfDoc.embedPng(qrBytes);
-  page.drawImage(qrImage, {
-    x: CONFIG.qr.x,
-    y: CONFIG.qr.y,
-    width: CONFIG.qr.size,
-    height: CONFIG.qr.size,
-  });
+  try {
+    const qrPayload = generateIdentitySlipQrPayload({
+      firstName,
+      lastName,
+      dateOfBirth: formattedDob || rawDob,
+      dob: formattedDob || rawDob,
+      birthdate: formattedDob || rawDob,
+      nin: idNumber,
+      customPayload: data.qrPayload,
+    });
+    const qrDataUrl = await QRCode.toDataURL(qrPayload, { margin: 0, width: 400 });
+    const { bytes: qrBytes } = decodeBase64Image(qrDataUrl);
+    const qrImage = await pdfDoc.embedPng(qrBytes);
+    page.drawImage(qrImage, {
+      x: CONFIG.qr.x,
+      y: CONFIG.qr.y,
+      width: CONFIG.qr.size,
+      height: CONFIG.qr.size,
+    });
+  } catch (qrErr) {
+    console.warn("[identitySlipPdfOverlay] QR embed warning:", qrErr);
+  }
 
   // ---- Diagonal Security NIN Overlays ----
   const diagonalNinText = (
@@ -1021,7 +1116,7 @@ export async function generatePremiumCardPdf(
 
   if (diagonalNinText) {
     // 1. Right Bottom Corner: Diagonal NIN (relocated from below QR code, 55° diagonal angle)
-    page.drawText(diagonalNinText, {
+    safeDrawText(page, diagonalNinText, {
       x: CONFIG.bottomRightDiagonalNin.x,
       y: CONFIG.bottomRightDiagonalNin.y,
       size: CONFIG.bottomRightDiagonalNin.size,
@@ -1032,7 +1127,7 @@ export async function generatePremiumCardPdf(
 
     // 2. Left Side: 2 Parallel Diagonal Lines of NIN (12pt distance, crossing over the photo area)
     // Line 1
-    page.drawText(diagonalNinText, {
+    safeDrawText(page, diagonalNinText, {
       x: CONFIG.diagonalNin.line1.x,
       y: CONFIG.diagonalNin.line1.y,
       size: CONFIG.diagonalNin.size,
@@ -1042,7 +1137,7 @@ export async function generatePremiumCardPdf(
     });
 
     // Line 2 (parallel, 12pt perpendicular distance)
-    page.drawText(diagonalNinText, {
+    safeDrawText(page, diagonalNinText, {
       x: CONFIG.diagonalNin.line2.x,
       y: CONFIG.diagonalNin.line2.y,
       size: CONFIG.diagonalNin.size,
@@ -1051,17 +1146,6 @@ export async function generatePremiumCardPdf(
       rotate: degrees(CONFIG.diagonalNin.angle),
     });
   }
-
-  // Legal disclaimer note
-  const disclaimerText = "Note: The generated card/slip is for verification purposes only and is not an official NIMC document";
-  const disclaimerWidth = fontRegular.widthOfTextAtSize(disclaimerText, 7);
-  page.drawText(disclaimerText, {
-    x: Math.max(15, (page.getWidth() - disclaimerWidth) / 2),
-    y: 18,
-    size: 7,
-    font: fontRegular,
-    color: rgb(0.35, 0.35, 0.35),
-  });
 
   return pdfDoc.save();
 }
@@ -1334,7 +1418,7 @@ export async function generateRegularSlipPdf(
   // 3. Tracking ID (Only draw if authentic tracking ID returned by provider; otherwise leave slot empty)
   const trackingId = getOrCreateTrackingId(data);
   if (trackingId) {
-    page.drawText(trackingId, {
+    safeDrawText(page, trackingId, {
       x: REGULAR_SLIP_CONFIG.trackingId.x,
       y: REGULAR_SLIP_CONFIG.trackingId.y,
       size: REGULAR_SLIP_CONFIG.trackingId.size,
@@ -1346,7 +1430,7 @@ export async function generateRegularSlipPdf(
   // 4. NIN (11 digits unmasked)
   const rawNin = (data.nin || data.idNumber || "").toString().replace(/\D/g, "");
   if (rawNin) {
-    page.drawText(rawNin, {
+    safeDrawText(page, rawNin, {
       x: REGULAR_SLIP_CONFIG.nin.x,
       y: REGULAR_SLIP_CONFIG.nin.y,
       size: REGULAR_SLIP_CONFIG.nin.size,
@@ -1369,7 +1453,7 @@ export async function generateRegularSlipPdf(
   ).toString().trim();
   const formattedDob = formatDobForSlip(rawDob);
   if (formattedDob) {
-    page.drawText(formattedDob, {
+    safeDrawText(page, formattedDob, {
       x: REGULAR_SLIP_CONFIG.dateOfBirth.x,
       y: REGULAR_SLIP_CONFIG.dateOfBirth.y,
       size: REGULAR_SLIP_CONFIG.dateOfBirth.size,
@@ -1380,7 +1464,7 @@ export async function generateRegularSlipPdf(
 
   // 5. Surname
   if (surname) {
-    page.drawText(surname, {
+    safeDrawText(page, surname, {
       x: REGULAR_SLIP_CONFIG.surname.x,
       y: REGULAR_SLIP_CONFIG.surname.y,
       size: REGULAR_SLIP_CONFIG.surname.size,
@@ -1391,7 +1475,7 @@ export async function generateRegularSlipPdf(
 
   // 6. First Name
   if (firstName) {
-    page.drawText(firstName, {
+    safeDrawText(page, firstName, {
       x: REGULAR_SLIP_CONFIG.firstName.x,
       y: REGULAR_SLIP_CONFIG.firstName.y,
       size: REGULAR_SLIP_CONFIG.firstName.size,
@@ -1402,7 +1486,7 @@ export async function generateRegularSlipPdf(
 
   // 7. Middle Name (if present)
   if (middleName) {
-    page.drawText(middleName, {
+    safeDrawText(page, middleName, {
       x: REGULAR_SLIP_CONFIG.middleName.x,
       y: REGULAR_SLIP_CONFIG.middleName.y,
       size: REGULAR_SLIP_CONFIG.middleName.size,
@@ -1414,7 +1498,7 @@ export async function generateRegularSlipPdf(
   // 8. Gender (e.g. "M" or "F")
   const rawGender = (data.gender || "M").toString().trim();
   const cleanGender = rawGender.toLowerCase().startsWith("f") ? "F" : "M";
-  page.drawText(cleanGender, {
+  safeDrawText(page, cleanGender, {
     x: REGULAR_SLIP_CONFIG.gender.x,
     y: REGULAR_SLIP_CONFIG.gender.y,
     size: REGULAR_SLIP_CONFIG.gender.size,
@@ -1426,13 +1510,14 @@ export async function generateRegularSlipPdf(
   const addr = splitRegularSlipAddress(data);
 
   const drawFittedAddressLine = (text: string, x: number, y: number, defaultSize: number, maxW = 125, color = rgb(0, 0, 0)) => {
-    if (!text) return;
+    const cleanText = sanitizeWinAnsiText(text);
+    if (!cleanText) return;
     let size = defaultSize;
-    let textW = fontRegular.widthOfTextAtSize(text, size);
-    if (textW > maxW) {
+    let textW = safeTextWidth(fontRegular, cleanText, size);
+    if (textW > maxW && textW > 0) {
       size = Math.max(6.5, (maxW / textW) * size);
     }
-    page.drawText(text, {
+    safeDrawText(page, cleanText, {
       x,
       y,
       size,
@@ -1450,17 +1535,6 @@ export async function generateRegularSlipPdf(
   if (addr.line3) {
     drawFittedAddressLine(addr.line3, REGULAR_SLIP_CONFIG.addressLine3.x, REGULAR_SLIP_CONFIG.addressLine3.y, REGULAR_SLIP_CONFIG.addressLine3.size, 125, REGULAR_SLIP_CONFIG.addressLine3.color);
   }
-
-  // Legal disclaimer note
-  const disclaimerText = "Note: The generated card/slip is for verification purposes only and is not an official NIMC document";
-  const disclaimerWidth = fontRegular.widthOfTextAtSize(disclaimerText, 7);
-  page.drawText(disclaimerText, {
-    x: Math.max(15, (page.getWidth() - disclaimerWidth) / 2),
-    y: 18,
-    size: 7,
-    font: fontRegular,
-    color: rgb(0.35, 0.35, 0.35),
-  });
 
   return pdfDoc.save();
 }
@@ -1557,13 +1631,13 @@ export async function generateBvnCardPdf(
   // Draw Surname (Line 1) - Regular font (not bold)
   if (surname) {
     let size: number = BVN_CARD_CONFIG.surname.size;
-    const textWidth = fontRegular.widthOfTextAtSize(surname, size);
+    const textWidth = safeTextWidth(fontRegular, surname, size);
     const maxWidth = 135;
-    if (textWidth > maxWidth) {
+    if (textWidth > maxWidth && textWidth > 0) {
       size = Math.max(6.0, (maxWidth / textWidth) * size);
     }
 
-    page.drawText(surname, {
+    safeDrawText(page, surname, {
       x: BVN_CARD_CONFIG.surname.x,
       y: BVN_CARD_CONFIG.surname.y,
       size,
@@ -1603,13 +1677,13 @@ export async function generateBvnCardPdf(
 
   if (firstOtherNames) {
     let size: number = BVN_CARD_CONFIG.firstOtherNames.size;
-    const textWidth = fontRegular.widthOfTextAtSize(firstOtherNames, size);
+    const textWidth = safeTextWidth(fontRegular, firstOtherNames, size);
     const maxWidth = 135;
-    if (textWidth > maxWidth) {
+    if (textWidth > maxWidth && textWidth > 0) {
       size = Math.max(6.0, (maxWidth / textWidth) * size);
     }
 
-    page.drawText(firstOtherNames, {
+    safeDrawText(page, firstOtherNames, {
       x: BVN_CARD_CONFIG.firstOtherNames.x,
       y: BVN_CARD_CONFIG.firstOtherNames.y,
       size,
@@ -1630,7 +1704,7 @@ export async function generateBvnCardPdf(
   const formattedDob = formatDateLikeTemplate(rawDob);
 
   if (formattedDob) {
-    page.drawText(formattedDob, {
+    safeDrawText(page, formattedDob, {
       x: BVN_CARD_CONFIG.dateOfBirth.x,
       y: BVN_CARD_CONFIG.dateOfBirth.y,
       size: BVN_CARD_CONFIG.dateOfBirth.size,
@@ -1643,7 +1717,7 @@ export async function generateBvnCardPdf(
   const rawGender = (data.gender || "M").toString().trim();
   const cleanGender = rawGender.toLowerCase().startsWith("f") ? "F" : "M";
 
-  page.drawText(cleanGender, {
+  safeDrawText(page, cleanGender, {
     x: BVN_CARD_CONFIG.gender.x,
     y: BVN_CARD_CONFIG.gender.y,
     size: BVN_CARD_CONFIG.gender.size,
@@ -1654,7 +1728,7 @@ export async function generateBvnCardPdf(
   // 5. Issue Date (e.g. "25 Sep 2026")
   const formattedIssueDate = formatDateLikeTemplate(data.verificationDate || new Date());
   if (formattedIssueDate) {
-    page.drawText(formattedIssueDate, {
+    safeDrawText(page, formattedIssueDate, {
       x: BVN_CARD_CONFIG.issueDate.x,
       y: BVN_CARD_CONFIG.issueDate.y,
       size: BVN_CARD_CONFIG.issueDate.size,
@@ -1671,7 +1745,7 @@ export async function generateBvnCardPdf(
         ? `${rawBvn.slice(0, 4)} ${rawBvn.slice(4, 7)} ${rawBvn.slice(7, 11)}`
         : rawBvn;
 
-    page.drawText(formattedBvn, {
+    safeDrawText(page, formattedBvn, {
       x: BVN_CARD_CONFIG.bvnNumber.x,
       y: BVN_CARD_CONFIG.bvnNumber.y,
       size: BVN_CARD_CONFIG.bvnNumber.size,
@@ -1679,17 +1753,6 @@ export async function generateBvnCardPdf(
       color: BVN_CARD_CONFIG.bvnNumber.color,
     });
   }
-
-  // Legal disclaimer note
-  const disclaimerText = "Note: The generated card/slip is for verification purposes only and is not an official NIMC document";
-  const disclaimerWidth = fontRegular.widthOfTextAtSize(disclaimerText, 7);
-  page.drawText(disclaimerText, {
-    x: Math.max(15, (page.getWidth() - disclaimerWidth) / 2),
-    y: 18,
-    size: 7,
-    font: fontRegular,
-    color: rgb(0.35, 0.35, 0.35),
-  });
 
   return pdfDoc.save();
 }
@@ -1742,7 +1805,7 @@ export async function generateBvnSlipPdf(
   const rawDate = data.verificationDate || new Date();
   const formattedHeaderDate = formatBvnSlipDateTime(rawDate);
   if (formattedHeaderDate) {
-    page.drawText(formattedHeaderDate, {
+    safeDrawText(page, formattedHeaderDate, {
       x: BVN_SLIP_CONFIG.headerDate.x,
       y: BVN_SLIP_CONFIG.headerDate.y,
       size: BVN_SLIP_CONFIG.headerDate.size,
@@ -1753,15 +1816,16 @@ export async function generateBvnSlipPdf(
 
   // 3. Helper to draw text fitted within the right table column
   function drawTableCell(text: string, y: number, isBold = false) {
-    if (!text) return;
+    const cleanText = sanitizeWinAnsiText(text);
+    if (!cleanText) return;
     let size: number = BVN_SLIP_CONFIG.table.fontSize;
     const font = isBold ? fontBold : fontRegular;
     const maxWidth = BVN_SLIP_CONFIG.table.maxWidth;
-    const width = font.widthOfTextAtSize(text, size);
+    const width = safeTextWidth(font, cleanText, size);
     if (width > maxWidth && width > 0) {
       size = Math.max(6.0, (maxWidth / width) * size);
     }
-    page.drawText(text, {
+    safeDrawText(page, cleanText, {
       x: BVN_SLIP_CONFIG.table.valueX,
       y,
       size,
@@ -1930,15 +1994,263 @@ export async function generateBvnSlipPdf(
   drawTableCell(residenceLga, BVN_SLIP_CONFIG.table.rows.residenceLga.y);
   drawTableCell(residentialAddress, BVN_SLIP_CONFIG.table.rows.residentialAddress.y);
 
-  // Legal disclaimer note
-  const disclaimerText = "Note: The generated card/slip is for verification purposes only and is not an official NIMC document";
-  const disclaimerWidth = fontRegular.widthOfTextAtSize(disclaimerText, 7);
-  page.drawText(disclaimerText, {
-    x: Math.max(15, (page.getWidth() - disclaimerWidth) / 2),
-    y: 18,
-    size: 7,
+  return pdfDoc.save();
+}
+
+/**
+ * Self-contained pure-vector PDF Certificate/Slip generator using pdf-lib.
+ * Requires NO external PDF template file, so it acts both as the primary PDF builder
+ * for non-template verification services (Bank Account, TIN, Voter Card, Driver License, etc.)
+ * and as an unbreakable fallback if any template fetch fails.
+ */
+export async function generateUniversalCertificatePdf(
+  data: IdentitySlipData & {
+    serviceTitle?: string;
+    service?: string;
+    reference?: string;
+    receiptNumber?: string;
+    providerName?: string;
+    verifiedId?: string;
+    maskedId?: string;
+    fields?: Array<{ label: string; value: string }>;
+  }
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create();
+  const page = pdfDoc.addPage([PAGE.width, PAGE.height]);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+  const navy = rgb(15 / 255, 45 / 255, 92 / 255);
+  const emerald = rgb(5 / 255, 150 / 255, 105 / 255);
+  const slateDark = rgb(17 / 255, 24 / 255, 39 / 255);
+  const slateMuted = rgb(107 / 255, 114 / 255, 128 / 255);
+  const lightBg = rgb(245 / 255, 247 / 255, 250 / 255);
+  const borderCol = rgb(229 / 255, 231 / 255, 235 / 255);
+
+  // Top Header Banner
+  page.drawRectangle({
+    x: 0,
+    y: PAGE.height - 96,
+    width: PAGE.width,
+    height: 96,
+    color: navy,
+  });
+
+  safeDrawText(page, "SMARTLINK NG", {
+    x: 40,
+    y: PAGE.height - 42,
+    size: 18,
+    font: fontBold,
+    color: rgb(1, 1, 1),
+  });
+
+  const subtitle = data.serviceTitle
+    ? `${data.serviceTitle} - Official Digital Verification Record`
+    : "Official Digital Identity & Compliance Verification Record";
+  safeDrawText(page, subtitle, {
+    x: 40,
+    y: PAGE.height - 62,
+    size: 10,
     font: fontRegular,
-    color: rgb(0.35, 0.35, 0.35),
+    color: rgb(0.85, 0.9, 0.98),
+  });
+
+  safeDrawText(page, "VERIFIED", {
+    x: PAGE.width - 110,
+    y: PAGE.height - 52,
+    size: 12,
+    font: fontBold,
+    color: rgb(0.45, 0.95, 0.72),
+  });
+
+  // Meta Info Box
+  let cursorY = PAGE.height - 135;
+  page.drawRectangle({
+    x: 40,
+    y: cursorY - 38,
+    width: PAGE.width - 80,
+    height: 50,
+    color: lightBg,
+    borderColor: borderCol,
+    borderWidth: 1,
+  });
+
+  const refText = sanitizeWinAnsiText(data.providerReference || data.reference || data.engineTransactionId || "N/A");
+  const dateText = formatBvnSlipDateTime(data.verificationDate || new Date());
+  const portalText = sanitizeWinAnsiText(data.providerName || "SmartLink National Verification Gateway");
+
+  safeDrawText(page, `Reference: ${refText}`, {
+    x: 52,
+    y: cursorY - 4,
+    size: 9,
+    font: fontBold,
+    color: slateDark,
+  });
+  safeDrawText(page, `Issued: ${dateText}`, {
+    x: 52,
+    y: cursorY - 22,
+    size: 8.5,
+    font: fontRegular,
+    color: slateMuted,
+  });
+  safeDrawText(page, `Gateway: ${portalText}`, {
+    x: 310,
+    y: cursorY - 13,
+    size: 8.5,
+    font: fontRegular,
+    color: emerald,
+  });
+
+  // Optional photo + QR section
+  cursorY -= 62;
+  let embeddedPhoto: PDFImage | null = null;
+  const candidatePhoto = (data.photoUrl || data.photo || data.rawPhoto || data.image || "").toString().trim();
+  if (candidatePhoto) {
+    try {
+      embeddedPhoto = await embedProviderImage(pdfDoc, candidatePhoto);
+    } catch {
+      embeddedPhoto = null;
+    }
+  }
+
+  let qrImage: PDFImage | null = null;
+  try {
+    const qrPayload = generateIdentitySlipQrPayload({
+      firstName: data.firstName || data.fullName || "",
+      lastName: data.lastName || data.surname || "",
+      dateOfBirth: data.dateOfBirth || data.dob || "",
+      nin: data.nin || data.bvn || data.idNumber || data.verifiedId || refText,
+      customPayload: data.qrPayload,
+    });
+    const qrUrl = await QRCode.toDataURL(qrPayload, { margin: 0, width: 260 });
+    const { bytes } = decodeBase64Image(qrUrl);
+    qrImage = await pdfDoc.embedPng(bytes);
+  } catch {
+    qrImage = null;
+  }
+
+  if (embeddedPhoto || qrImage) {
+    if (embeddedPhoto) {
+      drawImageCover(page, embeddedPhoto, { x: 40, y: cursorY - 82, width: 72, height: 82 });
+    }
+    if (qrImage) {
+      page.drawImage(qrImage, {
+        x: PAGE.width - 40 - 78,
+        y: cursorY - 82,
+        width: 78,
+        height: 78,
+      });
+    }
+    const nameTitle = sanitizeWinAnsiText(
+      data.fullName || [data.lastName || data.surname, data.firstName, data.middleName].filter(Boolean).join(" ") || data.verifiedId || "Verified Record"
+    );
+    safeDrawText(page, nameTitle.toUpperCase(), {
+      x: embeddedPhoto ? 128 : 40,
+      y: cursorY - 26,
+      size: 13,
+      font: fontBold,
+      color: slateDark,
+    });
+    const idSub = sanitizeWinAnsiText(data.nin || data.bvn || data.idNumber || data.verifiedId || data.maskedId || "");
+    if (idSub) {
+      safeDrawText(page, `ID / Reference: ${idSub}`, {
+        x: embeddedPhoto ? 128 : 40,
+        y: cursorY - 46,
+        size: 10,
+        font: fontRegular,
+        color: navy,
+      });
+    }
+    cursorY -= 104;
+  }
+
+  // Build normalized rows
+  const rows: Array<{ label: string; value: string }> = [];
+  if (Array.isArray(data.fields) && data.fields.length > 0) {
+    for (const f of data.fields) {
+      const val = sanitizeWinAnsiText(f.value);
+      if (val) rows.push({ label: sanitizeWinAnsiText(f.label), value: val });
+    }
+  } else {
+    const pushIf = (label: string, val: unknown) => {
+      const clean = sanitizeWinAnsiText(val);
+      if (clean) rows.push({ label, value: clean });
+    };
+    pushIf("Full Name", data.fullName || [data.firstName, data.middleName, data.lastName || data.surname].filter(Boolean).join(" "));
+    pushIf("First Name", data.firstName);
+    pushIf("Middle Name", data.middleName);
+    pushIf("Surname / Last Name", data.lastName || data.surname);
+    pushIf("National ID (NIN)", data.nin);
+    pushIf("BVN", data.bvn);
+    pushIf("Verification ID", data.idNumber || data.verifiedId);
+    pushIf("Date of Birth", formatDateLikeTemplate(data.dateOfBirth || data.dob));
+    pushIf("Gender", data.gender);
+    pushIf("Phone Number", data.phoneNumber || data.phone);
+    pushIf("Tracking ID", data.trackingId);
+    pushIf("Address", data.address || data.addressLine1);
+    pushIf("LGA", data.residenceLga || data.lga || data.originLga);
+    pushIf("State", data.residenceState || data.state || data.originState);
+  }
+
+  safeDrawText(page, "VERIFIED RECORD ATTRIBUTES", {
+    x: 40,
+    y: cursorY,
+    size: 10,
+    font: fontBold,
+    color: navy,
+  });
+  cursorY -= 14;
+
+  const rowHeight = 22;
+  for (let i = 0; i < rows.length && cursorY > 75; i++) {
+    const row = rows[i];
+    if (i % 2 === 0) {
+      page.drawRectangle({
+        x: 40,
+        y: cursorY - rowHeight + 6,
+        width: PAGE.width - 80,
+        height: rowHeight,
+        color: lightBg,
+      });
+    }
+    safeDrawText(page, row.label, {
+      x: 50,
+      y: cursorY - 9,
+      size: 8.5,
+      font: fontBold,
+      color: slateMuted,
+    });
+
+    let valText = row.value;
+    let valSize = 9;
+    const maxValWidth = PAGE.width - 250;
+    const measured = safeTextWidth(fontRegular, valText, valSize);
+    if (measured > maxValWidth && measured > 0) {
+      valSize = Math.max(7, (maxValWidth / measured) * valSize);
+      if (safeTextWidth(fontRegular, valText, valSize) > maxValWidth) {
+        valText = valText.slice(0, 72) + "...";
+      }
+    }
+    safeDrawText(page, valText, {
+      x: 210,
+      y: cursorY - 9,
+      size: valSize,
+      font: fontRegular,
+      color: slateDark,
+    });
+
+    cursorY -= rowHeight;
+  }
+
+  // Disclaimer Footer
+  const disclaimer = "Generated via SmartLink NG Verification Portal. Verify authenticity using the reference & QR code above.";
+  const dw = safeTextWidth(fontRegular, disclaimer, 7.5);
+  safeDrawText(page, disclaimer, {
+    x: Math.max(20, (PAGE.width - dw) / 2),
+    y: 28,
+    size: 7.5,
+    font: fontRegular,
+    color: slateMuted,
   });
 
   return pdfDoc.save();

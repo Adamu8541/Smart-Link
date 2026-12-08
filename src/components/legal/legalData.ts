@@ -318,7 +318,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         content: [
           "SmartLink NG provides a comprehensive suite of digital facilitation, e-government support, and utility settlement services, including but not limited to:",
           "• Identity & Verification Lookups: NIN verification, vNIN validation, BVN identity lookup, CAC company/business name verification, and TIN confirmation.",
-          "• Slip Generation & Printing: Production of standard, digital green, and premium white verification slips, thermal receipts, and barcode assets.",
+          "• Slip Generation & Printing: Production of standard, digital green, and premium white verification slips, thermal receipts, and barcode assets. Note: Any generated card/slip is for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document.",
           "• Corporate Registry Assistance: Business name reservations, company registrations, and post-incorporation document retrieval assistance.",
           "• Bill & Utility Payments: Automated electricity token purchases (IKEDC, EKEDC, AEDC, IBEDC, etc.), cable TV subscriptions (DStv, GOtv, StarTimes), and mobile data top-ups.",
           "• Educational Scratch Cards: WAEC, NECO, and JAMB e-facility PIN generation and distribution.",
@@ -368,6 +368,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         content: [
           "• As-Is Basis: Services are provided on an 'AS IS' and 'AS AVAILABLE' basis without express or implied warranties of any kind.",
           "• Third-Party Dependencies: SmartLink NG relies on upstream infrastructure accessed via third-party provider APIs connected to government registries (NIMC, NIBSS, CAC, FIRS, FRSC), telecommunication networks, and utility distributors. SmartLink NG is a third-party platform not directly connected to these primary providers. We shall not be liable for system downtime, API latency, network drops, or registry outages originating beyond our control.",
+          "• Generated Slips & Cards Disclaimer: Note: Any generated card or verification slip produced on SmartLink NG is strictly for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document.",
           "• Maximum Liability: In no event shall the total aggregate liability of SmartLink NG exceed the service fee paid by you for the specific disputed transaction giving rise to the claim.",
         ],
       },
@@ -762,7 +763,12 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
           "• Document Types: SmartLink NG facilitates the generation of NIN slips, BVN Validation Records, and CAC Status Slips.",
           "• Security Watermarks: All generated slips feature digital security barcodes, QR code verification payloads, and anti-tamper timestamps to prevent document forgery.",
           "• Facilitation Status: Generated verification slips are digital representations derived from third-party API lookups. SmartLink NG is an independent third-party technology facilitator, not directly connected to primary providers, and does not issue statutory national identity cards in lieu of government authorities.",
+          "• Verification Purpose Only: Note: The generated card/slip is for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document.",
         ],
+        callout: {
+          type: "notice",
+          text: "Note: The generated card/slip is for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document. By generating or downloading any slip, you agree to use it strictly for lawful verification purposes.",
+        },
       },
       {
         id: "verification-results-failures",
@@ -929,10 +935,11 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         content: [
           "Smart Link Computer Business ('SmartLink NG', RC 9347502) is a private, independent technology enterprise registered under the Companies and Allied Matters Act by the Corporate Affairs Commission (CAC) of Nigeria.",
           "Unless explicitly stated pursuant to an official license or authorized partnership agreement, SmartLink NG is NOT an agency, ministry, parastatal, or department of the Federal Government of Nigeria or any State Government.",
+          "Note: Any generated card/slip produced through the platform is for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document.",
         ],
         callout: {
           type: "notice",
-          text: "SmartLink NG operates strictly as a digital facilitator, software interface, and authorized service channel bridging users and official service aggregators.",
+          text: "Note: The generated card/slip is for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document. SmartLink NG operates strictly as a digital facilitator, software interface, and authorized service channel bridging users and official service aggregators.",
         },
       },
       {
@@ -1076,7 +1083,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         ],
         callout: {
           type: "notice",
-          text: "SmartLink NG serves as an authorized technology facilitator and enterprise aggregator, connecting individuals, businesses, and developers directly to official regulatory rails.",
+          text: "SmartLink NG serves as an authorized technology facilitator and enterprise aggregator. Note: Any generated card/slip is for verification purposes only and is NOT a NIMC, NIBSS, official, nor Government document.",
         },
       },
       {

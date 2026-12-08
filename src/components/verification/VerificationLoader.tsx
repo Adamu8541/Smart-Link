@@ -141,7 +141,7 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
       : (localPdfBytes && isValidPdfBytes(localPdfBytes) ? localPdfBytes : null);
 
     if (activeBlob) {
-      SlipPrintEngine.triggerBlobDownload(activeBlob, activeFilename);
+      SlipPrintEngine.triggerBlobDownload(activeBlob, activeFilename, { userId });
       setDownloadedAgainToast(true);
       setTimeout(() => setDownloadedAgainToast(false), 4000);
       return;
@@ -150,7 +150,7 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
     if (activeBytes) {
       const blob = new Blob([new Uint8Array(activeBytes)], { type: "application/pdf" });
       setLocalBlob(blob);
-      SlipPrintEngine.triggerBlobDownload(blob, activeFilename);
+      SlipPrintEngine.triggerBlobDownload(blob, activeFilename, { userId });
       setDownloadedAgainToast(true);
       setTimeout(() => setDownloadedAgainToast(false), 4000);
       return;
@@ -162,7 +162,8 @@ export const VerificationLoader: React.FC<VerificationLoaderProps> = ({
       try {
         const exportResult = await SlipPrintEngine.autoExportIdentitySlip(
           result,
-          localFilename || cachedFilename || undefined
+          localFilename || cachedFilename || undefined,
+          { forceDownload: true }
         );
         if (exportResult.success && exportResult.pdfBytes && isValidPdfBytes(exportResult.pdfBytes)) {
           setLocalPdfBytes(exportResult.pdfBytes);

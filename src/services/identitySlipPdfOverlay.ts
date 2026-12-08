@@ -1,6 +1,8 @@
 export * from "../../identitySlipPdfOverlay";
 export {
   generateIdentitySlipPdf,
+  generateUniversalCertificatePdf,
+  sanitizeWinAnsiText,
   generateRegularSlipPdf,
   generatePremiumCardPdf,
   generateBvnCardPdf,

@@ -150,9 +150,11 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
       });
 
       // 2. Perform the overlay and auto-download right during the loader!
+      let autoDownloadOk = false;
       try {
         const exportResult = await SlipPrintEngine.autoExportIdentitySlip(enrichedResult);
         if (exportResult.success && exportResult.pdfBytes) {
+          autoDownloadOk = true;
           setCachedPdfBytes(exportResult.pdfBytes);
           setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));
           setCachedFilename(exportResult.filename);
@@ -164,7 +166,9 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
       // 3. Advance to 100%: Completed!
       setCurrentStep({
         id: 6,
-        label: "Verification Complete & Digital Slip Auto-Downloaded",
+        label: autoDownloadOk
+          ? "Verification Complete & Digital Slip Auto-Downloaded"
+          : "Verification Complete — Ready to Download or Email",
         progress: 100,
       });
       setResult(enrichedResult);
@@ -373,7 +377,7 @@ export const VerificationEngine: React.FC<VerificationEngineProps> = ({
                   className="mt-0.5 h-4 w-4 rounded border-[#E5E7EB] text-[#0F2D5C] focus:ring-[#0F2D5C] cursor-pointer shrink-0"
                 />
                 <label htmlFor="userConsentCheckbox" className="text-xs text-[#4B5563] dark:text-[#E5E7EB] cursor-pointer leading-tight">
-                  I confirm that I have consent from the identity owner to verify this <span className="font-bold text-[#111827] dark:text-[#E5E7EB]">{selectedService.id}</span> for legitimate KYC verification purposes in accordance with NIMC & NDPR guidelines.
+                  I confirm that I have consent from the identity owner to verify this <span className="font-bold text-[#111827] dark:text-[#E5E7EB]">{selectedService.id}</span> for legitimate KYC verification purposes in accordance with applicable regulatory &amp; NDPR guidelines, and agree that any generated card/slip is for verification purposes only and is NOT an official or government-issued document.
                 </label>
               </div>
 

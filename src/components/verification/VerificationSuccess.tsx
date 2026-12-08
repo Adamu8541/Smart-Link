@@ -161,7 +161,7 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
   // 2. Action: Download id card again
   const handleDownloadAgain = async () => {
     if (cachedBlob) {
-      SlipPrintEngine.triggerBlobDownload(cachedBlob, cachedFilename);
+      SlipPrintEngine.triggerBlobDownload(cachedBlob, cachedFilename, { userId });
       setDownloadSuccessToast(true);
       setTimeout(() => setDownloadSuccessToast(false), 4000);
       return;
@@ -170,7 +170,7 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
     if (cachedPdfBytes && isValidPdfBytes(cachedPdfBytes)) {
       const blob = new Blob([new Uint8Array(cachedPdfBytes)], { type: "application/pdf" });
       setCachedBlob(blob);
-      SlipPrintEngine.triggerBlobDownload(blob, cachedFilename);
+      SlipPrintEngine.triggerBlobDownload(blob, cachedFilename, { userId });
       setDownloadSuccessToast(true);
       setTimeout(() => setDownloadSuccessToast(false), 4000);
       return;
@@ -183,7 +183,7 @@ export const VerificationSuccess: React.FC<VerificationSuccessProps> = ({
       const exportResult = await SlipPrintEngine.autoExportIdentitySlip({
         ...result,
         slipType: effectiveType,
-      }, cachedFilename);
+      }, cachedFilename, { forceDownload: true });
       if (exportResult.success && exportResult.pdfBytes && isValidPdfBytes(exportResult.pdfBytes)) {
         setCachedPdfBytes(exportResult.pdfBytes);
         setCachedBlob(exportResult.blob || new Blob([new Uint8Array(exportResult.pdfBytes)], { type: "application/pdf" }));

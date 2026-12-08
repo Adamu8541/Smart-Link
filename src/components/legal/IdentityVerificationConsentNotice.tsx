@@ -87,7 +87,7 @@ export function IdentityVerificationConsentNotice({
             className="mt-0.5 h-3.5 w-3.5 text-[#0F2D5C] focus:ring-[#0F2D5C] rounded border-[#E5E7EB] cursor-pointer shrink-0"
           />
           <span className="text-[11px] text-[#4B5563] leading-snug">
-            I confirm that I am the data subject or hold explicit, lawful consent from the data subject to verify this record, and agree to the{" "}
+            I confirm that I am the data subject or hold explicit, lawful consent from the data subject to verify this record, agree to the{" "}
             <button
               type="button"
               onClick={(e) => {
@@ -97,9 +97,9 @@ export function IdentityVerificationConsentNotice({
               }}
               className="text-[#0F2D5C] font-semibold hover:underline"
             >
-              KYC & Verification Terms
+              KYC &amp; Verification Terms
             </button>
-            .
+            , and acknowledge that any generated card/slip is for verification purposes only and is NOT an official or government-issued document.
           </span>
         </label>
       </div>

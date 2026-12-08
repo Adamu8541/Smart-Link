@@ -35,7 +35,7 @@ import * as walletsStore from "../../src/services/walletsStore";
 import * as securityStore from "../../src/services/securityStore";
 import * as notificationsStore from "../../src/services/notificationsStore";
 import { signQRPayload } from "../services/qrSecurity";
-import { generateIdentitySlipPdf, type IdentitySlipData } from "../../identitySlipPdfOverlay";
+import { generateIdentitySlipPdf, generateUniversalCertificatePdf, type IdentitySlipData } from "../../identitySlipPdfOverlay";
 import { ServicePriceRepository, AuditLogRepository } from "../turso/repositories";
 import { escapeHtml, sanitizeHttpUrl, secureRandomId, validateExternalUrlSafe } from "../services/securityUtils";
 
@@ -2882,28 +2882,34 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
       ? "Regular slip.pdf"
       : "Premium NIN Slip.pdf";
 
-    let templatePath = path.resolve(process.cwd(), templateName);
-    if (!fs.existsSync(templatePath)) {
-      templatePath = path.resolve(process.cwd(), altTemplateName);
-    }
-    if (!fs.existsSync(templatePath)) {
-      templatePath = path.resolve(process.cwd(), "public", templateName);
-    }
-    if (!fs.existsSync(templatePath)) {
-      templatePath = path.resolve(process.cwd(), "public", "assets", templateName);
-    }
-    if (!fs.existsSync(templatePath)) {
-      templatePath = path.resolve(process.cwd(), "public", "templates", templateName);
-    }
-    if (!fs.existsSync(templatePath)) {
-      return res.status(500).json({ error: `Background template PDF (${templateName}) not found on server.` });
+    const templateCandidates = [
+      templateName,
+      altTemplateName,
+    ];
+    const searchDirs = [
+      process.cwd(),
+      path.resolve(process.cwd(), "public"),
+      path.resolve(process.cwd(), "public", "assets"),
+      path.resolve(process.cwd(), "public", "templates"),
+      path.resolve(process.cwd(), "dist"),
+      path.resolve(process.cwd(), "dist", "assets"),
+      path.resolve(process.cwd(), "dist", "templates"),
+    ];
+
+    let templatePath: string | null = null;
+    for (const dir of searchDirs) {
+      for (const name of templateCandidates) {
+        const candidate = path.resolve(dir, name);
+        if (fs.existsSync(candidate)) {
+          templatePath = candidate;
+          break;
+        }
+      }
+      if (templatePath) break;
     }
 
-    const templateBytes = fs.readFileSync(templatePath);
-    if (templateBytes.subarray(0, 16).toString("latin1").indexOf("%PDF") === -1) {
-      return res.status(500).json({ error: `Background template (${templateName}) is not a valid PDF.` });
-    }
-    const pdfBytes = await generateIdentitySlipPdf(templateBytes, {
+    let pdfBytes: Uint8Array;
+    const enrichedSlipPayload = {
       ...slipData,
       trackingId: body.trackingId || body.tracking_id || (body.rawFields as any)?.trackingId || slipData.trackingId || undefined,
       address: body.address || body.residence_address,
@@ -2912,7 +2918,29 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
       lga: body.lga || body.residence_lga,
       state: body.state || body.residence_state,
       slipType: isBvnSlip ? "BVN_SLIP" : isBvnCard ? "BVN_CARD" : isRegular ? "REGULAR" : "PREMIUM",
-    });
+    };
+
+    let overlaySucceeded = false;
+    if (templatePath) {
+      try {
+        const templateBytes = fs.readFileSync(templatePath);
+        if (templateBytes.subarray(0, 16).toString("latin1").indexOf("%PDF") !== -1) {
+          pdfBytes = await generateIdentitySlipPdf(templateBytes, enrichedSlipPayload);
+          overlaySucceeded = true;
+        }
+      } catch (overlayErr: any) {
+        console.warn("[generate-overlay-pdf] Template overlay failed, falling back to universal PDF:", overlayErr?.message);
+      }
+    }
+
+    if (!overlaySucceeded) {
+      pdfBytes = await generateUniversalCertificatePdf({
+        ...enrichedSlipPayload,
+        serviceTitle: body.serviceTitle || (isBvnSlip || isBvnCard ? "BVN Identity Verification" : "NIN Identity Verification"),
+        reference: slipData.providerReference || slipData.engineTransactionId,
+        providerName: body.providerName || "SmartLink National Identity Gateway",
+      });
+    }
 
     const rawId = (slipData.bvn || slipData.nin || slipData.idNumber || "").toString().trim();
     const safeId = rawId ? rawId.replace(/[^a-zA-Z0-9_-]/g, "") : "";
@@ -2925,11 +2953,123 @@ app.post("/api/slips/generate-overlay-pdf", async (req, res) => {
       : (safeId ? `NIN Premium card ${safeId}.pdf` : "NIN Premium card.pdf");
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename="${downloadFilename}"`);
-    return res.send(Buffer.from(pdfBytes));
+    res.setHeader("Content-Length", String(pdfBytes!.byteLength));
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(Buffer.from(pdfBytes!));
   } catch (err: any) {
     console.error("[generate-overlay-pdf] Error:", err);
     return res.status(500).json({ error: err.message || "Failed to generate overlay PDF." });
   }
+});
+
+// =========================================================================
+// STAGED DIRECT ATTACHMENT DOWNLOADS (Android WebView, iOS Safari & Strict Browsers)
+// =========================================================================
+interface StagedPdfDownload {
+  buffer: Buffer;
+  filename: string;
+  userId: string;
+  expiresAt: number;
+}
+const stagedPdfDownloads = new Map<string, StagedPdfDownload>();
+const STAGED_DOWNLOAD_TTL_MS = 3 * 60 * 1000;
+const MAX_STAGED_DOWNLOADS = 250;
+
+function pruneStagedDownloads() {
+  const now = Date.now();
+  for (const [key, item] of stagedPdfDownloads.entries()) {
+    if (item.expiresAt <= now) {
+      stagedPdfDownloads.delete(key);
+    }
+  }
+  while (stagedPdfDownloads.size >= MAX_STAGED_DOWNLOADS) {
+    const oldestKey = stagedPdfDownloads.keys().next().value;
+    if (!oldestKey) break;
+    stagedPdfDownloads.delete(oldestKey);
+  }
+}
+
+function sanitizeDownloadFilename(rawName?: unknown): string {
+  const cleaned = String(rawName || "SmartLink_Verification_Slip.pdf")
+    .replace(/["\\\r\n/:\?\*<>|]+/g, "_")
+    .trim()
+    .slice(0, 120);
+  if (!cleaned) return "SmartLink_Verification_Slip.pdf";
+  return cleaned.toLowerCase().endsWith(".pdf") ? cleaned : `${cleaned}.pdf`;
+}
+
+// POST /api/slips/stage-download (Authenticated)
+app.post("/api/slips/stage-download", async (req, res) => {
+  try {
+    const db = readDB();
+    const { pdfBase64, filename, userId } = req.body || {};
+
+    const authCheck = await verifyUserOrAdminSession(req, userId || undefined, db);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.reason?.includes("Authentication required") ? 401 : 403).json({
+        success: false,
+        error: authCheck.reason || "Authentication required to stage download.",
+      });
+    }
+
+    const rawBase64 = String(pdfBase64 || "").replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+    if (!rawBase64) {
+      return res.status(400).json({ success: false, error: "pdfBase64 payload is required." });
+    }
+
+    const buffer = Buffer.from(rawBase64, "base64");
+    if (buffer.byteLength < 8 || buffer.byteLength > 6 * 1024 * 1024) {
+      return res.status(400).json({ success: false, error: "PDF payload size is out of bounds." });
+    }
+
+    if (buffer.subarray(0, 16).toString("latin1").indexOf("%PDF") === -1) {
+      return res.status(400).json({ success: false, error: "Payload is not a valid PDF document." });
+    }
+
+    pruneStagedDownloads();
+    const token = crypto.randomBytes(32).toString("hex");
+    const safeName = sanitizeDownloadFilename(filename);
+
+    stagedPdfDownloads.set(token, {
+      buffer,
+      filename: safeName,
+      userId: authCheck.authenticatedUid || String(userId || "authenticated"),
+      expiresAt: Date.now() + STAGED_DOWNLOAD_TTL_MS,
+    });
+
+    return res.json({
+      success: true,
+      token,
+      filename: safeName,
+      downloadUrl: `/api/slips/download-staged/${token}`,
+      expiresInSeconds: Math.floor(STAGED_DOWNLOAD_TTL_MS / 1000),
+    });
+  } catch (err: any) {
+    console.error("[stage-download] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to prepare direct download." });
+  }
+});
+
+// GET /api/slips/download-staged/:token (256-bit unguessable CSPRNG short-lived download token)
+app.get("/api/slips/download-staged/:token", (req, res) => {
+  pruneStagedDownloads();
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    return res.status(400).send("Invalid download token.");
+  }
+
+  const entry = stagedPdfDownloads.get(token);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    stagedPdfDownloads.delete(token);
+    return res.status(404).send("Download link expired. Please click Download again.");
+  }
+
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="${entry.filename}"; filename*=UTF-8''${encodeURIComponent(entry.filename)}`);
+  res.setHeader("Content-Length", String(entry.buffer.byteLength));
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  return res.send(entry.buffer);
 });
 
 // Proxy endpoint for remote photos with strict DNS-resolving SSRF defense

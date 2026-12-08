@@ -6,7 +6,11 @@
  */
 
 import type { IdentitySlipData } from "./identitySlipPdfOverlay";
-import { generateIdentitySlipPdf } from "./identitySlipPdfOverlay";
+import {
+  generateIdentitySlipPdf,
+  generateUniversalCertificatePdf,
+  sanitizeWinAnsiText,
+} from "./identitySlipPdfOverlay";
 import type { StandardizedVerificationResult } from "../types/verification";
 import { getAuthHeaders } from "./providerService";
 
@@ -40,7 +44,183 @@ export function resolveStoredUserId(): string | undefined {
   return undefined;
 }
 
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+function isAndroidWebViewOrInAppBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return (
+    /;\s*wv\)/i.test(ua) ||
+    /FBAN|FBAV|Instagram|WhatsApp|Telegram|Line\/|MicroMessenger|Twitter|Snapchat/i.test(ua)
+  );
+}
+
+function sanitizeClientFilename(name: string, ext = ".pdf"): string {
+  const cleaned = String(name || "SmartLink_Document")
+    .replace(/["\\\r\n/:?*<>|]+/g, "_")
+    .trim();
+  const base = cleaned || "SmartLink_Document";
+  return base.toLowerCase().endsWith(ext.toLowerCase()) ? base : `${base}${ext}`;
+}
+
+const recentAutoDownloadedRefs = new Map<string, number>();
+
 export class SlipPrintEngine {
+  static hasRecentlyAutoDownloaded(key?: string): boolean {
+    if (!key) return false;
+    const ts = recentAutoDownloadedRefs.get(key);
+    if (!ts) return false;
+    if (Date.now() - ts > 120_000) {
+      recentAutoDownloadedRefs.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  static markAutoDownloaded(key?: string): void {
+    if (!key) return;
+    recentAutoDownloadedRefs.set(key, Date.now());
+  }
+
+  /**
+   * Builds normalized key/value certificate PDF for any verification service
+   * (Bank Account, TIN, Voter Card, Driver License, CAC, Phone) or as an unbreakable
+   * offline/fallback PDF if template fetch fails.
+   */
+  static async generateUniversalVerificationPdfBytes(
+    result: StandardizedVerificationResult,
+    slipData?: IdentitySlipData
+  ): Promise<Uint8Array> {
+    const dataObj: any = result.data || {};
+    const rawFields: any = dataObj.rawFields || {};
+    const resolvedSlip = slipData || this.buildIdentitySlipData(result);
+    const fields: Array<{ label: string; value: string }> = [];
+    const seenLabels = new Set<string>();
+
+    const addField = (label: string, val: unknown) => {
+      const cleanVal = sanitizeWinAnsiText(val);
+      const normLabel = label.toLowerCase();
+      if (!cleanVal || seenLabels.has(normLabel)) return;
+      seenLabels.add(normLabel);
+      fields.push({ label, value: cleanVal });
+    };
+
+    const svc = String(result.service || "").toUpperCase();
+    if (svc.includes("BANK")) {
+      addField("Account Name", dataObj.accountName || dataObj.fullName || dataObj.account_name || rawFields.account_name);
+      addField("Account Number", dataObj.accountNumber || dataObj.account_number || rawFields.account_number || result.verifiedId);
+      addField("Bank Name", dataObj.bankName || dataObj.bank_name || rawFields.bank_name);
+      addField("Bank Code", dataObj.bankCode || dataObj.bank_code || rawFields.bank_code);
+      addField("BVN", dataObj.bvn || rawFields.bvn);
+      addField("Status", dataObj.status || result.status || "VERIFIED");
+    } else if (svc.includes("TIN")) {
+      addField("Taxpayer / Entity Name", dataObj.taxpayerName || dataObj.companyName || dataObj.fullName || dataObj.name);
+      addField("TIN Number", dataObj.tin || dataObj.tinNumber || dataObj.taxIdentificationNumber || result.verifiedId);
+      addField("RC / BN Number", dataObj.rcNumber || dataObj.registrationNumber);
+      addField("Tax Office", dataObj.taxOffice || dataObj.jtbOffice || dataObj.tax_office);
+      addField("Tax Authority", dataObj.taxAuthority || "Joint Tax Board (JTB) / FIRS");
+      addField("Phone Number", dataObj.phoneNumber || dataObj.phone);
+      addField("Email", dataObj.email);
+      addField("Tax Status", dataObj.taxStatus || dataObj.status || "ACTIVE");
+    } else {
+      addField("Full / Entity Name", resolvedSlip.fullName || dataObj.companyName || dataObj.taxpayerName || dataObj.accountName);
+      addField("First Name", resolvedSlip.firstName);
+      addField("Middle Name", resolvedSlip.middleName);
+      addField("Surname / Last Name", resolvedSlip.lastName || resolvedSlip.surname);
+      addField("National ID (NIN)", resolvedSlip.nin);
+      addField("BVN", resolvedSlip.bvn);
+      addField("Verified ID", result.verifiedId || resolvedSlip.idNumber);
+      addField("Date of Birth", resolvedSlip.dateOfBirth);
+      addField("Gender", resolvedSlip.gender);
+      addField("Phone Number", resolvedSlip.phoneNumber || resolvedSlip.phone);
+      addField("Tracking ID", resolvedSlip.trackingId);
+      addField("Address", resolvedSlip.address || resolvedSlip.addressLine1);
+      addField("LGA", resolvedSlip.residenceLga || resolvedSlip.lga || resolvedSlip.originLga);
+      addField("State", resolvedSlip.residenceState || resolvedSlip.state || resolvedSlip.originState);
+    }
+
+    // Append up to 16 total scalar fields from dataObj for completeness
+    const skipKeys = new Set([
+      "photo", "photourl", "photo_url", "image", "imageurl", "rawphoto", "base64image",
+      "applicant_photo", "picture", "avatar", "rawfields", "rawproviderdata", "raw",
+      "slipid", "qrverificationurl", "verificationurl", "password", "pin"
+    ]);
+    for (const [k, v] of Object.entries(dataObj)) {
+      if (fields.length >= 16) break;
+      if (skipKeys.has(k.toLowerCase())) continue;
+      if (v === null || v === undefined || typeof v === "object") continue;
+      const prettyLabel = k
+        .replace(/([A-Z])/g, " $1")
+        .replace(/[_-]+/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+        .trim();
+      addField(prettyLabel, v);
+    }
+
+    return generateUniversalCertificatePdf({
+      ...resolvedSlip,
+      serviceTitle: result.serviceTitle || `${result.service || "Identity"} Verification`,
+      service: result.service,
+      reference: result.reference,
+      receiptNumber: result.receiptNumber,
+      providerName: result.providerName,
+      verifiedId: result.verifiedId,
+      maskedId: result.maskedId,
+      verificationDate: result.timestamp ? new Date(result.timestamp) : new Date(),
+      fields,
+    });
+  }
+
+  /**
+   * Stages PDF bytes on the server so WebViews, iOS Safari, and DownloadManager
+   * can save via a real HTTPS Content-Disposition: attachment endpoint.
+   */
+  static async stageServerDownloadUrl(
+    pdfBytesOrBlob: Uint8Array | Blob,
+    filename: string,
+    userId?: string
+  ): Promise<string | null> {
+    try {
+      const effectiveUserId = userId || resolveStoredUserId();
+      const bytes =
+        pdfBytesOrBlob instanceof Blob
+          ? new Uint8Array(await pdfBytesOrBlob.arrayBuffer())
+          : new Uint8Array(pdfBytesOrBlob);
+      if (!isValidPdfBytes(bytes) || bytes.byteLength > 5.5 * 1024 * 1024) {
+        return null;
+      }
+      const headers = await getAuthHeaders(effectiveUserId);
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      try {
+        const res = await fetch("/api/slips/stage-download", {
+          method: "POST",
+          headers,
+          signal: controller ? controller.signal : undefined,
+          body: JSON.stringify({
+            userId: effectiveUserId,
+            filename: sanitizeClientFilename(filename),
+            pdfBase64: uint8ArrayToBase64(bytes),
+          }),
+        });
+        if (!res.ok) return null;
+        const json = await res.json().catch(() => null);
+        return json?.success && json?.downloadUrl ? String(json.downloadUrl) : null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      return null;
+    }
+  }
   /**
    * Helper to extract and normalize provider data into IdentitySlipData,
    * disambiguating first name and surname from fullName, and sniffing all photo fields.
@@ -558,14 +738,44 @@ export class SlipPrintEngine {
   }
 
   /**
-   * Triggers an immediate browser / mobile download
+   * Triggers a download via a real HTTPS Content-Disposition: attachment URL in a hidden iframe
+   * (works cleanly in Android WebView DownloadManager & strict in-app browsers without opening popups).
    */
-  static triggerBlobDownload(pdfBytesOrBlob: Uint8Array | Blob, filename: string): void {
+  static triggerIframeUrlDownload(downloadUrl: string): void {
+    if (typeof document === "undefined" || !downloadUrl) return;
+    const iframe = document.createElement("iframe");
+    iframe.style.position = "fixed";
+    iframe.style.left = "-9999px";
+    iframe.style.top = "-9999px";
+    iframe.style.width = "1px";
+    iframe.style.height = "1px";
+    iframe.style.border = "0";
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.src = downloadUrl;
+    document.body.appendChild(iframe);
+    setTimeout(() => {
+      if (document.body.contains(iframe)) {
+        document.body.removeChild(iframe);
+      }
+    }, 60_000);
+  }
+
+  /**
+   * Triggers an immediate browser / mobile / WebView download with multi-tier delivery
+   */
+  static triggerBlobDownload(
+    pdfBytesOrBlob: Uint8Array | Blob,
+    filename: string,
+    options?: { userId?: string; stagedUrl?: string; mimeType?: string }
+  ): void {
+    const mimeType = options?.mimeType || "application/pdf";
+    const ext = mimeType === "image/png" ? ".png" : ".pdf";
+    const cleanFilename = sanitizeClientFilename(filename, ext);
+
     const blob =
       pdfBytesOrBlob instanceof Blob
-        ? (pdfBytesOrBlob.type === "application/pdf" ? pdfBytesOrBlob : new Blob([pdfBytesOrBlob], { type: "application/pdf" }))
-        : new Blob([new Uint8Array(pdfBytesOrBlob)], { type: "application/pdf" });
-    const cleanFilename = filename.endsWith(".pdf") ? filename : `${filename}.pdf`;
+        ? (pdfBytesOrBlob.type === mimeType ? pdfBytesOrBlob : new Blob([pdfBytesOrBlob], { type: mimeType }))
+        : new Blob([new Uint8Array(pdfBytesOrBlob)], { type: mimeType });
 
     const nav = navigator as any;
     if (typeof nav?.msSaveOrOpenBlob === "function") {
@@ -578,62 +788,98 @@ export class SlipPrintEngine {
       link.href = href;
       link.download = cleanFilename;
       link.setAttribute("download", cleanFilename);
-      link.rel = "noopener";
+      link.rel = "noopener noreferrer";
       link.style.position = "fixed";
       link.style.left = "-9999px";
       link.style.top = "0";
-      link.style.opacity = "0";
-      link.style.pointerEvents = "none";
+      link.style.width = "1px";
+      link.style.height = "1px";
       document.body.appendChild(link);
-      link.click();
+      try {
+        link.click();
+      } catch {
+        try {
+          link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+        } catch {}
+      }
       setTimeout(() => {
         if (document.body.contains(link)) {
           document.body.removeChild(link);
         }
-        if (revokeAfterMs) {
-          URL.revokeObjectURL(href);
-        }
-      }, revokeAfterMs || 60000);
+      }, 15_000);
+      if (revokeAfterMs) {
+        setTimeout(() => {
+          try {
+            URL.revokeObjectURL(href);
+          } catch {}
+        }, revokeAfterMs);
+      }
     };
 
-    // Android WebView's DownloadManager cannot fetch blob: URLs; use data: URL fallback there
-    const isAndroidWebView = typeof navigator !== "undefined" && /;\s*wv\)/i.test(navigator.userAgent || "");
-    if (isAndroidWebView && typeof FileReader !== "undefined") {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        if (typeof reader.result === "string" && reader.result.startsWith("data:")) {
-          triggerAnchor(reader.result);
-        } else {
-          triggerAnchor(URL.createObjectURL(blob), 60000);
+    // Android WebView / in-app browser DownloadManager cannot fetch blob: URLs reliably;
+    // prefer real HTTPS Content-Disposition attachment URL via hidden iframe, falling back to data: URL.
+    if (isAndroidWebViewOrInAppBrowser() && mimeType === "application/pdf") {
+      if (options?.stagedUrl) {
+        this.triggerIframeUrlDownload(options.stagedUrl);
+        return;
+      }
+
+      this.stageServerDownloadUrl(blob, cleanFilename, options?.userId).then((stagedUrl) => {
+        if (stagedUrl) {
+          this.triggerIframeUrlDownload(stagedUrl);
+          return;
         }
-      };
-      reader.readAsDataURL(blob);
+        if (typeof FileReader !== "undefined") {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            if (typeof reader.result === "string" && reader.result.startsWith("data:")) {
+              triggerAnchor(reader.result);
+            } else {
+              triggerAnchor(URL.createObjectURL(blob), 180_000);
+            }
+          };
+          reader.readAsDataURL(blob);
+        } else {
+          triggerAnchor(URL.createObjectURL(blob), 180_000);
+        }
+      });
       return;
     }
 
     const downloadUrl = URL.createObjectURL(blob);
-    triggerAnchor(downloadUrl, 60000);
+    triggerAnchor(downloadUrl, 180_000);
   }
 
   /**
-   * Automatically extracts provider return data, overlays on the PDF,
-   * and immediately triggers automatic download onto user phone/device.
+   * Automatically extracts provider return data, builds the official PDF (with overlay or vector certificate),
+   * stages a mobile/WebView direct download URL in the background, and triggers automatic download.
    */
   static async autoExportIdentitySlip(
     result: StandardizedVerificationResult,
-    customFilename?: string
+    customFilename?: string,
+    options?: { forceDownload?: boolean }
   ): Promise<{
     success: boolean;
     pdfBytes?: Uint8Array;
     blob?: Blob;
+    serverDownloadUrl?: string | null;
     filename: string;
     slipData: IdentitySlipData;
     error?: string;
   }> {
     const slipData = this.buildIdentitySlipData(result);
-    const rawId = (slipData.nin || slipData.bvn || slipData.idNumber || result.verifiedId || (result.data as any)?.nin || (result.data as any)?.bvn || "").toString().trim();
+    const rawId = (
+      slipData.nin ||
+      slipData.bvn ||
+      slipData.idNumber ||
+      result.verifiedId ||
+      (result.data as any)?.nin ||
+      (result.data as any)?.bvn ||
+      ""
+    ).toString().trim();
     const safeId = rawId ? rawId.replace(/[^a-zA-Z0-9_-]/g, "") : "";
-    const isBvnService = (result.service || "").toUpperCase().includes("BVN") || Boolean(slipData.bvn);
+    const svcUpper = String(result.service || "").toUpperCase();
+    const isBvnService = svcUpper.includes("BVN") || Boolean(slipData.bvn);
 
     const isBvnSlip =
       (result as any).formatId === "BVN_SLIP_1" ||
@@ -654,7 +900,7 @@ export class SlipPrintEngine {
         (result as any).selectedSlip?.formatId === "BVN_CARD"
       );
 
-    const isNinService = (result.service || "").toUpperCase().includes("NIN") || Boolean(slipData.nin);
+    const isNinService = svcUpper.includes("NIN") || Boolean(slipData.nin);
     const isRegular =
       !isBvnSlip && !isBvnCard && (
         slipData.slipType === "REGULAR" ||
@@ -667,6 +913,13 @@ export class SlipPrintEngine {
         (result as any).selectedSlip?.formatId === "NIN_REGULAR"
       );
 
+    const isTemplateIdentitySlip =
+      isBvnSlip ||
+      isBvnCard ||
+      isRegular ||
+      isNinService ||
+      svcUpper === "VNIN";
+
     let defaultFilename: string;
     if (isBvnSlip) {
       defaultFilename = safeId ? `BVN Slip ${safeId}.pdf` : `BVN Slip.pdf`;
@@ -677,72 +930,121 @@ export class SlipPrintEngine {
     } else if (isNinService) {
       defaultFilename = safeId ? `NIN Premium card ${safeId}.pdf` : `NIN Premium card.pdf`;
     } else {
-      defaultFilename = `SmartLink_Official_${result.service || "ID"}_Slip_${safeId || "Verified"}.pdf`;
+      const cleanSvc = (result.service || "Verification").replace(/[^a-zA-Z0-9_-]/g, "_");
+      defaultFilename = `SmartLink_${cleanSvc}_${safeId || "Verified"}.pdf`;
     }
 
-    const filename = customFilename || defaultFilename;
+    const filename = sanitizeClientFilename(customFilename || defaultFilename);
     const effectiveType = isBvnSlip ? "BVN_SLIP" : isBvnCard ? "BVN_CARD" : isRegular ? "REGULAR" : (slipData.slipType || "PREMIUM");
     const effectiveUserId = (result as any).userId || resolveStoredUserId();
 
-    try {
-      const pdfBytes = await this.generateOverlayPdfBytes(
-        { ...slipData, slipType: effectiveType },
-        effectiveType,
-        effectiveUserId
-      );
-      if (!isValidPdfBytes(pdfBytes)) {
-        throw new Error("Generated PDF bytes are missing a valid PDF header.");
-      }
-      const cleanBytes = new Uint8Array(pdfBytes);
-      const blob = new Blob([cleanBytes], { type: "application/pdf" });
-      this.triggerBlobDownload(blob, filename);
+    const dedupKey = result.reference || result.transactionId || "";
+    const skipTrigger = Boolean(!options?.forceDownload && dedupKey && this.hasRecentlyAutoDownloaded(dedupKey));
 
-      return {
-        success: true,
-        pdfBytes: cleanBytes,
-        blob,
-        filename,
-        slipData: { ...slipData, slipType: effectiveType },
-      };
-    } catch (err: any) {
-      console.error("[SlipPrintEngine] autoExportIdentitySlip error:", err);
-      // Fallback try server POST
+    let finalPdfBytes: Uint8Array | null = null;
+
+    if (isTemplateIdentitySlip) {
       try {
-        const headers = await getAuthHeaders(effectiveUserId);
-        const res = await fetch("/api/slips/generate-overlay-pdf", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ ...slipData, userId: effectiveUserId, slipType: effectiveType }),
-        });
-        if (res.ok) {
-          const contentType = (res.headers.get("content-type") || "").toLowerCase();
-          if (!contentType.includes("text/html") && !contentType.includes("application/json")) {
-            const ab = await res.arrayBuffer();
-            if (isValidPdfBytes(ab)) {
-              const pdfBytes = new Uint8Array(ab);
-              const blob = new Blob([pdfBytes], { type: "application/pdf" });
-              this.triggerBlobDownload(blob, filename);
-              return {
-                success: true,
-                pdfBytes,
-                blob,
-                filename,
-                slipData: { ...slipData, slipType: effectiveType },
-              };
+        const pdfBytes = await this.generateOverlayPdfBytes(
+          { ...slipData, slipType: effectiveType },
+          effectiveType,
+          effectiveUserId
+        );
+        if (isValidPdfBytes(pdfBytes)) {
+          finalPdfBytes = new Uint8Array(pdfBytes);
+        }
+      } catch (overlayErr) {
+        console.warn("[SlipPrintEngine] Client overlay failed, trying server overlay:", overlayErr);
+      }
+
+      if (!finalPdfBytes) {
+        try {
+          const headers = await getAuthHeaders(effectiveUserId);
+          const res = await fetch("/api/slips/generate-overlay-pdf", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              ...slipData,
+              userId: effectiveUserId,
+              slipType: effectiveType,
+              serviceTitle: result.serviceTitle,
+              providerName: result.providerName,
+            }),
+          });
+          if (res.ok) {
+            const contentType = (res.headers.get("content-type") || "").toLowerCase();
+            if (!contentType.includes("text/html") && !contentType.includes("application/json")) {
+              const ab = await res.arrayBuffer();
+              if (isValidPdfBytes(ab)) {
+                finalPdfBytes = new Uint8Array(ab);
+              }
             }
           }
+        } catch (srvErr) {
+          console.warn("[SlipPrintEngine] Server overlay fallback failed, using vector certificate fallback:", srvErr);
         }
-      } catch (fallbackErr) {
-        console.error("[SlipPrintEngine] autoExportIdentitySlip server fallback error:", fallbackErr);
       }
+    }
 
+    // Unbreakable fallback: either non-template service (Bank Account, TIN, etc.) or both template paths failed
+    if (!finalPdfBytes) {
+      try {
+        const certBytes = await this.generateUniversalVerificationPdfBytes(result, {
+          ...slipData,
+          slipType: effectiveType,
+        });
+        if (isValidPdfBytes(certBytes)) {
+          finalPdfBytes = new Uint8Array(certBytes);
+        }
+      } catch (certErr: any) {
+        console.error("[SlipPrintEngine] Universal certificate fallback error:", certErr);
+        return {
+          success: false,
+          filename,
+          slipData: { ...slipData, slipType: effectiveType },
+          error: certErr?.message || "Failed to generate verification PDF.",
+        };
+      }
+    }
+
+    if (!finalPdfBytes) {
       return {
         success: false,
         filename,
         slipData: { ...slipData, slipType: effectiveType },
-        error: err.message || "Failed to generate identity slip PDF.",
+        error: "Unable to generate PDF document.",
       };
     }
+
+    const blob = new Blob([finalPdfBytes], { type: "application/pdf" });
+
+    // Pre-stage on server for mobile WebViews or if user clicks download fallback on iOS/strict browsers
+    let serverDownloadUrl: string | null = null;
+    if (isAndroidWebViewOrInAppBrowser()) {
+      serverDownloadUrl = await this.stageServerDownloadUrl(finalPdfBytes, filename, effectiveUserId);
+    } else {
+      // Stage quietly in background so "Download again" / direct anchor has a real HTTPS attachment link ready too
+      this.stageServerDownloadUrl(finalPdfBytes, filename, effectiveUserId).catch(() => null);
+    }
+
+    if (!skipTrigger) {
+      if (dedupKey) {
+        this.markAutoDownloaded(dedupKey);
+      }
+      this.triggerBlobDownload(blob, filename, {
+        userId: effectiveUserId,
+        stagedUrl: serverDownloadUrl || undefined,
+      });
+    }
+
+    return {
+      success: true,
+      pdfBytes: finalPdfBytes,
+      blob,
+      serverDownloadUrl,
+      filename,
+      slipData: { ...slipData, slipType: effectiveType },
+    };
   }
 
   /**
@@ -860,7 +1162,8 @@ export class SlipPrintEngine {
         });
 
         pdf.addImage(imgData, "PNG", 0, 0, 85.6, 110);
-        pdf.save(`${filename}.pdf`);
+        const ab = pdf.output("arraybuffer");
+        this.triggerBlobDownload(new Uint8Array(ab), `${filename}.pdf`);
       } else {
         // Standard A4 sheet: 210mm x 297mm
         const pdf = new jsPDF({
@@ -885,7 +1188,8 @@ export class SlipPrintEngine {
           heightLeft -= pageHeight;
         }
 
-        pdf.save(`${filename}.pdf`);
+        const ab = pdf.output("arraybuffer");
+        this.triggerBlobDownload(new Uint8Array(ab), `${filename}.pdf`);
       }
 
       return true;
@@ -913,13 +1217,20 @@ export class SlipPrintEngine {
         backgroundColor: "#FFFFFF",
       });
 
-      const imgData = canvas.toDataURL("image/png", 1.0);
-      const link = document.createElement("a");
-      link.href = imgData;
-      link.download = `${filename}.png`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), "image/png", 1.0)
+      );
+      if (blob) {
+        this.triggerBlobDownload(blob, `${filename}.png`, { mimeType: "image/png" });
+      } else {
+        const imgData = canvas.toDataURL("image/png", 1.0);
+        const link = document.createElement("a");
+        link.href = imgData;
+        link.download = `${filename}.png`;
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => document.body.contains(link) && document.body.removeChild(link), 10000);
+      }
       return true;
     } catch (err) {
       console.error("PNG Export Error:", err);

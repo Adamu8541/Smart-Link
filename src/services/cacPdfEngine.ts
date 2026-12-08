@@ -4,6 +4,7 @@
  */
 
 import { formatSafeDateTime } from "../utils/formatUtils";
+import { SlipPrintEngine } from "./slipPrintEngine";
 
 export interface CacReportData {
   companyName: string;
@@ -337,5 +338,6 @@ export async function generateCacVerificationPdf(data: CacReportData): Promise<v
   // Auto-download filename
   const cleanNum = (data.rcNumber || "SEARCH").replace(/[^a-zA-Z0-9_-]/g, "");
   const fileName = `CAC_Verification_Report_${cleanNum}_${Date.now()}.pdf`;
-  doc.save(fileName);
+  const pdfBytes = new Uint8Array(doc.output("arraybuffer"));
+  SlipPrintEngine.triggerBlobDownload(pdfBytes, fileName);
 }

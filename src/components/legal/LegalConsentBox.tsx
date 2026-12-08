@@ -98,7 +98,7 @@ export function LegalConsentBox({
               Privacy Policy
               <ExternalLink className="h-2 w-2 inline" />
             </button>
-            <span className="text-slate-600">, and </span>
+            <span className="text-slate-600">, </span>
             <button
               type="button"
               onClick={(e) => {
@@ -111,14 +111,27 @@ export function LegalConsentBox({
               KYC Notice
               <ExternalLink className="h-2 w-2 inline" />
             </button>
-            <span className="text-slate-600">.</span>
+            <span className="text-slate-600">, and </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenDocument("disclaimer");
+              }}
+              className="font-semibold text-[#0F2D5C] hover:text-[#17407E] underline underline-offset-2 inline-flex items-center gap-0.5 cursor-pointer focus:outline-none"
+            >
+              Compliance &amp; Disclaimer
+              <ExternalLink className="h-2 w-2 inline" />
+            </button>
+            <span className="text-slate-600">, and acknowledge that any generated card/slip is for verification purposes only and is NOT an official or government-issued document.</span>
           </div>
         </div>
 
         {showError && !isUnifiedChecked && (
           <div className="mt-1.5 pt-1.5 border-t border-red-200 text-red-700 text-[10px] font-medium flex items-center gap-1 animate-fadeIn">
             <AlertCircle className="h-3 w-3 shrink-0 text-red-600" />
-            <span>Please accept terms, privacy policy, and KYC notice.</span>
+            <span>Please accept terms, privacy policy, KYC notice, and compliance disclaimer.</span>
           </div>
         )}
       </div>

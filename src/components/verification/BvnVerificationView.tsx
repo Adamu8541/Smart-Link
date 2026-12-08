@@ -566,8 +566,8 @@ export const BvnVerificationView: React.FC<BvnVerificationViewProps> = ({
                   className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0F2D5C] focus:ring-[#0F2D5C] cursor-pointer"
                 />
                 <label htmlFor="bvnUserConsent" className="text-xs text-slate-600 cursor-pointer leading-relaxed">
-                  <strong className="text-slate-800 font-bold block mb-0.5">Mandatory NDPR &amp; NIBSS Consent Declaration</strong>
-                  I confirm that I have explicit consent from the BVN holder to perform this identity verification and print the requested slip format.
+                  <strong className="text-slate-800 font-bold block mb-0.5">Mandatory NDPR, NIBSS &amp; Compliance Declaration</strong>
+                  I confirm that I have explicit consent from the BVN holder to perform this identity verification and print the requested slip format, and agree that any generated card/slip is for verification purposes only and is NOT an official or government-issued document.
                 </label>
               </div>
             </div>
