@@ -109,7 +109,7 @@ export const CONFIG = {
   },
   lastName: {
     x: 268.0,
-    y: 640.9,   // upper baseline (surname)
+    y: 641.0,   // upper baseline (surname)
     size: 6.5,
     color: rgb(0.05, 0.05, 0.1),
     bold: false,

@@ -7,7 +7,7 @@ import path from "path";
 import fs from "fs";
 import helmet from "helmet";
 import compression from "compression";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 
@@ -236,7 +236,7 @@ const developerApiLimiter = rateLimit({
     if (auth.toLowerCase().startsWith("bearer ") && auth.length > 16) {
       return `key:${auth.slice(7, 24)}`;
     }
-    return req.ip || "unknown";
+    return req.ip ? ipKeyGenerator(req.ip) : "unknown";
   },
   message: {
     status: "error",
