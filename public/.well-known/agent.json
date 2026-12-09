@@ -11,13 +11,6 @@
   "description": "Public AI agent specification for SmartLink NG (https://smartlinkng.com.ng) covering Nigerian identity verification (NIN & BVN slips, plastic cards, phone & demographic lookups, retrieval), CAC & SCUML corporate services, High Court affidavits, VTU airtime & data, electricity & utility bills, exam PINs, custom website creation, and developer REST APIs.",
   "version": "2.0.0",
   "website": "https://smartlinkng.com.ng",
-  "mobileApps": {
-    "android": {
-      "store": "Google Play",
-      "packageName": "ng.com.smartlinkng",
-      "downloadUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng"
-    }
-  },
   "documentation": "https://smartlinkng.com.ng/llms.txt",
   "fullKnowledgeBase": "https://smartlinkng.com.ng/llms-full.txt",
   "openapiSpec": "https://smartlinkng.com.ng/openapi.json",

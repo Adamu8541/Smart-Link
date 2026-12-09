@@ -112,27 +112,6 @@ export const LandingHero: React.FC<LandingHeroProps> = ({
                 <span>Create Free Account</span>
               </button>
             </div>
-            <div className="pt-1 flex justify-center">
-              <a
-                id="hero-google-play-link"
-                href="https://play.google.com/store/apps/details?id=ng.com.smartlinkng"
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Get SmartLink NG on Google Play"
-                className="inline-flex items-center gap-2.5 px-4 py-2 min-h-[44px] rounded-xl bg-[#111827] hover:bg-[#0F2D5C] text-white border border-[#1F2937] shadow-xs transition-colors whitespace-nowrap shrink-0 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[#0F2D5C]"
-              >
-                <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill="#4285F4" d="M3.61 1.814L13.793 12 3.61 22.186a1.75 1.75 0 0 1-.485-1.22V3.034c0-.463.175-.893.485-1.22z" />
-                  <path fill="#34A853" d="M17.245 8.548L13.793 12l3.452 3.452 3.896-2.222a1.4 1.4 0 0 0 0-2.46l-3.896-2.222z" />
-                  <path fill="#FBBC05" d="M13.793 12L3.61 22.186c.353.37.878.525 1.448.2l12.187-6.934L13.793 12z" />
-                  <path fill="#EA4335" d="M17.245 8.548L5.058 1.614c-.57-.325-1.095-.17-1.448.2L13.793 12l3.452-3.452z" />
-                </svg>
-                <span className="text-left leading-tight">
-                  <span className="block text-[9px] font-medium text-slate-300 tracking-wide">Get it on</span>
-                  <span className="block text-xs font-bold text-white">Google Play</span>
-                </span>
-              </a>
-            </div>
             <p className="text-[11px] sm:text-xs text-[#374151] pt-1 flex items-center justify-center gap-1.5 flex-wrap">
               <span>Instant Automated Processing</span>
               <span aria-hidden="true">•</span>

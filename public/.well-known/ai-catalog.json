@@ -21,9 +21,7 @@
     "logoUrl": "https://smartlinkng.com.ng/logo.png",
     "contactEmail": "support@smartlinkng.com.ng",
     "complianceEmail": "Smartlinkcomputerbusiness@gmail.com",
-    "website": "https://smartlinkng.com.ng",
-    "androidAppUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
-    "androidPackageId": "ng.com.smartlinkng"
+    "website": "https://smartlinkng.com.ng"
   },
   "entries": [
     {
@@ -165,19 +163,6 @@
         "SmartLink NG API documentation and OpenAPI specification",
         "Integrate Nigerian NIN, BVN, CAC, VTU, and Electricity REST API",
         "Public fintech and verification API endpoints Nigeria"
-      ]
-    },
-    {
-      "identifier": "smartlink-android-google-play-app",
-      "displayName": "SmartLink NG Official Android App (Google Play Store)",
-      "type": "mobile-app",
-      "description": "Official Android mobile application for SmartLink NG (package ID: ng.com.smartlinkng) published on Google Play by Smart Link Computer Business (CAC RC 9347502). Access instant NIN & BVN verification, downloadable PDF slips & CR80 ID cards, CAC & SCUML filings, Federal High Court affidavits, electricity Disco meter tokens, cheap SME data bundles, Cable TV renewals, and exam PINs on Android smartphones.",
-      "url": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
-      "tags": ["android", "google-play", "mobile-app", "smartlink-ng", "nin-app", "bvn-app", "vtu-app", "cac-app", "nigeria"],
-      "representativeQueries": [
-        "Download SmartLink NG Android app on Google Play",
-        "SmartLink NG mobile app download link",
-        "Android app for NIN slip printing, BVN verification, CAC and bill payment in Nigeria"
       ]
     }
   ]

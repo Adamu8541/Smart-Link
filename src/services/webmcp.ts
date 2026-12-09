@@ -192,7 +192,6 @@ export class WebMCPService {
           supportEmail: "Smartlinkcomputerbusiness@gmail.com",
           supportPhone: "+234 808 549 0982",
           whatsapp: "+234 904 773 8212",
-          androidApp: "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
           apiDocumentation: "https://smartlinkng.com.ng/api-docs",
           llmKnowledgeBase: "https://smartlinkng.com.ng/llms.txt"
         };

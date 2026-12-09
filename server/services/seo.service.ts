@@ -343,7 +343,6 @@ export function resolveSEOMetadata(req: Request): SEOMetadata {
         }
       ],
       "sameAs": [
-        "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
         "https://facebook.com/smartlinkng",
         "https://twitter.com/smartlinkng",
         "https://instagram.com/smartlinkng",
@@ -392,25 +391,6 @@ export function resolveSEOMetadata(req: Request): SEOMetadata {
       ]
     },
     {
-      "@type": "MobileApplication",
-      "@id": `${origin}/#android-app`,
-      "name": "SmartLink NG Android App",
-      "alternateName": ["Smart Link NG", "SmartLink Nigeria"],
-      "operatingSystem": "Android",
-      "applicationCategory": "BusinessApplication, FinanceApplication",
-      "downloadUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
-      "installUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
-      "offers": {
-        "@type": "Offer",
-        "price": "0",
-        "priceCurrency": "NGN"
-      },
-      "publisher": {
-        "@id": `${origin}/#organization`
-      },
-      "description": "Official SmartLink NG Android mobile app on Google Play by Smart Link Computer Business (CAC RC 9347502) for NIN & BVN verification, printable slips & CR80 ID cards, CAC & SCUML registration, electricity tokens, SME data bundles, Cable TV, and exam PINs."
-    },
-    {
       "@type": "FAQPage",
       "@id": `${origin}/#faq`,
       "mainEntity": [
@@ -452,14 +432,6 @@ export function resolveSEOMetadata(req: Request): SEOMetadata {
           "acceptedAnswer": {
             "@type": "Answer",
             "text": "Public, read-only documentation and machine-readable specifications are openly accessible at /api-docs, /openapi.json, /api/v1/services, /api/v1/postman.json, /llms.txt, /llms-full.txt, /.well-known/ai-catalog.json, /.well-known/mcp.json, and /.well-known/security.txt without exposing secrets or administrative routes."
-          }
-        },
-        {
-          "@type": "Question",
-          "name": "Does SmartLink NG have an official Android app on Google Play?",
-          "acceptedAnswer": {
-            "@type": "Answer",
-            "text": "Yes. You can download the official SmartLink NG Android app (package ID: ng.com.smartlinkng) from Google Play at https://play.google.com/store/apps/details?id=ng.com.smartlinkng."
           }
         }
       ]
@@ -562,7 +534,6 @@ function wrapCrawlablePage(content: string, origin: string = DEFAULT_DOMAIN, sit
             <a href="/openapi.json" class="hover:underline">OpenAPI 3.0</a>
             <a href="/llms.txt" class="hover:underline">llms.txt</a>
             <a href="/sitemap.xml" class="hover:underline">XML Sitemap</a>
-            <a href="https://play.google.com/store/apps/details?id=ng.com.smartlinkng" target="_blank" rel="noopener noreferrer" class="font-semibold text-[#0F2D5C] hover:underline">Google Play App</a>
           </div>
         </div>
       </footer>
@@ -606,8 +577,6 @@ export function injectSEOTags(html: string, metadata: SEOMetadata): string {
     <link rel="alternate" type="application/json" href="${origin}/mcp.json" title="WebMCP Tools Specification" />
     <link rel="alternate" type="application/json" href="${origin}/.well-known/ai-catalog.json" title="Agentic Resource Discovery (ARD) Catalog" />
     <link rel="alternate" type="text/plain" href="${origin}/.well-known/security.txt" title="Security Disclosure Policy (RFC 9116)" />
-    <meta name="google-play-app" content="app-id=ng.com.smartlinkng" />
-    <link rel="alternate" href="android-app://ng.com.smartlinkng/https/smartlinkng.com.ng/" />
 
     <!-- Canonical & Alternate Localization (hreflang) Tags -->
     <link rel="canonical" href="${metadata.canonicalUrl}" />

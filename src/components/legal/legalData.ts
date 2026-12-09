@@ -221,9 +221,9 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
       },
       {
         id: "account-deletion",
-        title: "9. Account Deletion & Data Erasure (Google Play & NDPA Compliance)",
+        title: "9. Account Deletion & Data Erasure (NDPA Compliance)",
         content: [
-          "In full compliance with Google Play Developer Policy and the Nigeria Data Protection Act 2023 (NDPA), SmartLink NG provides all registered users with an accessible, transparent, and irrevocable process to request the deletion of their user account and associated personal data:",
+          "In full compliance with the Nigeria Data Protection Act 2023 (NDPA), SmartLink NG provides all registered users with an accessible, transparent, and irrevocable process to request the deletion of their user account and associated personal data:",
           "A. How to Request Account Deletion:",
           "• In-App Self-Service: Navigate to Account Settings > Security > 'Delete Account & Erase Personal Data' to initiate automated account termination.",
           "• Direct Web / Email Request: You may submit an account deletion request at any time without installing or opening the app by emailing our Data Protection Desk at Smartlinkcomputerbusiness@gmail.com from your registered email address with the subject line 'Request Account Deletion'.",
@@ -400,7 +400,7 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         id: "mobile-app-terms",
         title: "11. Mobile Application (Android APK & PWA) Distribution & Security",
         content: [
-          "• Official Distribution: You should only download and install the SmartLink NG Android application directly from our verified domain (smartlinkng.com.ng) or our official Google Play Store listing.",
+          "• Official Distribution: You should only access and use the SmartLink NG web application directly from our verified domain (smartlinkng.com.ng).",
           "• Security & Device Integrity: You are solely responsible for ensuring your mobile device is free of malware, unauthorized root modifications, or keylogger applications that could compromise your transaction PIN or wallet credentials.",
           "• App Updates & TWA Packaging: Our Android application utilizes Trusted Web Activity (TWA) architecture. Core service updates, API improvements, and security patches apply automatically in real-time, ensuring you always experience the latest compliant platform features.",
         ],

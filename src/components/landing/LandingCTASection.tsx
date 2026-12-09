@@ -16,8 +16,7 @@ import {
   FileText, 
   CreditCard,
   Headphones,
-  CheckCircle2,
-  Smartphone
+  CheckCircle2
 } from "lucide-react";
 
 interface LandingCTASectionProps {
@@ -237,38 +236,6 @@ export const LandingCTASection: React.FC<LandingCTASectionProps> = ({
               </p>
             </div>
 
-        </div>
-
-        {/* Official Android App Showcase Strip */}
-        <div className="max-w-4xl mx-auto p-4 sm:p-5 rounded-xl bg-[#0F2D5C] text-white flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-start sm:items-center gap-3 text-left">
-            <div className="h-10 w-10 rounded-lg bg-white/10 border border-white/15 flex items-center justify-center shrink-0">
-              <Smartphone className="h-5 w-5 text-white" aria-hidden="true" />
-            </div>
-            <div>
-              <h3 className="text-sm sm:text-base font-bold text-white">
-                Verify NIN, BVN &amp; Pay Bills Faster on the SmartLink NG Android App
-              </h3>
-              <p className="text-xs text-slate-200 mt-0.5">
-                Install the official mobile app from Google Play for one-tap wallet funding, instant slip downloads, and real-time notifications.
-              </p>
-            </div>
-          </div>
-          <a
-            id="cta-google-play-download"
-            href="https://play.google.com/store/apps/details?id=ng.com.smartlinkng"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="min-h-[44px] px-4 py-2 bg-white hover:bg-slate-100 text-[#0F2D5C] font-bold text-xs rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-white"
-          >
-            <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-              <path fill="#4285F4" d="M3.61 1.814L13.793 12 3.61 22.186a1.75 1.75 0 0 1-.485-1.22V3.034c0-.463.175-.893.485-1.22z" />
-              <path fill="#34A853" d="M17.245 8.548L13.793 12l3.452 3.452 3.896-2.222a1.4 1.4 0 0 0 0-2.46l-3.896-2.222z" />
-              <path fill="#FBBC05" d="M13.793 12L3.61 22.186c.353.37.878.525 1.448.2l12.187-6.934L13.793 12z" />
-              <path fill="#EA4335" d="M17.245 8.548L5.058 1.614c-.57-.325-1.095-.17-1.448.2L13.793 12l3.452-3.452z" />
-            </svg>
-            <span>Download on Google Play</span>
-          </a>
         </div>
 
         {/* Global Bottom Reassurance */}

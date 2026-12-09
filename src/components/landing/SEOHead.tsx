@@ -64,8 +64,6 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
     setLinkTag("alternate", `${canonicalUrl}/mcp.json`, { type: "application/json", title: "WebMCP Tools Specification" });
     setLinkTag("alternate", `${canonicalUrl}/.well-known/ai-plugin.json`, { type: "application/json", title: "AI Plugin Manifest" });
     setLinkTag("alternate", `${canonicalUrl}/.well-known/agent.json`, { type: "application/json", title: "Agent Specification" });
-    setMetaTag("name", "google-play-app", "app-id=ng.com.smartlinkng");
-    setLinkTag("alternate", "android-app://ng.com.smartlinkng/https/smartlinkng.com.ng/", { title: "SmartLink NG Android App" });
 
     // Canonical & Localization Links
     setLinkTag("canonical", canonicalUrl);
@@ -165,7 +163,6 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
             "availableLanguage": ["English", "Hausa", "Yoruba", "Igbo"]
           },
           "sameAs": [
-            "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
             "https://facebook.com/smartlinkng",
             "https://twitter.com/smartlinkng",
             "https://instagram.com/smartlinkng",
@@ -280,25 +277,6 @@ export const SEOHead: React.FC<SEOHeadProps> = ({
             "DSTV, GOtv & StarTimes cable TV subscription renewal",
             "High-performance REST API portal for fintechs, agents, and business platforms"
           ]
-        },
-        {
-          "@type": "MobileApplication",
-          "@id": `${canonicalUrl}/#android-app`,
-          "name": "SmartLink NG Android App",
-          "alternateName": ["Smart Link NG", "SmartLink Nigeria"],
-          "operatingSystem": "Android",
-          "applicationCategory": "BusinessApplication, FinanceApplication",
-          "downloadUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
-          "installUrl": "https://play.google.com/store/apps/details?id=ng.com.smartlinkng",
-          "offers": {
-            "@type": "Offer",
-            "price": "0",
-            "priceCurrency": "NGN"
-          },
-          "publisher": {
-            "@id": `${canonicalUrl}/#organization`
-          },
-          "description": "Official SmartLink NG Android app on Google Play by Smart Link Computer Business (CAC RC 9347502) for NIN & BVN verification, printable slips & CR80 ID cards, CAC & SCUML filings, electricity tokens, SME data bundles, Cable TV, and exam PINs."
         },
         {
           "@type": "FAQPage",

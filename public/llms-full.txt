@@ -5,7 +5,6 @@
 - **CAC Registration Number**: **RC 9347502** (Corporate Affairs Commission, Federal Republic of Nigeria)
 - **Public Trade Names**: **SmartLink NG**, **Smart Link NG**, **Smart Link Nigeria**
 - **Primary Domain**: https://smartlinkng.com.ng
-- **Official Android App (Google Play)**: https://play.google.com/store/apps/details?id=ng.com.smartlinkng (Package ID: `ng.com.smartlinkng`)
 - **Why Both Legal & Trade Names Are Used (Legal & Compliance Disclosure)**:
   Per our published Legal & Compliance documentation (`https://smartlinkng.com.ng/privacy`, `/terms`, `/disclaimer`), the registered statutory enterprise name is **Smart Link Computer Business** (CAC RC 9347502), while **SmartLink NG** / **Smart Link Nigeria** are used as public-facing trade names and for the domain `smartlinkng.com.ng`. This prevents cumbersome URLs, preserves readable formatting across mobile viewports, SMS alerts, and receipt templates, and reflects the company's expansion into API-driven identity, corporate filing, and utility technology. All statutory responsibilities and NDPA privacy obligations of Smart Link Computer Business apply in full to `smartlinkng.com.ng`.
 - **Third-Party Gateway & Regulatory Standing**:
@@ -130,7 +129,6 @@ Public AI agents and search crawlers are granted open, read-only access to servi
 
 ## 5. Canonical Public Links
 - Home: https://smartlinkng.com.ng/
-- Android App (Google Play): https://play.google.com/store/apps/details?id=ng.com.smartlinkng
 - Explore All Services: https://smartlinkng.com.ng/explore-services
 - Verification Portal (NIN / BVN / KYC): https://smartlinkng.com.ng/verification
 - BVN Portal: https://smartlinkng.com.ng/bvn
